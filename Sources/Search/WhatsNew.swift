@@ -2,26 +2,27 @@ import SwiftUI
 
 // What's new, once, after an update.
 //
-// New features start off, so someone who never opens Settings never meets
-// them (a reply on X). The first time a newer version opens, a small card
-// shows its new switches, each with a line of what it does and the switch
-// itself, and — so nothing gets lost — the switches from earlier versions
-// that are still off. Nothing else: few words (Drice). Closed, it
-// doesn't come back for that version. Not after a fresh install: the welcome
-// is for that. Every version's notes are in Settings › About › What's New…
+// The first time a newer version opens, a small calm card says how many
+// new features and changes and how many fixes it brought, with one button
+// to Settings › What's New and a Close (27 Nov 2026: a list of switches
+// to decide on was stressful, a reply on X). Every new setting keeps its
+// default, so nobody has to decide anything. Closed, it doesn't come back
+// for that version. Not after a fresh install: the welcome is for that.
+// Every version's notes are in Settings › About › What's New…
 //
-// A release edits `toggles` (its new switches, marked with its version),
-// `releases` (that it has a card) and `notes` (what it brought).
+// Settings › What's New, at the top of its sections, lists the settings
+// the last update added or changed, each its live row, and a short line
+// for each notable change with no setting; a dot on it until it's opened.
 //
-// A few switches lead: first on every card, above that version's own, for
-// as long as they are off. Sync with iCloud and Handoff do, since 22 Nov
-// 2026: on for a new install (SyncDefault.swift), offered here to everyone
-// who had Search before and never turned them on.
+// A release edits `releases` (its counts from CHANGELOG, its SettingsIndex
+// ids and lines; WhatsNewTests checks them) and `notes` (what it brought).
+// `toggles` is the older record of every switch that came off by default,
+// version by version; the card no longer shows it.
 
 enum WhatsNew {
     /// A switch the card offers: the same setting as in Settings.
     struct Toggle {
-        let key: String
+        var key: String = ""
         let title: String
         let detail: String
         /// The version it came in.
@@ -33,47 +34,182 @@ enum WhatsNew {
         var shown: @MainActor (Preferences) -> Bool = { _ in true }
         /// First on every card while it is off, whatever its version.
         var lead = false
+        /// Its row in Settings (SettingsIndex), for What's New's Worth a look.
+        var settingsID: String? = nil
     }
 
     /// A version that has a card.
     struct Release {
         let version: String
+        /// Its CHANGELOG section's lines under Added and Changed, and under
+        /// Fixed: the card's one sentence (WhatsNewTests holds them to the
+        /// CHANGELOG). Nil until the version has its section.
+        var changes: Int? = nil
+        var fixes: Int? = nil
+        /// Settings › What's New: the SettingsIndex rows it added or
+        /// changed, each drawn as its live row, in this order.
+        var settings: [String] = []
+        /// And a short line for each notable change with no setting.
+        var lines: [String] = []
+        /// What the card and Settings › What's New open with: four to six
+        /// things the person will notice, each a symbol, a short title and
+        /// one plain sentence (WhatsNewTests holds the count and the symbols).
+        var highlights: [Highlight] = []
+    }
+
+    /// One thing a release changed, in the user's words.
+    struct Highlight: Equatable {
+        let symbol: String
+        let title: String
+        let text: String
     }
 
     /// Every switch worth meeting, the leading ones first, then oldest
     /// last. The card shows the leading ones still off, this version's, and
-    /// the older ones still off.
+    /// the older ones still off. Only switches that are off unless turned
+    /// on: the ones on for everyone who never touched them since 25 Nov 2026
+    /// (HTTPS first, video keys, smooth wheel, the loading line, unread
+    /// counts, swipe back closes, Home tiles, site styles, commands, Capture,
+    /// pin folders) left the card then, so turning one off isn't asked about
+    /// again.
     static let toggles: [Toggle] = [
         // Leading, in this order (see the top of this file).
         Toggle(key: "sync_icloud", title: "Sync with iCloud", detail: "Your tabs, pins and spaces on your iPhone and your other Macs, end-to-end encrypted.",
                since: "1.0.16", get: { _ in ICloudSync.shared.on },
                set: { _, on in on ? ICloudSync.shared.turnOnOrWait() : ICloudSync.shared.turnOff() },
-               // Never beside the folder sync: the two would undo each other.
-               shown: { _ in ICloudSync.shared.on || !Sync.shared.on }, lead: true),
+               lead: true, settingsID: "icloud"),
         Toggle(key: "handoff", title: "Handoff to your iPhone", detail: "The page in front comes up in your iPhone's and iPad's app switcher.",
-               since: "1.0.16", get: { $0.handoff }, set: { $0.handoff = $1 }, lead: true),
+               since: "1.0.16", get: { $0.handoff }, set: { $0.handoff = $1 }, lead: true, settingsID: "handoff"),
     ] + (AI.shipped ? [
         Toggle(key: "ai", title: "AI on pages", detail: "Summarize a page or ask about it. Choose where it runs in Settings › AI.",
                since: "1.0.5", get: { $0.ai }, set: { $0.ai = $1 }),
     ] : []) + [
+        Toggle(title: "Window buttons beside the tabs in full screen", detail: "Close and leave full screen without the pointer going to the top.",
+               since: "1.0.25", get: { $0.lightsInFullScreen }, set: { $0.lightsInFullScreen = $1 }, settingsID: "window.lightsFullScreen"),
+
+        Toggle(title: "Float the hidden column as a card", detail: "Edge to edge, the column comes out over the page as a rounded card.",
+               since: "1.0.25", get: { $0.floatingColumn }, set: { $0.floatingColumn = $1 },
+               shown: { $0.sidebar && !$0.cards }, settingsID: "sidebar.floating"),
+
+        Toggle(title: "A slash on a pinned row away from its page", detail: "Icon, /, then the page you're on, as in Arc.",
+               since: "1.0.25", get: { $0.pinSlash }, set: { $0.pinSlash = $1 },
+               shown: { $0.sidebar && $0.listsPins }, settingsID: "pins.slash"),
+
+        Toggle(title: "Preview every tab on hover", detail: "The card pins show, for any tab in the column too.",
+               since: "1.0.25", get: { $0.tabPreviews }, set: { $0.tabPreviews = $1 },
+               shown: { $0.sidebar }, settingsID: "tabs.preview"),
+
+        Toggle(title: "Clear keeps the tab you're on", detail: "A first click on Clear closes the tabs behind it, a second that one too.",
+               since: "1.0.25", get: { $0.clearKeepsFront }, set: { $0.clearKeepsFront = $1 }, settingsID: "tabs.clearKeepsFront"),
+
+        Toggle(title: "⌘T always opens another tab", detail: "Even with an empty new tab already open, as in Safari.",
+               since: "1.0.25", get: { $0.newTabEveryTime }, set: { $0.newTabEveryTime = $1 }),
+
+        Toggle(title: "Escape stops a page that is loading", detail: "Once nothing else is up for Escape to put away, as in Safari.",
+               since: "1.0.25", get: { $0.escapeStopsLoading }, set: { $0.escapeStopsLoading = $1 }),
+
+        Toggle(title: "Tab highlights each item on a page", detail: "Tab goes to every link too, not only to fields and buttons, as in Safari.",
+               since: "1.0.25", get: { $0.tabHighlightsLinks }, set: { $0.tabHighlightsLinks = $1 }),
+
+        Toggle(title: "Cards and addresses saved in Search", detail: "Under a checkout's boxes after Touch ID. The security code is never kept.",
+               since: "1.0.25", get: { $0.fillsCards }, set: { prefs, on in if !on || CardKeeper.usable { prefs.fillsCards = on } },
+               settingsID: "cards.fill"),
+
+        Toggle(title: "Keep media keys on a paused tab", detail: "The play key and AirPods stay with the tab you paused, with Search in the background.",
+               since: "1.0.25", get: { $0.keepsMediaKeys }, set: { $0.keepsMediaKeys = $1 }, settingsID: "media.keepKeys"),
+
+        Toggle(title: "Sleep pages that save by themselves", detail: "Google Docs, Sheets and Slides sleep like other tabs, even with something typed in them.",
+               since: "1.0.25", get: { $0.sleepsSelfSaving }, set: { $0.sleepsSelfSaving = $1 }),
+
+        Toggle(title: "Close button in the middle of the icon", detail: "With icons only, a big × on the tab you're on as soon as the pointer is over it.",
+               since: "1.0.25", get: { $0.iconCrossInMiddle }, set: { $0.iconCrossInMiddle = $1 },
+               shown: { $0.sidebar && $0.sideIcons }, settingsID: "sidebar.icons.crossMiddle"),
+
+        Toggle(title: "The address field from any app, in Search too", detail: "Your key brings the same floating field up with Search in front.",
+               since: "1.0.25", get: { $0.launcherInSearch }, set: { $0.launcherInSearch = $1 },
+               shown: { $0.launcher && $0.launcherKey != nil }, settingsID: "launcher.inSearch"),
+
+        Toggle(title: "Address bar above the page", detail: "With the tabs down a side, the address in a row of its own across the page's top, as in Chrome.",
+               since: "1.0.23", get: { $0.addressPlace == .page }, set: { $0.addressPlace = $1 ? .page : .side },
+               shown: { $0.addressLine && $0.sidebar }),
+
+        Toggle(title: "Peek into folded folders", detail: "Rest the pointer on a folded pin folder for a list of its pages; a click opens one.",
+               since: "1.0.23", get: { $0.pinFolderPeek }, set: { $0.pinFolderPeek = $1 },
+               shown: { $0.sidebar && $0.listsPins && $0.pinFolders }),
+
+        Toggle(title: "A pinned row's cross deletes the pin", detail: "The cross takes the pin and its page away in one click; ⇧⌘T brings the page back.",
+               since: "1.0.23", get: { $0.pinCrossDeletes }, set: { $0.pinCrossDeletes = $1 },
+               shown: { $0.sidebar && $0.listsPins }),
+
+        Toggle(title: "Double-click beside the tabs acts as the title bar", detail: "Zoom, minimise or nothing, as macOS says, instead of a new tab.",
+               since: "1.0.23", get: { $0.tabRowDoubleClickLikeTitleBar }, set: { $0.tabRowDoubleClickLikeTitleBar = $1 }),
+
+        Toggle(title: "Loading line along the page's top", detail: "A thin line shows how far a page has loaded.",
+               since: "1.0.23", get: { $0.showsLoadingLine }, set: { $0.showsLoadingLine = $1 }),
+
+        Toggle(title: "Site tiles on a new tab", detail: "Small chips of your sites under the address field; add, edit and move them right there.",
+               since: "1.0.22", get: { $0.homeTiles }, set: { $0.homeTiles = $1 }),
+
+        Toggle(title: "Screenshots in Downloads", detail: "A screenshot you take shows at the top of the Downloads list, ready to drag onto a page.",
+               since: "1.0.22", get: { $0.screenshotsInDownloads }, set: { $0.screenshotsInDownloads = $1 }),
+
+        Toggle(title: "Copy captures only", detail: "Capture… puts the picture on the clipboard and saves no PNG in your downloads folder.",
+               since: "1.0.22", get: { $0.copiesCapturesOnly }, set: { $0.copiesCapturesOnly = $1 }),
+
+        Toggle(title: "Move and resize with Hide Elements", detail: "Drag what is outlined to move it, or its right or bottom edge to resize it, kept for the site.",
+               since: "1.0.22", get: { $0.hidingShapes }, set: { $0.hidingShapes = $1 }),
+
+        Toggle(title: "Controls over a page in Split View", detail: "A small capsule on the page under the pointer: move it left or right, take it out, or close it.",
+               since: "1.0.22", get: { $0.splitControls }, set: { $0.splitControls = $1 }),
+
+        Toggle(title: "Animate downloads", detail: "A new download glides into the downloads button, and a check shows once it's in.",
+               since: "1.0.22", get: { $0.animatesDownloads }, set: { $0.animatesDownloads = $1 }),
+
+        Toggle(title: "Double click to rename", detail: "Click on the tab you're on to rename it, as Rename in its menu does, instead of editing its address.",
+               since: "1.0.22", get: { $0.tabClickRenames }, set: { $0.tabClickRenames = $1 },
+               shown: { !$0.iconColumn }),
+
+        Toggle(title: "Backspace goes back", detail: "⌫ goes back a page and ⇧⌫ forward, when you aren't typing in a field.",
+               since: "1.0.21", get: { $0.backspaceGoesBack }, set: { $0.backspaceGoesBack = $1 }),
+
+        Toggle(title: "Return takes the top suggestion", detail: "Return goes to the place on top of the field's list as you type, as in Arc's command bar; ↑ lets go of it.",
+               since: "1.0.21", get: { $0.returnTakesTop }, set: { $0.returnTakesTop = $1 }),
+
+        Toggle(title: "Links from pins open in a new tab", detail: "A link clicked in a pinned tab opens in a tab of its own, and the pin stays on its page.",
+               since: "1.0.20", get: { $0.pinLinksOpenTabs }, set: { $0.pinLinksOpenTabs = $1 }),
+
+        Toggle(title: "Keep the window when its last tab closes", detail: "⌘W on the last, empty tab leaves it there, as in Arc; ⇧⌘W still closes the window.",
+               since: "1.0.20", get: { $0.keepWindowAfterLast }, set: { $0.keepWindowAfterLast = $1 }),
+
+        Toggle(title: "Clicking the tab you're on keeps its name", detail: "With the address bar always shown, the address is edited there or with ⌘L.",
+               since: "1.0.20", get: { $0.tabClickKeepsName }, set: { $0.tabClickKeepsName = $1 },
+               shown: { $0.addressLine && !$0.iconColumn && !$0.tabClickRenames }),
+
+        Toggle(title: "Fade scroll bars", detail: "Thin bars over the page that come up as it scrolls and fade when it stops, even with a mouse.",
+               since: "1.0.20", get: { $0.scrollbarsFade }, set: { $0.scrollbarsFade = $1 }),
+
+        Toggle(title: "Bookmarks bar only on new tabs", detail: "The bookmarks bar above a new tab only, gone once a page opens, as in Chrome and Edge.",
+               since: "1.0.20", get: { $0.bookmarksNewTabOnly }, set: { $0.bookmarksNewTabOnly = $1 },
+               shown: { $0.bookmarksBar && !$0.sideBookmarks }),
+
+        Toggle(title: "Bookmarks bar in the sidebar", detail: "The bookmarks bar at the top of the sidebar, in every space, its folders opening inline.",
+               since: "1.0.19", get: { $0.bookmarksInSidebar }, set: { $0.bookmarksInSidebar = $1 }),
+        Toggle(title: "The field in the middle of the window", detail: "⌘T's and ⌘L's field centred on the window and higher up, as in Arc.",
+               since: "1.0.19", get: { $0.fieldOnWindow }, set: { $0.fieldOnWindow = $1 }),
+        Toggle(title: "Touch ID before filling a password", detail: "Touch ID, or your Mac's password, before a saved password goes into a page.",
+               since: "1.0.19", get: { $0.asksBeforeFilling }, set: { $0.asksBeforeFilling = $1 }),
+        Toggle(title: "Icons only on the bookmarks bar", detail: "Each bookmark its site's icon, its name on hover. Folders keep their names.",
+               since: "1.0.19", get: { $0.bookmarksIconsOnly }, set: { $0.bookmarksIconsOnly = $1 },
+               shown: { $0.bookmarksBar }),
+
         Toggle(key: "fold_button", title: "Sidebar button", detail: "Beside the window's buttons, it hides the sidebar as ⌘S does.",
                since: "1.0.18", get: { $0.foldButton }, set: { $0.foldButton = $1 }),
-        Toggle(key: "narrows_to_icons", title: "Narrow to icons", detail: "Pull the sidebar narrower and it becomes a strip of site icons.",
-               since: "1.0.18", get: { $0.narrowsToIcons }, set: { $0.narrowsToIcons = $1 }),
-
-        Toggle(key: "swipe_back_closes", title: "Swipe back closes a link's tab", detail: "On the page a link opened, a swipe back closes the tab and takes you to the one you were on.",
-               since: "1.0.17", get: { $0.swipeBackCloses }, set: { $0.swipeBackCloses = $1 }),
-
         Toggle(key: "arc_tab_popup", title: "⌘T finds your open tabs", detail: "As you type in ⌘T's field, a matching open tab or pin comes first.",
                since: "1.0.17", get: { $0.arcTabPopup }, set: { $0.arcTabPopup = $1 },
                shown: { $0.floatingNewTab }),
-        Toggle(key: "home_grid", title: "Home bookmarks on a new tab", detail: "The sites of your bookmark folder called Home, as tiles.",
-               since: "1.0.17", get: { $0.homeGrid }, set: { $0.homeGrid = $1 }),
         Toggle(key: "space_buttons", title: "One button per space", detail: "Every space beside the bookmarks, one click away.",
                since: "1.0.17", get: { $0.spaceButtons }, set: { $0.spaceButtons = $1 },
                shown: { $0.usesSpaces }),
-        Toggle(key: "https_first", title: "Try HTTPS first", detail: "An http:// page loads over HTTPS where the site has it.",
-               since: "1.0.17", get: { $0.triesHTTPSFirst }, set: { $0.triesHTTPSFirst = $1 }),
 
         Toggle(key: "address_line", title: "Always show the address bar", detail: "The page's full address stays in sight, to type in.",
                since: "1.0.16", get: { $0.addressLine }, set: { $0.addressLine = $1 }),
@@ -95,26 +231,14 @@ enum WhatsNew {
                since: "1.0.15", get: { $0.mirrorsTabs }, set: { $0.mirrorsTabs = $1 }),
         Toggle(key: "option_click_split", title: "⌥-click a link opens it in Split View", detail: "Beside the page you're reading.",
                since: "1.0.15", get: { $0.optionClickSplits }, set: { $0.optionClickSplits = $1 }),
-        Toggle(key: "bounce", title: "Bounce at the top and bottom", detail: "Pages stretch past their ends and spring back, as in Safari.",
-               since: "1.0.15", get: { $0.bounces }, set: { $0.bounces = $1 }),
         Toggle(key: "slide_column", title: "Slide the column in and out", detail: "An eased slide for ⌘S and the column that hides.",
                since: "1.0.15", get: { $0.slidesColumn }, set: { $0.slidesColumn = $1 }),
 
-        Toggle(key: "site_style", title: "Your own style for a site", detail: "Edit Site Style… in the View menu: your CSS for the site you're on, as Arc's Boosts.",
-               since: "1.0.14", get: { $0.sitesStyles }, set: { $0.sitesStyles = $1 }),
         Toggle(key: "fullscreen_card", title: "Keep the card in full screen", detail: "The page keeps its room and rounded corners when the window fills the screen.",
                since: "1.0.14", get: { $0.cardsInFullScreen }, set: { $0.cardsInFullScreen = $1 },
                shown: { $0.sidebar && $0.cards }),
         Toggle(key: "command_click_pin", title: "⌘-click on a pin opens a new tab", detail: "As in Arc, or takes a page that wandered off into the loose tabs.",
                since: "1.0.14", get: { $0.pinCommandOpensTab }, set: { $0.pinCommandOpensTab = $1 }),
-
-        Toggle(key: "address_commands", title: "Commands in the address field", detail: "Type the name of any menu command or setting, as in Arc's Command Bar.",
-               since: "1.0.13", get: { $0.commandBar }, set: { $0.commandBar = $1 }),
-        Toggle(key: "capture", title: "Capture", detail: "View › Capture… takes a picture of part of a page, or all of it.",
-               since: "1.0.13", get: { $0.capturesPages }, set: { $0.capturesPages = $1 }),
-        Toggle(key: "pin_folders", title: "Folders in pinned rows", detail: "Pinned rows in folders that fold, as in Arc.",
-               since: "1.0.13", get: { $0.pinFolders }, set: { $0.pinFolders = $1 },
-               shown: { $0.listsPins }),
 
         Toggle(key: "space_routes", title: "Send links to a space", detail: "Links to the sites you choose open in their space, with its sign-ins, as in Arc.",
                since: "1.0.11", get: { $0.sendsLinksToSpaces }, set: { $0.sendsLinksToSpaces = $1 },
@@ -139,11 +263,9 @@ enum WhatsNew {
 
         Toggle(key: "engine_suggestions", title: "Suggestions from your search engine", detail: "Searches suggested as you type. What you type is sent to your engine; never from a private tab.",
                since: "1.0.6", get: { $0.engineSuggests }, set: { $0.engineSuggests = $1 }),
-        Toggle(key: "pin_site", title: "Pins keep their site", detail: "Links elsewhere open in a peek, and ⌘W takes a pin back to its page, as in Arc.",
-               since: "1.0.6", get: { $0.pinsKeepSite }, set: { $0.pinsKeepSite = $1 }),
         Toggle(key: "darken", title: "Darken light pages", detail: "While Search is dark, pages with no dark look of their own are darkened.",
                since: "1.0.6", get: { $0.darkensPages }, set: { $0.darkensPages = $1 }),
-        Toggle(key: "roomier_tabs", title: "Roomier tabs", detail: "Taller rows and larger titles in the sidebar.",
+        Toggle(key: "roomier_tabs", title: "Roomier tabs", detail: "Taller rows, larger titles and bigger pinned squares in the sidebar.",
                since: "1.0.6", get: { $0.roomyTabs }, set: { $0.roomyTabs = $1 }),
         Toggle(key: "floating_field", title: "New tab in a floating field", detail: "⌘T raises the address field over the page you are on, as in Arc.",
                since: "1.0.6", get: { $0.floatingNewTab }, set: { $0.floatingNewTab = $1 }),
@@ -182,7 +304,68 @@ enum WhatsNew {
                since: "1.0.3", get: { $0.autoScroll }, set: { $0.autoScroll = $1 }),
     ]
 
+    /// Newest first. A release fills in its counts, settings and lines.
     static let releases: [Release] = [
+        Release(version: "1.0.24", changes: 35, fixes: 70,
+                settings: ["tabs.privateWindow", "spaces.spread", "tabs.closeWindowWithPage", "tabs.keysLeaveOutPins",
+                           "tabs.dropOnto", "extensions.atAddress", "sidebar.foldStays", "window.squareFolded",
+                           "bookmarks.fromMenu", "general.exportBookmarks", "sidebar.narrowIcons"],
+                lines: [
+                    "Go to a selected address from a page's right-click menu, and Share… for a tab.",
+                    "History › Clear… clears the last hour, today, or all of it.",
+                    "A small window names the space it opens in, and can send its page to another.",
+                    "A × on the ⌃Tab switcher's card, and a red mark on tabs in a call.",
+                    "Narrow to icons has its switch back, under Advanced.",
+                ],
+                highlights: [
+                    Highlight(symbol: "eye.slash", title: "Private tabs in their own window",
+                              text: "Turn it on in Settings › Tabs, and every private tab goes to one private window."),
+                    Highlight(symbol: "rectangle.split.3x1", title: "Every space side by side",
+                              text: "A button at the column's foot lays all your spaces out as panels."),
+                    Highlight(symbol: "music.note", title: "Music plays on",
+                              text: "A song in a tab behind another goes on to the next, and a paused one keeps its place."),
+                    Highlight(symbol: "video", title: "Calls keep going",
+                              text: "Google Meet no longer freezes when another app covers Search."),
+                    Highlight(symbol: "xmark.octagon", title: "No crash on ⌘W",
+                              text: "Closing tabs that are still loading is safe again."),
+                ]),
+        Release(version: "1.0.23", changes: 27, fixes: 62,
+                settings: ["sidebar.roomy", "fold.loadingLine", "address.place", "pins.folderPeek", "pins.crossDeletes",
+                           "tabs.doubleClickTitleBar", "sites.keep", "news.note"],
+                lines: [
+                    "Find a setting still finds every one, and opens Advanced to show it.",
+                    "Taken out: the reading fill in a tab, tabs giving when pressed, Markdown copies in reading mode, hiding the page behind the ⌘T field, a click on a tab editing its address only, and the page bounce.",
+                    "Home background keeps Off, Solid colour, Gradient and Image; set to a wall painting or stickers, it is Off now.",
+                ],
+                highlights: [
+                    Highlight(symbol: "slider.horizontal.3", title: "Settings, half as long",
+                              text: "Most switches are built in now, and the rare ones wait under Advanced at the foot of each page."),
+                    Highlight(symbol: "person.crop.circle.badge.checkmark", title: "Signed in stays signed in",
+                              text: "Sites like your bank no longer log you out every time you relaunch Search."),
+                    Highlight(symbol: "network", title: "Home network names just work",
+                              text: "Addresses like umbrel.local, .lan or .home open straight away."),
+                    Highlight(symbol: "eye.slash", title: "A cleaner private window",
+                              text: "⇧⌘N with no window open starts on one private tab, with no blank tab in front."),
+                    Highlight(symbol: "icloud", title: "Big bookmark libraries sync",
+                              text: "Thousands of bookmarks, from a Zen or Arc import, now reach your iPhone through iCloud."),
+                    Highlight(symbol: "rectangle.topthird.inset.filled", title: "The loading line is a choice",
+                              text: "The thin line along the page's top is off again; its switch is in Settings › Appearance."),
+                ]),
+        Release(version: "1.0.22", changes: 26, fixes: 63,
+                settings: ["meet.pip", "home.tiles", "pins.preview", "glyph", "downloads.screenshots",
+                           "pages.capture.copyOnly", "hiding.shapes", "split.controls", "motion.downloads",
+                           "tabs.clickRenames", "developer.local", "profiles"],
+                lines: [
+                    "Bring Things Over brings Dia's, Ardia's and Yab's spaces, with their pins and folders.",
+                    "File › Export Spaces… saves every space to a file.",
+                    "Right-click an address field for Paste and Go.",
+                    "A speaker on a pinned square whose page plays sound; a click mutes it.",
+                    "Hide Elements: hold ⌥ to hide every element like the one you point at.",
+                    "Hundreds of tabs stay light, and Search rests in about 42 MB.",
+                ]),
+        Release(version: "1.0.21"),
+        Release(version: "1.0.20"),
+        Release(version: "1.0.19"),
         Release(version: "1.0.18"),
         Release(version: "1.0.17"),
         Release(version: "1.0.16"),
@@ -212,6 +395,90 @@ enum WhatsNew {
     /// This version's card, when it has one.
     static var current: Release? { releases.first { $0.version == Updater.version } }
 
+    /// What Settings › What's New shows: this version's release, or the
+    /// newest one before it (a build between releases).
+    static var latest: Release? { latest(for: Updater.version) }
+
+    static func latest(for version: String) -> Release? {
+        releases.first { !older(version, than: $0.version) } ?? releases.first
+    }
+
+    /// The card's one sentence: "26 new features and changes, 63 fixes in
+    /// 1.0.22", or plainer while the counts aren't in.
+    static func summary(_ release: Release) -> String {
+        let parts = [release.changes.map { "\($0) new \($0 == 1 ? "feature or change" : "features and changes")" },
+                     release.fixes.map { "\($0) \($0 == 1 ? "fix" : "fixes")" }].compactMap { $0 }
+        guard !parts.isEmpty else { return "What's new in \(release.version)" }
+        return parts.joined(separator: ", ") + " in \(release.version)"
+    }
+
+    /// Localized version of `summary(_:)` for UI display.
+    @MainActor static func localizedSummary(_ release: Release) -> String {
+        let language = Language.shared
+        switch (release.changes, release.fixes) {
+        case let (changes?, fixes?):
+            return language.format("whatsnew.summary.both", fallback: "%1$@, %2$@ in %3$@",
+                                   language.count("count.whatsnew_changes", changes),
+                                   language.count("count.whatsnew_fixes", fixes),
+                                   release.version)
+        case let (changes?, nil):
+            return language.format("whatsnew.summary.single", fallback: "%1$@ in %2$@",
+                                   language.count("count.whatsnew_changes", changes),
+                                   release.version)
+        case let (nil, fixes?):
+            return language.format("whatsnew.summary.single", fallback: "%1$@ in %2$@",
+                                   language.count("count.whatsnew_fixes", fixes),
+                                   release.version)
+        case (nil, nil):
+            return language.format("whatsnew.summary.plain", fallback: "What's new in %1$@", release.version)
+        }
+    }
+
+    /// Localized release line for Settings › What's New.
+    @MainActor static func localizedLine(_ line: String, version: String, index: Int) -> String {
+        Language.shared.text("whatsnew.release.\(version).line.\(index)", fallback: line)
+    }
+
+    /// The rows Settings › What's New lists for a release: its ids, in its
+    /// order, that SettingsIndex still has.
+    static func items(_ release: Release) -> [SettingsItem] {
+        release.settings.compactMap { id in SettingsIndex.items.first { $0.id == id } }
+    }
+
+    /// Settings › What's New › Worth a look: the leading switches (Sync with
+    /// iCloud, Handoff), on for a new install, as their usual rows for whoever
+    /// had Search before and has them off, until they have been seen there
+    /// once. No card asks any more (27 Nov 2026).
+    static let worthSeenKey = "whatsnew.worth.seen"
+
+    @MainActor static func worthALook(_ prefs: Preferences, _ store: UserDefaults = Store.settings) -> [String] {
+        let seen = Set(store.stringArray(forKey: worthSeenKey) ?? [])
+        return toggles
+            .filter { $0.lead && !$0.get(prefs) && $0.shown(prefs) }
+            .compactMap(\.settingsID)
+            .filter { !seen.contains($0) && SettingsIndex.item($0) != nil }
+    }
+
+    /// Shown once: not offered again, whatever they are left at.
+    static func sawWorth(_ ids: [String], _ store: UserDefaults = Store.settings) {
+        guard !ids.isEmpty else { return }
+        let seen = store.stringArray(forKey: worthSeenKey) ?? []
+        store.set(seen + ids.filter { !seen.contains($0) }, forKey: worthSeenKey)
+    }
+
+    /// Settings › What's New wears a dot until it's opened once after an
+    /// update: set as the card comes (due), never on a fresh install.
+    static let dotKey = "whatsnew.dot"
+
+    static func unopened(_ store: UserDefaults = Store.settings) -> Bool {
+        guard let latest, let dot = store.string(forKey: dotKey) else { return false }
+        return dot == latest.version
+    }
+
+    static func opened(_ store: UserDefaults = Store.settings) {
+        store.removeObject(forKey: dotKey)
+    }
+
     /// Version strings in order: 1.0.10 after 1.0.9.
     static func older(_ one: String, than other: String) -> Bool {
         let a = one.split(separator: ".").compactMap { Int($0) }
@@ -228,16 +495,23 @@ enum WhatsNew {
     /// At launch, once: whether the card is due. Not on a fresh install (the
     /// welcome is up, and this version counts as seen), nor in a test world
     /// unless the bench asks; otherwise once per version that has a card.
-    @MainActor static func due(prefs: Preferences, welcoming: Bool) -> Bool {
-        let store = Store.settings
-        guard let current, !Store.testing else { return false }
+    /// With the note switched off (Settings, or the card's own line) the
+    /// version still counts as seen and Settings › What's New still gets its
+    /// dot, but nothing is shown.
+    @MainActor static func due(prefs: Preferences, welcoming: Bool, store: UserDefaults = Store.settings,
+                               release: Release? = WhatsNew.current, testing: Bool = Store.testing) -> Bool {
+        guard let current = release, !testing else { return false }
         if welcoming {
             store.set(current.version, forKey: seenKey)
             return false
         }
         guard store.string(forKey: seenKey) != current.version else { return false }
+        // A card seen since the iPhone block came onto it (1.0.18) already
+        // offered it, or the welcome did: not offered again (OptIn.shownKey).
+        if let before = store.string(forKey: seenKey), !older(before, than: OptIn.shownSince) { OptIn.markShown(store) }
         store.set(current.version, forKey: seenKey)
-        return true
+        store.set(current.version, forKey: dotKey)
+        return prefs.updateNote
     }
 
     /// Search › What's New… and the About window's button (idea 968): this
@@ -263,6 +537,220 @@ enum WhatsNew {
 
     /// Newest first.
     static let notes: [Notes] = [
+        Notes(
+            version: "1.0.24", date: "1 December 2026",
+            headline: "Private windows, every space side by side, and your fixes.",
+            new: [
+                "Private tabs in a window of their own, and New Private Tab in the Dock's menu.",
+                "Every space side by side, each a panel of its own.",
+                "Go to a selected address from the right-click menu, Share… for a tab, and History › Clear… for a time range.",
+                "File › Export Bookmarks…, folders of the sidebar's bookmarks opening in place, and Bookmark This Page in the right-click menu.",
+                "Pinned extensions in your own order, or at the address as in Arc.",
+                "⌘W closing the window with its last page, tab keys leaving out pinned tabs, a tab dropped onto another to split them, each off until you turn it on.",
+                "Your own filters and site exceptions for Shield, and switching profiles from AppleScript.",
+            ],
+            better: [
+                "A small window names the space it opens in, and can send its page to another.",
+                "The ⌃Tab switcher has a × on its card and marks tabs in a call.",
+                "Feeds and other XML files are drawn as a tree.",
+                "Narrow to icons has its switch back, under Advanced.",
+            ],
+            fixed: [
+                "A crash closing tabs still loading with ⌘W.",
+                "Music in a tab behind another stopping between songs, and a paused player losing its place.",
+                "Google Meet's mini window and calls freezing with the window covered.",
+                "A tab waking signed out, and sound going on after the last window closed.",
+                "Return sending a message while typing Chinese or Japanese on Threads.",
+                "A small window pulling you off a full-screen app, and frames round pinned icons.",
+                "Adding a passkey on sites that ask for attestation, and Bitwarden's popup cut short.",
+                "An update that wouldn't install being downloaded every hour.",
+            ]
+        ),
+        Notes(
+            version: "1.0.23", date: "29 November 2026",
+            headline: "Signed in after a relaunch, your spaces and pins safer with iCloud, lighter scrolling and much faster agents.",
+            new: [
+                "The address bar can sit above the page with the tabs down a side, as in Chrome, in Settings › Appearance.",
+                "Peek into folded pin folders, a pinned row's cross deleting the pin, a double-click beside the tabs acting as the title bar, and the loading line along the page's top, each off until you turn it on.",
+                "Coding agents do a whole task in one call with run, wait only as long as a page takes and spend far fewer tokens.",
+                "Sync with iCloud and Sync Macs through a folder can be on together, a Mac bridging the two.",
+                "A pin's pale or dark icon sits on a small plate so it stands out on its square; an icon like X's keeps its own tile.",
+                "Holding ⌃ shows each space's number, and a picture opened on its own sits on dark grey.",
+            ],
+            better: [
+                "Settings are half as long. Most switches are built in now: what everyone wants simply works, with nothing to turn on. The rare ones wait under Advanced at the foot of each page, and Find a setting still finds every one and opens Advanced to show it.",
+                "Taken out: the reading fill in the tab you're on, tabs giving when pressed, reading a site's Markdown copy, hiding the page behind the ⌘T field, a click on the tab editing its address only, the page bounce, and Home background's Wall painting and Stickers (set to one of them, it is Off; Solid colour, Gradient and Image are there).",
+                "Scrolling costs less: the wheel is listened to only during a sideways swipe, the scroll position is noted ten times a second, and Glass no longer blurs behind the page.",
+                "A site's certificate is checked off the main thread, so Gmail and YouTube no longer hold the window as they load.",
+                "Stop trackers following you between sites is off unless you turn it on, as in Chrome; private tabs keep it.",
+                "Suggestions lead with the page's title, and a tab in a group closes with one click.",
+            ],
+            fixed: [
+                "Sites that keep your sign-in as a session cookie signing you out at every relaunch.",
+                "Sync with iCloud emptying a Mac's pins or spaces after an empty or partial list from another device; spaces, pins and tabs are now also kept in backups.",
+                "Pins not coming over with Sync with iCloud and spaces off.",
+                "A full-screen video not coming back after a swipe, a click on its tab or ⌘1–⌘9.",
+                "YouTube's Sponsored tiles and banners with Shield on, and the ad-blocker walls of YouMath and Chimica-online; ads on RaiPlay are blocked.",
+                "A tab Coupert or another extension opens as pinned becoming one of your pins.",
+                "Bookmarks from a big import never reaching the iPhone.",
+                "Google Meet not finding your camera and microphone on a site you always allow.",
+                "The Play key opening Music after a pause, and MetaMask stuck loading.",
+                "Typing in Find a setting lagging, and ⌘V in Settings' fields.",
+            ]
+        ),
+        Notes(
+            version: "1.0.22", date: "27 November 2026",
+            headline: "Light with hundreds of tabs, and light at rest.",
+            new: [
+                "Google Meet's own mini window comes along when you leave a call's tab, as in Chrome, with your camera, microphone and background blur still working. On; Settings › Videos turns it off.",
+                "Bring Things Over brings Dia's, Ardia's and Yab's spaces, with their pins, folders and profiles.",
+                "Site chips under a new tab's address field, to add, edit and move right there, in Settings › Tabs.",
+                "Previews of pinned tabs on hover, and a speaker on a pinned square whose page plays sound.",
+                "Screenshots in Downloads, captures copied only, moving and resizing with Hide Elements, controls over a page in Split View, animated downloads and a click to rename the tab you're on, each off until you turn it on.",
+                "Developer Mode for local sites, Hide Elements taking every element like the one you point at, File › Export Spaces… and Paste and Go.",
+            ],
+            better: [
+                "400 tabs stay light and fast: closing a tab, opening one, picking a pin and switching spaces take a fraction of the time, and the column scrolls without a stall.",
+                "At rest Search runs as one process in about 42 MB, where 1.0.21 took 66 MB in 3, and many tabs take less memory.",
+                "Tabs and pins show the site's icon by default instead of a letter.",
+                "Tabs you aren't looking at load a few at a time, so reloading many no longer stalls the window.",
+                "Following a link or sending a form costs the window less with many tabs.",
+                "Sync with iCloud always says why it isn't syncing.",
+            ],
+            fixed: [
+                "Darken pages turning pages near black with their borders gone; pages are darkened in their own colours again.",
+                "A site that couldn't be found for a moment, as the Wi-Fi changes or a VPN comes up: it is tried again and loads by itself.",
+                "ClickUp Brain not starting, and pages reloading in a loop with the Fabric clipper.",
+                "A Downloads folder macOS keeps Search out of failing every download; Search now asks where to save, once.",
+                "A click on the tab you're on closing it with Icons only.",
+                "OneDrive's and SharePoint's Open in desktop app not opening Word or Excel.",
+                "A page handed off from your iPhone closing the window's tabs.",
+                "A full-screen video missing from Discord's, Zoom's and Meet's screen-share pickers.",
+                "Sign in with Apple closing its own tab on sites that come back by redirects.",
+                "The hidden sidebar coming out halfway through a drag along the left edge.",
+                "What's playing showing only the newest of several tabs playing out of sight.",
+                "Deleting a profile whose spaces were never opened crashing Search.",
+            ]
+        ),
+        Notes(
+            version: "1.0.21", date: "25 November 2026",
+            headline: "Your fixes, from NordPass to YouTube's sign-in.",
+            new: [
+                "Backspace can go back a page, and ⇧⌫ forward, when you aren't typing, in Settings › Keyboard & Mouse.",
+                "The page can be hidden behind ⌘T's and ⌘L's field, over a plain ground, in Settings › Spaces & Pins.",
+                "Return can take the top suggestion as you type, as in Arc's command bar, in Settings › Browsing.",
+            ],
+            better: [
+                "Hide Elements names exactly what you picked, so on later visits it hides that one thing, not everything that looks like it, and it goes at once from every open page of the site.",
+                "A slept tab wakes where you were in a page that scrolls inside itself, as a long Google Doc does.",
+                "A column folded with ⌘S comes out when the pointer is flung past the window's side.",
+                "Zen's open tabs come into the space of their Zen space's name, and come at all when Zen keeps them only in its own file.",
+                "Darken pages keeps pictures drawn in SVG as they are, and leaves Google Docs, Sheets and Slides as they are.",
+                "Extensions that ask for chrome.identity.AccountStatus find it, as Fathom AI Note Taker does before every request.",
+                "A download with nothing coming in says Stalled, and the Downloads list keeps each row's buttons under its text and fades at its head once scrolled.",
+                "Closing tabs across the top one after another: the next tab's cross comes to where the last one was.",
+                "When Apple Passwords asks for its code again, the log says why the last pairing ended, and the log says why an extension's connection to its app on the Mac closed.",
+            ],
+            fixed: [
+                "NordPass freezing, its popup an empty dark box.",
+                "YouTube signing you out every few weeks when you mostly watch: the floating video's and the sidebar player's controls now count as using the site.",
+                "Saved passwords and passkeys not showing in a site's sized pop-up window, as Gmail's Add another account opens.",
+                "Saved passwords not offered in sign-ins that mark every box as new, as some crew portals do.",
+                "A page closing itself in a small window leaving the window open.",
+                "An extension update waiting for your OK being dropped while Search was in the background; it now shows in Settings › Extensions.",
+                "A pinned tab's Site Information… doing nothing on the pin you were on, one put down with ⌘W, pins brought back at launch, and in the column of icons.",
+                "Arc's spaces brought over staying empty until Spaces was turned off and on.",
+                "With profiles in one window, a space's name popping up on nearly every profile switch.",
+                "Two Macs set up one from the other with Migration Assistant sharing one sync id and taking each other's tabs for their own.",
+                "The floating video's return arrow bringing forward another window instead of the video's own.",
+                "With Liquid Glass, the buttons beside the tabs and a tab's letter fading into what is behind the window, and the glass not following the tab when the column scrolls.",
+                "An extension's new tab opening as an empty page instead of ⌘T's blank tab, and the home background drawn past the window's rounded corners.",
+                "LOCALHOST and other local names typed in capitals not opening over HTTP.",
+            ]
+        ),
+        Notes(
+            version: "1.0.20", date: "24 November 2026",
+            headline: "Your fixes, from the Dock to extension popups.",
+            new: [
+                "Sync with iCloud carries your tab groups with your open tabs: on another Mac, History › Tabs on Your Other Devices lists them by group, with Open All in Tab Group.",
+                "Links from pinned tabs can open in a tab of their own, in Settings › Spaces & Pins.",
+                "Keep the window when its last tab closes: ⌘W on the last, empty tab leaves it there, as in Arc, in Settings › Tabs.",
+                "Clicking the tab you're on can keep its name while the address bar is shown, in Settings › Tabs.",
+                "A pinned row taken away from its page goes back with a click on its icon, as in Arc.",
+                "Several picked tabs move together into a pin folder or a group, and ⌘Z puts them back in one step.",
+                "A coding agent using Search shows as a card at the foot of the sidebar with Stop, like \"Update ready\".",
+                "Scroll bars that fade once scrolling stops, even with a mouse, in Settings › Appearance › Window.",
+                "Drag a finished download out of the Downloads list as its file, onto a page or into the Finder.",
+                "Send links to a space: links from other apps that match none of your sites can go to a space you pick.",
+                "A peek can share your screen, so Google Meet's Present now works from a pinned Calendar or Gmail.",
+                "vnc://, ssh:// and other apps' addresses typed in the field open in their app.",
+                "Space and the arrow keys play, pause and seek a clicked video, in Settings › Videos.",
+                "When an update is ready, \"Update ready\" and Restart show at the foot of the sidebar, or as a pill by the tabs. On, in Settings › About.",
+                "Developer Tools Lite (Lighthouse, Recorder, device toolbar) and Developer Tools Full (Chrome-style panels docked beside the page): optional downloads in Settings › About › Developer. Web Inspector stays the default.",
+                "Pinned tabs have Site Information… in their right-click menu, so a pinned site's ad blocking and other settings can be changed.",
+                "The bookmarks bar can show only on new tabs, in Settings › Appearance › Tabs.",
+                "A custom search engine can have a suggestions address, in Settings › Browsing › Search with.",
+            ],
+            better: [
+                "Settings is easier to find your way in: Sync and other devices, and Closing and switching, have groups of their own, and the two syncs say how they differ.",
+                "⌘S with the page as a card: the page, the column and the window's buttons slide together, the page and the side panel edge to edge once folded, and the column brought out over it floats as a rounded card.",
+                "Go to a tab that has the page works without small windows too.",
+                "Find on Page finds text inside pages' own components, as on Reddit and MSN.",
+                "Extension popups take their content's size and follow it, growing and shrinking.",
+                "With AdGuard, Search no longer compiles its rules twice at every launch.",
+                "A saved password is offered in the email box of more sign-ins.",
+                "Hidden on This Site… lets a restored row go at once, and can be moved.",
+                "A space's Colour… previews the colour as the window will wear it.",
+            ],
+            fixed: [
+                "⇧⌘B with the Bookmarks button hidden now says \"Bookmarked\" or \"Already a bookmark\".",
+                "The small window from the address field from any app opening behind the app you were in.",
+                "The Dock icon doing nothing while the floating video was up, and the first window missing from the Window menu.",
+                "A page that fails to load showing the page it was leaving in the field: it now shows and copies the address that failed.",
+                "⌘T, ⌘W, ⌘L and the other ⌘ shortcuts with the Dvorak – QWERTY ⌘ layout following the Dvorak letters.",
+                "⌘T's and ⌘L's field in the middle of the window not taking the keys.",
+                "⌘T's and ⌘L's field losing the keys as it finished opening, on macOS 27.",
+                "⌘W going round between a pin and a new tab, and closing a pin not going back to the pin before it.",
+                "A closed tab's page process left spinning a core.",
+                "An extension's popup sent without its window's sign-ins, extension pages in quirks mode, and the extensions list closing as it opened.",
+                "A menu along the page's edge opening under the folded sidebar, and a tab dragged along the hidden sidebar opening Split View.",
+                "Settings › Themes in a narrow window, scroll bars on Search's own pages, the sidebar's foot buttons and long tab titles.",
+            ]
+        ),
+        Notes(
+            version: "1.0.19", date: "23 November 2026",
+            headline: "Your fixes, and more of Arc's ways.",
+            new: [
+                "Set Up Like Arc turns on Arc's newer habits too, and is offered on the welcome and after an Arc import.",
+                "Search › What's New… brings this card back.",
+                "File › Open File…, Paste and Match Style, Open Link in Private Tab, Open Image in Split View and New Tab in Group.",
+                "A » at the end of the bookmarks bar for what doesn't fit, icons only if you like, and a middle-click or ⌘-click on a folder opens all of it.",
+                "Touch ID before a saved password is filled, in Settings › Passwords.",
+                "Unread counts on pinned tabs, and every site's camera, microphone, location and notification choice listed in Settings › Privacy.",
+                "Keys of your own for the next and previous space and for each profile, in Settings › Keyboard & Mouse › Shortcuts.",
+                "Hide back, forward, reload and the buttons under the sidebar, one by one, in Settings › Appearance.",
+                "Safari extensions that came inside your apps, in Settings › Extensions, off until you turn it on.",
+            ],
+            better: [
+                "uBlock Origin Lite blocks from the first second after launch.",
+                "Extensions from the Chrome Web Store get the update a new install would, and a failed check is tried again within the hour.",
+                "Saved passwords are offered in more sign-in pages, and filled more safely.",
+                "Escape in the window's full screen goes to the page, as in Safari.",
+                "With Float the video when you switch apps, the video waits until the window is out of sight.",
+                "Continue Anyway trusts only the certificate you saw.",
+                "Extension managers see your installed extensions (chrome.management).",
+            ],
+            fixed: [
+                "uBlock Origin's popup, Readwise Highlighter, Raindrop.io's sign-in, Zotero Connector and Claude's side panel.",
+                "A sideways swipe in Google Sheets, or a fast scroll, going back a page.",
+                "Two rows of window buttons in split screen, and the full-screen bar taller than Safari's.",
+                "A video left in full screen coming back white, and YouTube opening as a download.",
+                "The Liquid Glass tab hard to see in light mode, and the side panel's white flash.",
+                "A beachball in a window full of tabs when the address field took the keyboard.",
+                "Enhancer for YouTube's buttons showing four times, and the extensions list closing at once in the screen's corner.",
+                "Picture in picture's return button across spaces, a narrowed sidebar's rows, and a tab's renamed title sticking.",
+            ]
+        ),
         Notes(
             version: "1.0.18", date: "22 November 2026",
             headline: "Sync on from the start, news by email, and your fixes.",
@@ -714,13 +1202,16 @@ enum WhatsNew {
     ]
 }
 
-/// The card: what's new in this version, its switches right there, and
-/// the earlier ones still off.
+/// The card after an update, as simple as it can be (Drice, 28 Nov 2026:
+/// it must not list what is new, the details live in Settings › What's
+/// New): that Search was updated, one line, and the email box, in plain
+/// view, for whoever hasn't left an email yet. Close, and a quiet way to
+/// Settings › What's New.
 struct WhatsNewCard: View {
     let release: WhatsNew.Release
-    @ObservedObject var prefs: Preferences
     let close: () -> Void
-    let notes: () -> Void
+    /// Settings › What's New.
+    let settings: () -> Void
     /// A link from the card (the privacy page), opened in a tab.
     var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// For pictures: the email block's state, and whether it is offered
@@ -728,78 +1219,110 @@ struct WhatsNewCard: View {
     var optInStart: OptInForm.Phase = .idle
     var optInEmail = ""
     var optInForced: Bool? = nil
+    /// Where "Don't show this after updates" is kept.
+    @ObservedObject var prefs: Preferences = Shared.prefs
+    @ObservedObject private var language = Language.shared
 
-    /// The leading and earlier switches, read once as the card opens
-    /// (WhatsNew.rows): one turned on here stays in the list rather than
-    /// vanishing under the hand. The version's own are read as they stand.
-    @State private var listed: (leading: [WhatsNew.Toggle], own: [WhatsNew.Toggle], earlier: [WhatsNew.Toggle])?
-    /// Sync with iCloud's switch is its own, not a preference's.
-    @ObservedObject private var icloud = ICloudSync.shared
+    /// The words on the card, short on purpose (WhatsNewTests holds them).
+    static let title = "Search is up to date"
+    static let stopLabel = "Don't show this after updates"
+    static let lines = ["A few small improvements and fixes.", "New: addresses like umbrel.local now open."]
+
     /// The email block (OptIn.swift), read once as the card opens: offered
-    /// until an email has been given, and kept after one is, for its thanks.
+    /// on one card only (OptIn.cardOffers), and kept after an email is
+    /// given, for its thanks.
     @State private var offering: Bool?
     @ObservedObject private var reach = OptIn.Reach.shared
 
-    /// Pinned under the list, outside its scroll, so it is always in sight;
-    /// left off while the Mac is offline, where a press could only fail.
-    private var showsOptIn: Bool { (optInForced ?? offering ?? OptIn.offered()) && (optInForced != nil || reach.online) }
+    /// Left off while the Mac is offline, where a press could only fail.
+    private var showsOptIn: Bool { (optInForced ?? offering ?? OptIn.cardOffers()) && (optInForced != nil || reach.online) }
 
     var body: some View {
-        Plate("New in Search \(release.version)", width: 460, close: close) {
-            VStack(alignment: .leading, spacing: 14) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        rows((listed?.leading ?? []) + WhatsNew.rows(for: release, prefs: prefs).own)
-                        if let earlier = listed?.earlier, !earlier.isEmpty {
-                            Caption("ui.from_earlier_versions_in_case_you_missed_them", localized: true)
-                                .padding(.top, 6)
-                            rows(earlier)
-                        }
+        Plate(language.text("whatsnew.card.title", fallback: Self.title), width: 420, close: close) {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(Self.lines.enumerated()), id: \.offset) { index, line in
+                        Text(language.text("whatsnew.card.line.\(index)", fallback: line))
+                            .font(.system(size: 13))
+                            .foregroundStyle(Palette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .frame(maxHeight: showsOptIn ? 360 : 470)
-                .fixedSize(horizontal: false, vertical: true)
                 if showsOptIn {
                     OptInBlock(source: .whatsNew, open: open, start: optInStart, startEmail: optInEmail)
                 }
             }
         } foot: {
-            HStack {
-                Button(action: notes) {
-                    Text("ui.everything_that_s_new", bundle: Language.resources)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Button(language.text("whatsnew.card.see_changed", fallback: "See what changed"), action: settings)
+                        .buttonStyle(.plain)
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.muted)
+                        .accessibilityLabel(language.text("whatsnew.card.see_changed_accessibility", fallback: "See what changed, in Settings"))
+                    Spacer()
+                    Pill("ui.close", filled: true, action: close)
+                        .keyboardShortcut(.defaultAction)
+                        .accessibilityLabel(language.text("ui.close", fallback: "Close"))
+                }
+                Button { prefs.updateNote.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: prefs.updateNote ? "square" : "checkmark.square.fill")
+                            .font(.system(size: 12))
+                        Text(language.text("whatsnew.card.stop_label", fallback: Self.stopLabel))
+                            .font(.system(size: 11.5))
+                    }
+                    .foregroundStyle(Palette.muted)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                Spacer()
-                Pill("ui.close", filled: true, action: close)
+                .accessibilityLabel(language.text("whatsnew.card.stop_label", fallback: Self.stopLabel))
+                .accessibilityValue(prefs.updateNote
+                    ? language.text("whatsnew.card.stop_off", fallback: "off")
+                    : language.text("whatsnew.card.stop_on", fallback: "on"))
+                .accessibilityAddTraits(.isButton)
             }
         }
+        .onExitCommand(perform: close)
         .onAppear {
-            if offering == nil { offering = OptIn.offered() }
-            if listed == nil { listed = WhatsNew.rows(for: release, prefs: prefs) }
+            if offering == nil { offering = OptIn.cardOffers() }
+            // Seen once is enough: the next version's card leaves it out.
+            if optInForced == nil, showsOptIn { OptIn.markShown() }
         }
     }
+}
 
-    private func rows(_ toggles: [WhatsNew.Toggle]) -> some View {
-        Card {
-            ForEach(Array(toggles.enumerated()), id: \.offset) { index, toggle in
-                if index > 0 { Rule() }
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(LocalizedStringKey("whatsnew.toggle.\(toggle.key).title"), bundle: Language.resources)
-                            .font(.system(size: 13))
+/// The highlights, one per row: a small symbol, a bold title and one
+/// sentence. The card and Settings › What's New draw the same list.
+struct HighlightList: View {
+    @ObservedObject private var language = Language.shared
+    let highlights: [WhatsNew.Highlight]
+    var version: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            ForEach(Array(highlights.enumerated()), id: \.element.title) { index, item in
+                let title = version.map { language.text("whatsnew.release.\($0).highlight.\(index).title", fallback: item.title) } ?? item.title
+                let text = version.map { language.text("whatsnew.release.\($0).highlight.\(index).text", fallback: item.text) } ?? item.text
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: item.symbol)
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(Palette.muted)
+                        .frame(width: 22, height: 22)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(Palette.ink)
-                        Text(LocalizedStringKey("whatsnew.toggle.\(toggle.key).detail"), bundle: Language.resources)
-                            .font(.system(size: 11.5))
+                        Text(text)
+                            .font(.system(size: 12))
                             .foregroundStyle(Palette.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer(minLength: 8)
-                    Switch(on: Binding(get: { toggle.get(prefs) }, set: { toggle.set(prefs, $0) }))
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(language.format("whatsnew.highlight.accessibility", fallback: "%1$@. %2$@", title, text))
             }
         }
     }
@@ -835,7 +1358,7 @@ struct ReleaseNotesPanel: View {
     private func version(_ note: WhatsNew.Notes) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Search \(note.version)")
+                Text(language.format("whatsnew.search_version", fallback: "Search %1$@", note.version))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Palette.ink)
                 if !note.date.isEmpty {
@@ -844,7 +1367,7 @@ struct ReleaseNotesPanel: View {
                         .foregroundStyle(Palette.faint)
                 }
             }
-            Text(LocalizedStringKey("whatsnew.notes.\(note.version).headline"), bundle: Language.resources)
+            Text(language.text("whatsnew.notes.\(note.version).headline", fallback: note.headline))
                 .font(.system(size: 13))
                 .foregroundStyle(Palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
@@ -861,10 +1384,10 @@ struct ReleaseNotesPanel: View {
                 Text(LocalizedStringKey("whatsnew.section.\(section)"), bundle: Language.resources)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(Palette.muted)
-                ForEach(Array(lines.enumerated()), id: \.offset) { index, _ in
+                ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•").foregroundStyle(Palette.faint)
-                        Text(LocalizedStringKey("whatsnew.notes.\(version).\(section).\(index)"), bundle: Language.resources)
+                        Text(language.text("whatsnew.notes.\(version).\(section).\(index)", fallback: line))
                             .foregroundStyle(Palette.ink)
                             .fixedSize(horizontal: false, vertical: true)
                     }

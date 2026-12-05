@@ -24,7 +24,8 @@ enum ColumnMenu {
             menu.addItem(item)
         }
         add(Language.shared.text("ui.new_tab", fallback: "New Tab")) { [weak browser] in browser?.launch() }
-        if browser.prefs.showsPinFolders, !browser.websitePopup {
+        // Pins are a regular window's: the private window keeps none.
+        if browser.prefs.showsPinFolders, browser.regularWindow {
             add(Language.shared.text("ui.new_pin_folder", fallback: "New Folder")) { [weak browser] in _ = browser?.newPinFolder() }
             add(Language.shared.text("ui.new_live_folder", fallback: "New Live Folder…")) { [weak browser] in
                 guard let browser else { return }
@@ -36,7 +37,9 @@ enum ColumnMenu {
             add(Language.shared.text("ui.paste_and_go", fallback: "Paste and Go")) { [weak browser] in browser?.open(url, foreground: true) }
         }
         menu.addItem(.separator())
-        add(Language.shared.text("ui.hide_sidebar", fallback: "Hide Sidebar")) { [weak browser] in browser?.toggleFold() }
+        // As View says it: a hidden column, out over the page because the
+        // pointer brought it, is right-clicked only then, and ⌘S keeps it.
+        add(Language.shared.text(browser.foldTitle, fallback: browser.foldTitle)) { [weak browser] in browser?.toggleFold() }
         add(Language.shared.text("ui.sidebar_settings", fallback: "Sidebar Settings…")) { [weak browser] in
             browser?.settingsPage = .tabs
             browser?.tuning = true

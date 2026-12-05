@@ -96,6 +96,19 @@ final class Archive: ObservableObject {
         save()
     }
 
+    /// Removes archived tabs closed at or after `cutoff` (or all when nil),
+    /// matching granular Clear History (#1835).
+    func clear(since cutoff: Date?) {
+        guard let cutoff else {
+            clear()
+            return
+        }
+        let kept = tabs.filter { $0.closed < cutoff }
+        guard kept.count != tabs.count else { return }
+        tabs = kept
+        save()
+    }
+
     /// What the list shows: past the month, nothing, even before anything
     /// is next added; and, with words typed, what has all of them in its
     /// title or address.
@@ -155,7 +168,16 @@ extension Browser {
     /// History › Archived Tabs…, in a tab.
     var archiving: Bool {
         get { pageTab(.archive) != nil }
-        set { if newValue { show(InternalPage(.archive)) } else { putAway(.archive) } }
+        set {
+            if newValue {
+                // With the spaces out and Settings › Spaces' switch on,
+                // beside the tray instead (SpacesSpread.swift).
+                if !takenBySpread(.archive) { show(InternalPage(.archive)) }
+            } else {
+                leaveSpread(.archive)
+                putAway(.archive)
+            }
+        }
     }
 }
 
@@ -179,7 +201,7 @@ struct ArchivePanel: View {
                 if listed.isEmpty {
                     Card { Nothing(hunt.isEmpty ? empty : "Nothing matches.") }
                 } else {
-                    ScrollView(showsIndicators: false) {
+                    ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(lines(listed)) { line in
                                 switch line.kind {

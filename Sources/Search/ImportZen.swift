@@ -86,18 +86,44 @@ enum Zen {
         sidebar(in: source, profile: profile).map { ($0.spaces.count, $0.pinnedCount + $0.favorites.count) }
     }
 
-    /// One profile's, the newest way Zen has kept them first.
-    static func sidebar(inProfile folder: URL) -> ArcSidebar? {
-        // Since window sync: the file, else its newest good copy.
+    /// Zen's own session file since window sync, else its newest good
+    /// copy, in the order Zen itself recovers them.
+    static func sessionFiles(inProfile folder: URL) -> [URL] {
         let backups = folder.appendingPathComponent("zen-sessions-backup")
         let dated = ((try? FileManager.default.contentsOfDirectory(atPath: backups.path)) ?? [])
             .filter { $0.hasPrefix("zen-sessions-") && $0.hasSuffix(".jsonlz4") }
             .sorted(by: >)
             .prefix(5)
             .map { backups.appendingPathComponent($0) }
-        for file in [folder.appendingPathComponent("zen-sessions.jsonlz4"),
-                     backups.appendingPathComponent("clean.jsonlz4"),
-                     backups.appendingPathComponent("recovery.baklz4")] + dated {
+        return [folder.appendingPathComponent("zen-sessions.jsonlz4"),
+                backups.appendingPathComponent("clean.jsonlz4"),
+                backups.appendingPathComponent("recovery.baklz4")] + dated
+    }
+
+    /// The open tabs in that file — every space's, each with its space, as
+    /// one window — or none when it has no spaces (idea 1116).
+    static func sessionTabs(inProfile folder: URL) -> SessionImport.Snapshot {
+        for file in sessionFiles(inProfile: folder) {
+            guard let top = MozLz4.json(file, inside: folder), !((top["spaces"] as? [Any]) ?? []).isEmpty else { continue }
+            let window: [String: Any] = ["tabs": top["tabs"] ?? [], "groups": top["groups"] ?? [], "spaces": top["spaces"] ?? []]
+            return MozillaSession.read(["windows": [window]], leavingPins: true, salt: folder.lastPathComponent)
+        }
+        return .init()
+    }
+
+    /// A tab whose space the file it came from doesn't name — the session
+    /// store keeps only each tab's workspace id — came into the space on
+    /// screen with the rest, whatever space it was open in (#1872): its
+    /// space's name is read where the spaces themselves were.
+    static func nameSpaces(of read: inout SessionImport.Snapshot, inProfile folder: URL) {
+        guard read.spacesUnnamed, let names = sidebar(inProfile: folder)?.spaceNames else { return }
+        read.spaceNames.merge(names) { mine, _ in mine }
+    }
+
+    /// One profile's, the newest way Zen has kept them first.
+    static func sidebar(inProfile folder: URL) -> ArcSidebar? {
+        // Since window sync: the file, else its newest good copy.
+        for file in sessionFiles(inProfile: folder) {
             if let top = MozLz4.json(file, inside: folder), let found = parse(top), !found.spaces.isEmpty { return found }
         }
         // Before it: the tables in places.sqlite.
@@ -162,7 +188,10 @@ enum Zen {
             var chain: [String] = []
             var at = tab["groupId"] as? String
             var live = false
-            while let id = at, let folder = folders[id], chain.count < 64, !chain.contains(id) {
+            // Split views are left out of the chain, so a loop of them never
+            // grows it: the folders seen are what stop the walk.
+            var seen: Set<String> = []
+            while let id = at, let folder = folders[id], seen.count < 64, seen.insert(id).inserted {
                 if folder.live { live = true }
                 if !folder.split { chain.append(id) }
                 at = folder.parent
@@ -173,7 +202,8 @@ enum Zen {
         return ArcSidebar(favorites: essentials, favoritesByProfile: ["Default": essentials],
                           spaces: order.compactMap { id in
                               spaces[id].map { var space = $0; space.pinned = tree.nodes(in: id); return space }
-                          })
+                          },
+                          spaceNames: spaces.mapValues(\.name))
     }
 
     private struct Folder {
@@ -393,7 +423,8 @@ enum Zen {
         return ArcSidebar(favorites: essentials, favoritesByProfile: ["Default": essentials],
                           spaces: order.compactMap { id in
                               spaces[id].map { var space = $0; space.pinned = tree.nodes(in: id); return space }
-                          })
+                          },
+                          spaceNames: spaces.mapValues(\.name))
     }
 }
 

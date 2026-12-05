@@ -27,6 +27,12 @@ final class FetchEntry: ObservableObject, Identifiable {
     @Published private(set) var completedBytes: Int64 = 0
     @Published private(set) var totalBytes: Int64 = 0
     @Published private(set) var errorDescription: String?
+    /// Still downloading, but nothing has come in for `stallAfter`: a
+    /// server gone quiet or a connection dropped without an error, which
+    /// WebKit can take minutes to give up on. Only the row's word changes.
+    @Published private(set) var stalled = false
+    var stallAfter: TimeInterval = 10
+    private var stallWatch: Task<Void, Never>?
 
     private struct PartialFileVersion: Equatable {
         let volume: UInt64
@@ -59,6 +65,9 @@ final class FetchEntry: ObservableObject, Identifiable {
     /// History cleared while it was under way. `request` stays, for Resume
     /// and Retry, but its address is no longer offered or kept.
     @Published var addressForgotten = false
+    /// When it was asked for: a partial Clear History forgets the
+    /// addresses of the ones asked for in its range only.
+    let began = Date()
     /// For Copy Address on the row.
     var address: String? { addressForgotten ? nil : Keep.address(of: request?.url) }
     /// The page's own view while it is there; the row never keeps it, nor
@@ -68,6 +77,11 @@ final class FetchEntry: ObservableObject, Identifiable {
     var destination: URL?
     /// The name asked for, before " 2" and so on: a retry is numbered afresh.
     var retryName: String
+    /// Going to the downloads folder of its own accord, not to one you
+    /// picked: a refusal there is the folder's, and is asked about once.
+    var inDefaultFolder = false
+    /// Already asked about once after the folder refused it (idea 1324).
+    var askedAfterRefusal = false
     var download: WKDownload?
     @Published var pendingStop: StopAction?
     var operationID = UUID()
@@ -90,13 +104,29 @@ final class FetchEntry: ObservableObject, Identifiable {
         errorDescription = nil
         state = .downloading
         self.operationID = UUID()
+        watchForStall()
+    }
+
+    /// Starts the count again from now; each byte that comes in calls it.
+    private func watchForStall() {
+        stallWatch?.cancel()
+        if stalled { stalled = false }
+        let wait = stallAfter
+        stallWatch = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled, let self, self.state == .downloading else { return }
+            self.stalled = true
+        }
     }
 
     func record(_ progress: Progress, trackFile: Bool = true) {
         // Set only on a change: each one draws the download's row again.
         let completed = max(0, progress.completedUnitCount)
         let total = max(0, progress.totalUnitCount)
-        if completedBytes != completed { completedBytes = completed }
+        if completedBytes != completed {
+            completedBytes = completed
+            if state == .downloading { watchForStall() }
+        }
         if totalBytes != total { totalBytes = total }
         let now = total > 0 ? min(1, max(0, Double(completed) / Double(total))) : nil
         if fraction != now { fraction = now }
@@ -223,6 +253,8 @@ final class FetchEntry: ObservableObject, Identifiable {
         pendingStop = nil
         operationID = UUID()
         errorDescription = nil
+        stallWatch?.cancel()
+        stalled = false
         fraction = nil
         completedBytes = 0
         totalBytes = 0
@@ -233,6 +265,29 @@ final class FetchEntry: ObservableObject, Identifiable {
         guard error.domain == NSURLErrorDomain else { return false }
         return [NSURLErrorCannotCreateFile, NSURLErrorCannotOpenFile, NSURLErrorCannotWriteToFile,
                 NSURLErrorCannotMoveFile, NSURLErrorCannotRemoveFile].contains(error.code)
+    }
+
+    /// The folder said no: WebKit's "Cannot create file" (the Networking
+    /// process writes the file, and macOS's Files and Folders privacy can
+    /// keep it out of Downloads even when Search itself may write there),
+    /// or a permission error from the file system, as itself or beneath.
+    nonisolated static func refusedByFolder(_ error: Error) -> Bool {
+        var error: NSError? = error as NSError
+        while let found = error {
+            switch found.domain {
+            case NSURLErrorDomain where [NSURLErrorCannotCreateFile, NSURLErrorCannotOpenFile,
+                                         NSURLErrorNoPermissionsToReadFile].contains(found.code):
+                return true
+            case NSCocoaErrorDomain where [NSFileWriteNoPermissionError, NSFileNoSuchFileError,
+                                           NSFileWriteVolumeReadOnlyError, NSFileWriteUnknownError].contains(found.code):
+                return true
+            case NSPOSIXErrorDomain where [Int(EPERM), Int(EACCES), Int(EROFS)].contains(found.code):
+                return true
+            default:
+                error = found.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+        }
+        return false
     }
 
     private static func reason(for error: Error) -> String {
@@ -328,6 +383,10 @@ final class Fetches: ObservableObject {
 
     private var running: [ObjectIdentifier: Running] = [:]
     private var leaving: DispatchWorkItem?
+
+    /// How many downloads are actively transferring right now, private ones
+    /// included, so Quit can warn before stopping them (#1528, idea 1154).
+    var activeCount: Int { running.count }
 
     /// A download has begun. Private downloads are tracked for cleanup and
     /// aggregate progress, but never become entries in the shared panel.
@@ -480,6 +539,7 @@ final class Fetches: ObservableObject {
     /// and no others. It shows no page and runs no extension.
     private static func view(for entry: FetchEntry, store: WKWebsiteDataStore) -> (WKWebView, Bool) {
         if let page = entry.webView, page.configuration.websiteDataStore === store { return (page, false) }
+        Store.network()
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = store
         configuration.processPool = Web.pool
@@ -676,8 +736,12 @@ struct FetchDoor: View {
     /// both copies hear the list being asked for: the hidden one standing the
     /// card beside a button nobody sees put it at the column's top (#1350).
     let live: Bool
+    @Environment(\.greys) private var greys
 
     @State private var hovering = false
+    /// The check a finished download shows for a moment, with Settings ›
+    /// Appearance › Animate downloads (DownloadFlight.check).
+    @State private var checkGone = false
     /// Its view, for the card to stand beside. Held, not drawn from.
     @State private var spot = Spot()
 
@@ -700,6 +764,9 @@ struct FetchDoor: View {
         fetches.showing || !fetches.entries.isEmpty || prefs.alwaysShowsDownloads || hanging
     }
 
+    private var wantsCheck: Bool { prefs.animatesDownloads && !Motion.reduced }
+    private var checking: Bool { fetches.done && wantsCheck && !checkGone }
+
     private func float(_ on: Bool) {
         guard on else { return DownloadsFloat.hide(for: browser, animated: true) }
         guard live, let view = spot.view, view.window != nil else { return }
@@ -711,38 +778,16 @@ struct FetchDoor: View {
         // button: an arrow at rest, the circle while a file comes in.
         if Self.shows(fetches, prefs, hanging: browser.downloadsHanging) {
             Button { browser.showDownloads(toggles: true) } label: {
-                ZStack {
-                    if !fetches.showing {
-                        Image(systemName: "arrow.down.circle")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(hovering ? Palette.ink.opacity(0.7) : Palette.muted)
-                            .transition(.opacity)
-                    } else if fetches.done {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Palette.ink.opacity(0.75))
-                            .transition(.opacity)
-                    } else if let fraction = fetches.fraction {
-                        Circle()
-                            .stroke(Palette.muted.opacity(0.3), lineWidth: 1.5)
-                        Circle()
-                            .trim(from: 0, to: max(0.02, fraction))
-                            .stroke(Palette.ink.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                            .animation(.easeOut(duration: 0.2), value: fraction)
-                    } else {
-                        // No size given: turning, on Core Animation's time.
-                        Ring(size: 12)
-                    }
-                }
-                .frame(width: 12, height: 12)
+                FetchGlyph(fetches: fetches, rest: hovering ? Palette.ink.opacity(0.7) : Palette.muted,
+                           check: checking)
                 // A quick file's ring is gone before anyone looks, and people
                 // click again. A timeline rather than a state set and set back:
                 // it rests at 1 however it ends, a second download only takes
                 // over from where the first has got to, and nothing runs after.
-                // Only the count changing starts it, and the button that a
-                // download brings in sees no change: it has its scale-in alone.
-                .keyframeAnimator(initialValue: CGFloat(1), trigger: fetches.started) { icon, scale in
+                // A download beginning beats it (below), and the button that
+                // a download brings in hears none: it has its scale-in alone.
+                // A download's flight beats it as it lands (DownloadFlight).
+                .keyframeAnimator(initialValue: CGFloat(1), trigger: browser.doorBeat) { icon, scale in
                     icon.scaleEffect(scale)
                 } keyframes: { _ in
                     let pulse = Self.pulse(reduced: Motion.reduced, light: Motion.light)
@@ -751,23 +796,95 @@ struct FetchDoor: View {
                 }
                 .frame(width: 26, height: 26)
                 .background(
+                    // A door's hover (Door), on any ground: an opaque grey
+                    // stood darker than its neighbours' on glass (idea 1034).
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(hovering ? Palette.hover : .clear)
+                        .fill(hovering ? greys.hover : .clear)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .buttonStyle(.plain)
             .onHover { hovering = $0 }
             .shortcutHelp(Language.shared.text("page.downloads", fallback: "Downloads"), "history.downloads")
-            .background(ButtonSpot { spot.view = $0; if browser.downloadsHanging { float(true) } })
+            .background(ButtonSpot { view in
+                spot.view = view
+                if live { browser.doorSpot.view = view }
+                if browser.downloadsHanging { float(true) }
+            })
+            // Every window's button pulses as a download begins, as before;
+            // the window a flight is coming to waits for it to land.
+            .onChange(of: fetches.started) { _, _ in
+                if live, browser.flight == nil { browser.doorBeat += 1 }
+            }
+            .onChange(of: fetches.done) { _, done in
+                checkGone = false
+                guard done, wantsCheck else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + DownloadFlight.check) {
+                    withAnimation(.easeOut(duration: DownloadFlight.checkFade)) { checkGone = true }
+                }
+            }
             .onChange(of: browser.downloadsHanging) { _, on in float(on) }
             // The doors moving while the list hangs: it follows them.
-            .onChange(of: live) { _, _ in float(browser.downloadsHanging) }
-            .onDisappear { DownloadsFloat.hide(for: browser) }
+            .onChange(of: live) { _, live in
+                float(browser.downloadsHanging)
+                if live { browser.doorSpot.view = spot.view }
+            }
+            .onDisappear {
+                DownloadsFloat.hide(for: browser)
+                if browser.doorSpot.view === spot.view { browser.doorSpot.view = nil }
+            }
             .transition(.scale(scale: 0.6).combined(with: .opacity))
             .animation(Motion.quick, value: fetches.done)
+            .animation(.easeOut(duration: DownloadFlight.checkFade), value: checkGone)
             .animation(Motion.quick, value: fetches.showing)
             .animation(Motion.quick, value: hovering)
         }
+    }
+}
+
+/// What the downloads button shows: an arrow at rest, the ring while files
+/// come in, and once they are in an arrow, or with Settings › Appearance ›
+/// Animate downloads, a check for a moment. Also the tab at the window's
+/// edge, the column folded away (DownloadsEdge).
+struct FetchGlyph: View {
+    @ObservedObject var fetches: Fetches
+    /// The resting arrow's colour.
+    var rest: Color = Palette.muted
+    var ink: Color = Palette.ink
+    var check = false
+
+    var body: some View {
+        ZStack {
+            if !fetches.showing {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(rest)
+                    .transition(.opacity)
+            } else if fetches.done {
+                if check {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(ink.opacity(0.75))
+                        .transition(.opacity)
+                } else {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(ink.opacity(0.75))
+                        .transition(.opacity)
+                }
+            } else if let fraction = fetches.fraction {
+                Circle()
+                    .stroke(Palette.muted.opacity(0.3), lineWidth: 1.5)
+                Circle()
+                    .trim(from: 0, to: max(0.02, fraction))
+                    .stroke(ink.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(Motion.timed(.easeOut(duration: 0.2)), value: fraction)
+            } else {
+                // No size given: turning, on Core Animation's time.
+                Ring(size: 12)
+            }
+        }
+        .frame(width: 12, height: 12)
     }
 }

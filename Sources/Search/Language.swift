@@ -103,7 +103,9 @@ final class Language: ObservableObject {
     }
 
     func text(_ key: String, fallback: String) -> String {
-        bundle.localizedString(forKey: key, value: fallback, table: nil)
+        let sentinel = "\u{0007}"
+        let resolved = bundle.localizedString(forKey: key, value: sentinel, table: nil)
+        return resolved == sentinel ? fallback : resolved
     }
 
     func format(_ key: String, fallback: String, _ arguments: CVarArg...) -> String {

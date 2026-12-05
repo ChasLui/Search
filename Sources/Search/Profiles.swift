@@ -58,7 +58,18 @@ final class Profiles: ObservableObject {
     private nonisolated static var file: URL { Store.file("profiles.json") }
 
     nonisolated static func read() -> [Profile] {
-        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Profile].self, from: $0) } ?? []
+        var saved: [Profile] = []
+        if let data = try? Data(contentsOf: file) {
+            if let list = try? JSONDecoder().decode([Profile].self, from: data) {
+                saved = list
+            } else {
+                // Read as none, every other profile and its spaces were out
+                // of reach (idea 1458): set aside, the newest copy that
+                // reads brought back.
+                let kept = Store.recover(file) { (try? JSONDecoder().decode([Profile].self, from: $0)) != nil }
+                saved = kept.flatMap { try? JSONDecoder().decode([Profile].self, from: $0) } ?? []
+            }
+        }
         let personal = saved.first(where: \.isPersonal).map { Profile(id: Profile.personalID, name: $0.name, home: $0.home) } ?? .personal
         let others = saved.filter { !$0.isPersonal }
         // Where Personal stands in the file is where it was moved to; a file
@@ -78,7 +89,8 @@ final class Profiles: ObservableObject {
         }
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         try? FileManager.default.createDirectory(at: Profiles.file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: Profiles.file, options: .atomic)
+        Backups.before(replacing: Profiles.file, with: data.count)
+        if (try? data.write(to: Profiles.file, options: .atomic)) != nil { Backups.wrote(Profiles.file, data) }
     }
 
     // MARK: - what each holds
@@ -188,12 +200,14 @@ final class Profiles: ObservableObject {
         let gone = all.filter { $0.profileID == id }
         Spaces.write(all.filter { $0.profileID != id })
         for space in gone {
-            Session.erase(space: space.id)
+            Session.erase(space: space.id, .forGood)
             Pins.forget(space.id)
             // A space with sign-ins of its own has a store of its own.
             if space.sharesSignIns != true { Spaces.erase(space.id) }
         }
         Pins.forgetShared(of: id)
+        // Their tabs and pins as Backups kept them go too.
+        Backups.forget(spaces: gone.map(\.id))
         Spaces.eraseStore(Profiles.stores.removeValue(forKey: id), id: id)
         Profiles.histories.removeValue(forKey: id)?.retire()
         Profiles.bookmarkLists.removeValue(forKey: id)?.retire()
@@ -212,6 +226,24 @@ final class Profiles: ObservableObject {
     func spaces(of id: UUID) -> [Space] { Spaces.read(profile: id) }
 }
 
+extension Profiles {
+    /// Profile 1–9 (Settings › Shortcuts): the Nth in the profiles' order,
+    /// as File › Profile would bring it. Nothing past the last (#1437).
+    static func go(index: Int, from browser: Browser) {
+        let list = shared.list
+        guard shared.several, list.indices.contains(index), list[index].id != browser.profileID else { return }
+        Browsers.open(profile: list[index].id)
+    }
+
+    /// Next Profile and Previous Profile: the one after or before this
+    /// window's, round from the last to the first (#1437).
+    static func step(_ step: Int, from browser: Browser) {
+        let list = shared.list
+        guard shared.several, let here = list.firstIndex(where: { $0.id == browser.profileID }) else { return }
+        go(index: (here + step + list.count) % list.count, from: browser)
+    }
+}
+
 extension Browsers {
     /// A window of this profile: the one already open in front, or a new
     /// one at the space it was last in, its tabs read back from the
@@ -220,10 +252,10 @@ extension Browsers {
     /// the one in front instead (see OneWindow.swift).
     @discardableResult
     static func open(profile id: UUID) -> Browser {
-        if OneWindow.on, let here = front, here.isOpen, !here.isPopup, here.profileID != id {
+        if OneWindow.on, let here = front, here.isOpen, here.regularWindow, here.profileID != id {
             return join(profile: id, from: here)
         }
-        if let open = all.last(where: { $0.profileID == id && ($0.isOpen || $0.tucked) && !$0.isPopup }) {
+        if let open = all.last(where: { $0.profileID == id && ($0.isOpen || $0.tucked) && $0.regularWindow }) {
             show(open)
             return open
         }
@@ -332,24 +364,54 @@ enum ProfileMenu {
 // MARK: - Settings
 
 /// Settings › Spaces & Pins: once there is more than one profile, each
-/// with its spaces, Open, Rename… and Delete…, under the Profiles row.
+/// with its spaces, arrows to move it, Open, Rename… and Delete…, under the
+/// Profiles row. The order is the one profiles keep everywhere else.
 struct ProfileList: View {
     @ObservedObject var browser: Browser
     @ObservedObject var profiles = Profiles.shared
 
     var body: some View {
         if profiles.several {
-            ForEach(profiles.list) { profile in
+            ForEach(Array(profiles.list.enumerated()), id: \.element.id) { index, profile in
                 Rule()
                 ProfilesSettings.Row(profile: profile, current: profile.id == browser.profileID,
-                                     spaces: profiles.spaces(of: profile.id).map(\.name))
+                                     spaces: profiles.spaces(of: profile.id).map(\.name),
+                                     index: index, count: profiles.list.count)
             }
         }
     }
 }
 
-/// Profiles in a card of its own: New Profile…, and once there is more
-/// than one, each with its spaces, Rename… and Delete….
+private struct OrderButtons: View {
+    @ObservedObject private var language = Language.shared
+    let name: String
+    let index: Int
+    let count: Int
+    let move: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            button("chevron.up", label: language.format("profiles.move_up", fallback: "Move %1$@ up", name), enabled: index > 0, step: -1)
+            button("chevron.down", label: language.format("profiles.move_down", fallback: "Move %1$@ down", name), enabled: index + 1 < count, step: 1)
+        }
+    }
+
+    private func button(_ symbol: String, label: String, enabled: Bool, step: Int) -> some View {
+        Button { move(step) } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.3)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+/// Profiles in a card of its own.
 struct ProfilesSettings: View {
     @ObservedObject var browser: Browser
     @ObservedObject var profiles = Profiles.shared
@@ -359,23 +421,26 @@ struct ProfilesSettings: View {
             Line("ui.profiles", "ui.separate_sets_of_spaces_each_with_its_own_sign_ins_hist", localizedTitle: true, localizedDetail: true) {
                 Pill("ui.new_profile") { ProfileMenu.askNew() }
             }
-            if profiles.several {
-                ForEach(profiles.list) { profile in
-                    Rule()
-                    Row(profile: profile, current: profile.id == browser.profileID, spaces: profiles.spaces(of: profile.id).map(\.name))
-                }
-            }
+            ProfileList(browser: browser)
         }
     }
 
     struct Row: View {
+        @ObservedObject private var language = Language.shared
         let profile: Profile
         let current: Bool
         let spaces: [String]
+        let index: Int
+        let count: Int
 
         var body: some View {
-            Line(profile.name + (current ? " — this window" : ""), spaces.joined(separator: ", ")) {
+            Line(current ? language.format("profiles.current_window", fallback: "%1$@ — this window", profile.name) : profile.name, spaces.joined(separator: ", ")) {
                 HStack(spacing: 6) {
+                    if count > 1 {
+                        OrderButtons(name: profile.name, index: index, count: count) { step in
+                            Profiles.shared.move(profile.id, by: step)
+                        }
+                    }
                     if !current { Pill("ui.open") { Browsers.open(profile: profile.id) } }
                     Pill("ui.rename") {
                         Ask.name("Rename Profile", placeholder: profile.name, initial: profile.name, confirm: "Rename") {

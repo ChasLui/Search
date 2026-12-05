@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import SystemConfiguration
 
-// Sync with your other Macs, through a folder you choose.
+// Sync Macs through a folder (once "Sync with your other Macs"): a folder you choose.
 //
 // THE DECISION (17 Nov 2026): a folder, not iCloud's own APIs.
 //   - CloudKit and NSUbiquitousKeyValueStore need an iCloud container and
@@ -20,7 +20,8 @@ import SystemConfiguration
 //   Drive, Dropbox, a shared disk — and whatever moves that folder between
 //   Macs does the rest. No account, no server, nothing of ours in between.
 //
-// Off unless turned on (Settings › General › Sync with your other Macs).
+// Off unless turned on (Settings › General › Sync and other devices ›
+// Sync Macs through a folder; "Sync with your other Macs" until 1.0.20).
 //
 // In the folder, "Search Sync/<scope>/<device>.json": one file per Mac per
 // scope, written only by that Mac, so two Macs never write the same file.
@@ -63,11 +64,15 @@ enum SyncSettings {
         raw("glyph", \.glyph),
         raw("search.engine", \.engine),
         coded("search.custom", \.customEngine),
+        coded("search.customSuggest", \.customSuggest),
         coded("search.suggest", \.engineSuggests),
         coded("search.keywords", \.keywords),
         coded("spaces", \.usesSpaces),
         coded("pins.list", \.listsPins),
-        coded("pins.home", \.pinsGoHome),
+        // Pins keep their site with no switch since 27 Nov 2026 (Retired):
+        // still sent, as Macs from before read it, but another Mac's old off
+        // no longer turns it off here (a test world still takes it).
+        retired(coded("pins.home", \.pinsGoHome)),
         raw("tabs.close.after", \.tabLife),
         raw("tabs.newPlace", \.newTabPlace),
         coded("tabs.shortcuts", \.showsTabShortcuts),
@@ -81,10 +86,19 @@ enum SyncSettings {
 
     /// Their keys, readable anywhere (SyncItems.understood).
     static let known: Set<String> = [
-        "look", "glyph", "search.engine", "search.custom", "search.suggest", "search.keywords", "spaces",
+        "look", "glyph", "search.engine", "search.custom", "search.customSuggest", "search.suggest",
+        "search.keywords", "spaces",
         "pins.list", "pins.home", "tabs.close.after", "tabs.newPlace", "tabs.shortcuts", "shield",
         "privacy.clickIDs", "privacy.gpc", "bookmarks.bar", "bookmarks.side", "quit.confirm",
     ]
+
+    /// A setting whose switch was taken out: read and sent as before, never
+    /// taken from another Mac outside a test world.
+    private static func retired(_ setting: Setting) -> Setting {
+        Setting(key: setting.key, read: setting.read, write: { prefs, text in
+            if Retired.synced { setting.write(prefs, text) }
+        })
+    }
 
     private static func coded<T: Codable & Equatable>(_ key: String, _ path: ReferenceWritableKeyPath<Preferences, T>) -> Setting {
         Setting(key: key, read: { SyncMerge.text($0[keyPath: path]) }, write: { prefs, text in
@@ -102,9 +116,23 @@ enum SyncSettings {
         })
     }
 
-    @MainActor static func items(_ prefs: Preferences) -> [String: String] {
+    /// Settings whose default has changed. On a Mac where one was never
+    /// chosen, the new default is not a choice: it must not be stamped as an
+    /// edit and win over a value another Mac chose. Until chosen here, such a
+    /// setting reads as what the Macs last agreed (`agreed`), and is taken.
+    static let defaultChanged: Set<String> = ["glyph"]
+
+    @MainActor static func items(_ prefs: Preferences, agreed: [String: String] = [:],
+                                 store: UserDefaults = Store.settings) -> [String: String] {
         var out: [String: String] = [:]
-        for setting in all { out["set:" + setting.key] = setting.read(prefs) }
+        for setting in all {
+            let key = "set:" + setting.key
+            if defaultChanged.contains(setting.key), store.object(forKey: setting.key) == nil, let held = agreed[key] {
+                out[key] = held
+            } else {
+                out[key] = setting.read(prefs)
+            }
+        }
         return out
     }
 
@@ -131,17 +159,29 @@ final class Sync: ObservableObject {
 
     nonisolated static let folderKey = "sync.folder"
     nonisolated static let deviceKey = "sync.device"
+    /// ThisMac.fingerprint of the Mac that made sync.device.
+    nonisolated static let deviceMacKey = "sync.device.mac"
     /// The folder Search makes inside the one chosen.
     nonisolated static let inside = "Search Sync"
 
     /// This Mac's id in the folder: made once, kept with the settings, so
     /// each test world (SEARCH_PROBE=<name>) is a Mac of its own.
-    let device: String = {
-        if let kept = Store.settings.string(forKey: Sync.deviceKey), !kept.isEmpty { return kept }
+    let device: String = Sync.device(in: Store.settings, mac: ThisMac.fingerprint)
+
+    /// This Mac's id, made once. Settings copied from another Mac
+    /// (Migration Assistant) carry that Mac's: both would write the same
+    /// file in the folder, so this one makes its own (ICloudLedger.claimed).
+    nonisolated static func device(in defaults: UserDefaults, mac: String?) -> String {
+        let keptMac = defaults.string(forKey: deviceMacKey)
+        if let kept = defaults.string(forKey: deviceKey), !kept.isEmpty, keptMac == nil || mac == nil || keptMac == mac {
+            if keptMac == nil, let mac { defaults.set(mac, forKey: deviceMacKey) }
+            return kept
+        }
         let made = UUID().uuidString
-        Store.settings.set(made, forKey: Sync.deviceKey)
+        defaults.set(made, forKey: deviceKey)
+        if let mac { defaults.set(mac, forKey: deviceMacKey) }
         return made
-    }()
+    }
 
     private var bag: Set<AnyCancellable> = []
     private var timer: Timer?
@@ -212,6 +252,7 @@ final class Sync: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pass() }
         }
+        timer?.tolerance = 5 // Lets macOS batch this wakeup with others.
         schedule(after: 1)
     }
 
@@ -263,9 +304,9 @@ final class Sync: ObservableObject {
         defer { running = false }
         var seen = Set<String>()
         let prefs = Shared.prefs
-        seen.formUnion(run(scope: "app", in: root, current: { _ in SyncSettings.items(prefs) }, apply: { live in
+        seen.formUnion(run(scope: "app", in: root, current: { SyncSettings.items(prefs, agreed: $0) }, apply: { live in
             SyncSettings.apply(live, to: prefs)
-        }))
+        }, always: true))
         for profile in Profiles.shared.list {
             seen.formUnion(run(scope: Sync.scope(profile.id), in: root,
                                current: { Sync.items(of: profile.id, base: $0) },
@@ -277,8 +318,11 @@ final class Sync: ObservableObject {
 
     /// One scope: stamped, merged with the other Macs' files, applied, and
     /// written. The names of the other Macs read.
+    /// `always`: apply the merged items even when they match `current` —
+    /// settings, whose `current` may stand in what was agreed for what this
+    /// Mac shows (SyncSettings.defaultChanged); applying writes only what differs.
     private func run(scope: String, in root: URL, current: ([String: String]) -> [String: String],
-                     apply: ([String: String]) -> Void) -> [String] {
+                     apply: ([String: String]) -> Void, always: Bool = false) -> [String] {
         let files = FileManager.default
         let folder = root.appendingPathComponent(scope, isDirectory: true)
         do {
@@ -324,7 +368,7 @@ final class Sync: ObservableObject {
         let merged = SyncMerge.pass(current: here, base: state, theirs: theirs, device: device, now: now,
                                     understood: SyncItems.understood)
         let live = SyncMerge.live(merged)
-        if live != here { apply(live) }
+        if live != here || always { apply(live) }
         if merged != base, let data = try? JSONEncoder().encode(merged) {
             try? files.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: stateURL, options: .atomic)
@@ -408,11 +452,11 @@ final class Sync: ObservableObject {
     /// its pins, and, for one with sign-ins of its own, those too.
     private static func removeSpace(_ space: Space, profile: UUID) {
         if let window = Browsers.all.first(where: { $0.profileID == profile && !$0.isPopup && $0.spaces.contains { $0.id == space.id } }) {
-            window.deleteSpace(space.id)
+            window.deleteSpace(space.id, bySync: true)
             return
         }
         Spaces.write(Spaces.read(profile: profile).filter { $0.id != space.id }, profile: profile)
-        Session.erase(space: space.id)
+        Session.erase(space: space.id, .bySync)
         Pins.forget(space.id)
         if space.sharesSignIns != true { Spaces.erase(space.id) }
     }

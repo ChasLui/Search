@@ -16,6 +16,7 @@ struct ShortcutsPage: View {
     /// By name, or by key as the menus write it: "tab" and "⌘T" both find New Tab.
     private func shown(_ command: Command) -> Bool {
         if command.section == .spaces, !prefs.usesSpaces { return false }
+        if command.section == .profiles, !Profiles.shared.several { return false }
         if Command.ai.contains(command.id), !browser.prefs.ai { return false }
         if Command.dusk.contains(command.id), !browser.prefs.darkensPages { return false }
         if Command.archive.contains(command.id), prefs.tabLife == .never { return false }
@@ -245,6 +246,15 @@ private struct KeyBox: View {
                 Language.shared.format("announcement.shortcut_moved", fallback: "%1$@ moved from %2$@",
                                        combo.display, Command.named(other.id)?.localizedTitle ?? other.title)
             })
+        }
+        // A key macOS keeps for itself, as Spotlight's ⌘Space, reaches
+        // Search only while macOS lets go of it (#1956): said, not refused.
+        if HotKey.usedByMacOS(code: event.keyCode, modifiers: HotKey.modifiers(of: combo)) {
+            browser.announce("macOS uses \(combo.display) too: change it in System Settings › Keyboard › Keyboard Shortcuts",
+                             localizedKey: "announcement.shortcut_macos_conflict", arguments: [combo.display])
+        } else if combo == KeyCombo("space") {
+            browser.announce("⌘Space is yours while Spotlight doesn’t use it",
+                             localizedKey: "announcement.shortcut_cmd_space_spotlight")
         }
     }
 

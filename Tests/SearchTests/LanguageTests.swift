@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class LanguageTests: XCTestCase {
     override class func setUp() {
-        setenv("SEARCH_PROBE", "language-\(getpid())", 1)
+        TestWorld.enter()
         super.setUp()
     }
 
@@ -113,11 +113,11 @@ final class LanguageTests: XCTestCase {
         defer { language.select(before) }
         let item = try XCTUnwrap(SettingsIndex.item("search.suggest"))
         language.select(.simplifiedChinese)
-        XCTAssertEqual(item.localizedDetail, "输入内容时会发送给搜索引擎")
-        XCTAssertEqual(item.localizedMore, "建议显示在地址栏下方。无痕标签页和网址输入不会发送。")
+        XCTAssertEqual(item.localizedDetail, "输入的内容会发送给搜索引擎以提供搜索建议")
+        XCTAssertEqual(item.localizedMore, "搜索建议显示在地址栏下方。自定义搜索引擎可在“使用以下搜索引擎”中设置建议网址。无痕标签页和网址输入绝不会发送。")
         XCTAssertEqual(language.format("settings.search.sent_to", fallback: "What you type is sent to %1$@ as you type", "Google"),
                        "输入时，内容会发送至 Google")
-        XCTAssertEqual(language.text("settings.search.no_suggestions", fallback: ""), "自定义搜索引擎不提供建议，因此不会发送内容")
+        XCTAssertEqual(language.text("settings.search.no_suggestions", fallback: ""), "自定义搜索引擎在设置建议网址前不提供建议，因此不会发送内容")
         XCTAssertEqual(language.text("settings.search.custom_engine", fallback: ""), "自定义")
         language.select(.english)
         XCTAssertEqual(item.localizedDetail, item.detail)

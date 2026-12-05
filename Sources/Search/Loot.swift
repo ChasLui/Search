@@ -20,6 +20,17 @@ struct Keep: Codable, Identifiable, Equatable {
     var url: URL { URL(fileURLWithPath: path) }
     var stillThere: Bool { FileManager.default.fileExists(atPath: path) }
 
+    /// What the row carries when dragged out of the list (idea 566): the
+    /// file itself, as a Finder file's drag does, so a page takes it as an
+    /// upload and another app as the file. None once it has gone from where
+    /// it was saved.
+    var dragged: NSItemProvider? {
+        guard stillThere else { return nil }
+        let provider = NSItemProvider(object: url as NSURL)
+        provider.suggestedName = name
+        return provider
+    }
+
     /// The address as another app can fetch it. A blob: or data: one means
     /// nothing outside its page, and a data: one is the whole file again. A
     /// password in the address goes in neither the list's file nor the
@@ -42,6 +53,13 @@ extension Shared {
     @MainActor static func forgetDownloadAddresses() {
         loot.forgetAddresses()
         fetches.entries.forEach { $0.addressForgotten = true }
+    }
+
+    /// History cleared from `cutoff` on (#1835): the addresses of the files
+    /// fetched since then, and of the ones still coming in that began since.
+    @MainActor static func forgetDownloadAddresses(since cutoff: Date) {
+        loot.forgetAddresses(since: cutoff)
+        fetches.entries.filter { $0.began >= cutoff }.forEach { $0.addressForgotten = true }
     }
 }
 
@@ -76,6 +94,13 @@ final class Loot: ObservableObject {
     func forgetAddresses() {
         guard kept.contains(where: { $0.address != nil }) else { return }
         for index in kept.indices { kept[index].address = nil }
+        save()
+    }
+
+    /// The same, for the files fetched at or after `cutoff` only.
+    func forgetAddresses(since cutoff: Date) {
+        guard kept.contains(where: { $0.address != nil && $0.date >= cutoff }) else { return }
+        for index in kept.indices where kept[index].date >= cutoff { kept[index].address = nil }
         save()
     }
 

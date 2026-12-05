@@ -4,9 +4,9 @@ import Foundation
 // handful of words that mean "go here in the app" rather than "go here on
 // the web". Only the whole word runs on Return, so a search that starts
 // with one still searches; part of a word is just offered lower in the
-// list. Off by default (Settings › Spaces & Pins ›
-// Opening and starting › Address bar commands): nobody typing "settings" into a browser
-// expects the app to open its own panel instead of asking Google.
+// list. On unless turned off (Settings › Spaces & Pins › Opening and
+// starting › Address bar commands), since 25 Nov 2026 (Drice): whoever
+// wants "settings" alone sent to their search engine turns it off.
 //
 // With it on, every menu command (Shortcuts.swift's Command) is offered
 // too, as in Arc's Command Bar, found by the words of its name, and every
@@ -108,7 +108,7 @@ enum AddressCommand: Equatable {
     func run(on browser: Browser) {
         switch self {
         case .settings: browser.tuning = true
-        case .newTab: browser.newTab()
+        case .newTab: browser.newTabByHand()
         case .newPrivateTab: browser.newShyTab()
         case .newSpace: browser.askForSpace()
         case .bookmarks: browser.bookmarking = true
@@ -160,20 +160,53 @@ enum AddressCommand: Equatable {
     private static let needsPage: Set<String> = [
         "file.share", "file.savePage", "file.exportPDF", "file.print", "edit.copyCleanLink", "view.reader",
         "view.summarize", "view.ask", "tabs.duplicate", "tabs.copyAddress", "tabs.copyMarkdown", "bookmarks.add",
-        "view.style",
+        "view.style", "view.developerMode", "tabs.sleep",
     ]
     /// More words for a few, the ones other browsers use.
     private static let alsoCalled: [String: String] = [
         "view.reader": "reader view", "tabs.mute": "mute", "view.float": "picture in picture pip",
         "view.inspector": "devtools developer tools", "bookmarks.add": "bookmark", "view.hide": "zapper",
-        "view.style": "boost css",
+        "view.style": "boost css", "view.developerMode": "dev localhost cache inspector",
+        "tabs.sleep": "discard suspend hibernate",
     ]
+    /// Chinese aliases for menu commands whose phrasing varies across browsers.
+    private static let alsoCalledChinese: [String: String] = [
+        "view.reader": "阅读器 阅读视图",
+        "tabs.mute": "静音 停止声音",
+        "view.float": "画中画 悬浮视频",
+        "view.inspector": "开发者工具 网页检查器 调试",
+        "bookmarks.add": "添加书签 收藏",
+        "view.hide": "隐藏元素 屏蔽元素",
+        "view.style": "样式 网站样式",
+        "view.developerMode": "开发者 开发者模式 调试 本地 缓存 检查器",
+        "view.alwaysOnTop": "置顶 窗口置顶 始终置顶",
+        "file.exportSpaces": "导出空间 备份空间",
+        "file.exportBookmarks": "导出书签 备份书签",
+        "file.stopAgent": "停止代理 停止智能体 断开代理",
+        "tabs.visitedBack": "上一个访问 上个访问 返回标签",
+        "tabs.visitedForward": "下一个访问 下个访问 前进标签",
+        "tabs.closeAbove": "关闭上方 关闭上面 关闭左侧",
+        "tabs.closeBelow": "关闭下方 关闭下面 关闭右侧",
+        "tabs.sleep": "休眠 睡眠 挂起 标签页休眠",
+        "profiles.next": "个人资料 切换个人资料 下一个个人资料",
+        "profiles.previous": "个人资料 切换个人资料 上一个个人资料",
+    ]
+
+    private static func extraWords(for id: String) -> String {
+        let english = alsoCalled[id] ?? ""
+        guard Language.shared.effective == .simplifiedChinese else { return english }
+        let chinese = alsoCalledChinese[id] ?? (id.hasPrefix("profiles.") ? "切换个人资料 配置" : "")
+        if english.isEmpty { return chinese }
+        if chinese.isEmpty { return english }
+        return english + " " + chinese
+    }
 
     /// A menu command, offered only where the menu has it, and enabled.
     private static func offers(_ id: String, in browser: Browser) -> Bool {
         guard let command = Command.named(id), !unoffered.contains(id) else { return false }
         let prefs = browser.prefs
         if command.section == .spaces, !prefs.usesSpaces { return false }
+        if command.section == .profiles, !Profiles.shared.several { return false }
         if Command.split.contains(id) {
             guard prefs.splitView else { return false }
             if id != "tabs.split", browser.activeSplit == nil { return false }
@@ -185,6 +218,7 @@ enum AddressCommand: Equatable {
         if Command.styles.contains(id), !prefs.sitesStyles || browser.active?.shy == true { return false }
         if id == "view.sitePanel", !prefs.sitesInPanel { return false }
         if id == "tabs.pinRow", !prefs.showsPinRows { return false }
+        if id == "tabs.sleep", browser.activeSplit != nil { return false }
         if id == "view.foldGroups", !browser.canFoldAllGroups { return false }
         if id == "view.unfoldGroups", !browser.canUnfoldAllGroups { return false }
         if needsPage.contains(id), browser.active?.isWeb != true { return false }
@@ -209,7 +243,7 @@ enum AddressCommand: Equatable {
         for candidate in candidates {
             if let id = candidate.commandID, taken.contains(id) { continue }
             let names = candidate.aliases.map { $0.lowercased().replacingOccurrences(of: "…", with: "") }
-            let extra = candidate.commandID.flatMap { alsoCalled[$0] } ?? ""
+            let extra = candidate.commandID.map { extraWords(for: $0) } ?? ""
             let matches = names.contains { name in
                 let words = (name + " " + extra).split(separator: " ")
                 return asked.allSatisfy { typed in words.contains { $0.hasPrefix(typed) } }
