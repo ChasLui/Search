@@ -115,6 +115,11 @@ final class HomeBackgroundSidebarTests: XCTestCase {
         prefs.homeThemeBehindSidebar = false
         prefs.glass = false
         prefs.splitView = false
+        Disk.drain()
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: Store.folder.path)) ?? []
+        where name.hasPrefix("session") && name.hasSuffix(".json") {
+            try? FileManager.default.removeItem(at: Store.folder.appendingPathComponent(name))
+        }
         let browser = Browser(record: WindowRecord())
         browsers.append(browser)
         return browser

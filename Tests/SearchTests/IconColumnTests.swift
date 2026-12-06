@@ -158,13 +158,13 @@ final class IconColumnTests: XCTestCase {
         let frame = try XCTUnwrap(IconTiles.frames[tab.id])
         Bench.hoverRows[tab.id]?(true)
         try await Task.sleep(for: .milliseconds(800))
-        try await click(corner(frame), in: window)
+        try await click(corner(frame), in: window, settleMs: 100)
         XCTAssertEqual(browser.activeID, tab.id)
         XCTAssertEqual(browser.tabs.count, 3, "The selecting click must not also close the tab")
         XCTAssertTrue(browser.ghosts.isEmpty)
         XCTAssertNil(browser.editingTab)
         // Picked, its cross waits the dwell again.
-        try await click(corner(frame), in: window)
+        try await click(corner(frame), in: window, settleMs: 100)
         XCTAssertEqual(browser.tabs.count, 3, "no cross the instant it is picked")
         if browser.editing { browser.edit() }
         try await Task.sleep(for: .milliseconds(700))
@@ -236,11 +236,11 @@ final class IconColumnTests: XCTestCase {
         IconTile.crossFrame.offsetBy(dx: frame.minX, dy: frame.minY)
     }
 
-    private func click(_ frame: CGRect, in window: NSWindow) async throws {
+    private func click(_ frame: CGRect, in window: NSWindow, settleMs: Int = 400) async throws {
         let centre = point(frame.midX, frame.midY, window)
         try await send(.leftMouseDown, at: centre, in: window)
         try await send(.leftMouseUp, at: centre, in: window)
-        try await settle()
+        try await Task.sleep(for: .milliseconds(settleMs))
     }
 
     private func makeBrowser(count: Int, split: Bool = false) -> Browser {

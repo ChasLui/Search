@@ -14,6 +14,7 @@ isolated_suites = (
     "DownloadLifecycleTests",
     "FaviconMemoryTests",
     "FloatUnseenTests",
+    "HistoryClickTests",
     "IconColumnTests",
     "IncreasedContrastTests",
     "OmniboxTransitionTests",

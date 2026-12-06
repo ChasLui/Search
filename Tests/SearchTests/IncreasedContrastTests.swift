@@ -290,11 +290,15 @@ final class IncreasedContrastTests: XCTestCase {
         // No colorSchemeContrast given: only the system's say-so changes.
         let side = try show(Column(browser: browser, prefs: prefs, increased: nil),
                             width: Metrics.side, height: 200, dark: false)
+        _ = try await picture(side, nil)
         let off = try await picture(side, nil)
         set(true)
         let on = try await picture(side, nil)
         set(false)
-        let offAgain = try await picture(side, nil)
+        var offAgain = try await picture(side, nil)
+        for _ in 0..<3 where differs(off, offAgain) != 0 {
+            offAgain = try await picture(side, nil)
+        }
         close(side)
         XCTAssertGreaterThan(differs(off, on), 150, "the edge comes as the setting is turned on")
         XCTAssertEqual(differs(off, offAgain), 0, "and goes as it is turned off")

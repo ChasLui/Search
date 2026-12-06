@@ -10,12 +10,18 @@ import XCTest
 final class RowCarryTests: XCTestCase {
     private var browsers: [Browser] = []
     private var windows: [NSWindow] = []
+    private var browsersBefore: Set<ObjectIdentifier> = []
     private var restorePreferences: (() -> Void)?
     private var activationPolicy: NSApplication.ActivationPolicy?
 
     override class func setUp() {
         TestWorld.enter()
         super.setUp()
+    }
+
+    override func setUp() async throws {
+        try await super.setUp()
+        browsersBefore = Set(Browsers.all.map(ObjectIdentifier.init))
     }
 
     override class func tearDown() {
@@ -27,6 +33,10 @@ final class RowCarryTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        CarryGuard.endAll()
+        for other in Browsers.all where !browsersBefore.contains(ObjectIdentifier(other)) {
+            Browsers.discard(other)
+        }
         for window in windows { window.contentView = nil; window.close() }
         for browser in browsers { browser.closeAll() }
         restorePreferences?()
@@ -253,8 +263,7 @@ final class RowCarryTests: XCTestCase {
         let before = Set(Browsers.all.map(ObjectIdentifier.init))
         addTeardownBlock { @MainActor in
             for other in Browsers.all where !before.contains(ObjectIdentifier(other)) {
-                other.window?.close()
-                other.closeAll()
+                Browsers.discard(other)
             }
         }
         let count = browser.tabs.count
@@ -356,8 +365,7 @@ final class RowCarryTests: XCTestCase {
         let before = Set(Browsers.all.map(ObjectIdentifier.init))
         addTeardownBlock { @MainActor in
             for other in Browsers.all where !before.contains(ObjectIdentifier(other)) {
-                other.window?.close()
-                other.closeAll()
+                Browsers.discard(other)
             }
         }
         let count = browser.tabs.count
