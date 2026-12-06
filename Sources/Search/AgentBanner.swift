@@ -259,7 +259,7 @@ enum AgentWords {
 }
 
 /// "Claude Code wants to use Search", Allow or Don't Allow.
-private struct AgentQuestion: View {
+struct AgentQuestion: View {
     @ObservedObject var session: AgentSession
     @ObservedObject private var language = Language.shared
 
@@ -348,17 +348,22 @@ private struct AgentQuestion: View {
     }
 
     /// The name is the program's own word for itself; this is macOS's.
-    private var detail: String {
-        if let place = session.askedFor {
-            if session.program.isEmpty {
+    private var detail: String { AgentQuestion.detail(program: session.program, askedFor: session.askedFor, language: language) }
+
+    /// Where it will work, said either way: an agent that named no space or
+    /// profile works in the window in front, and the question says so
+    /// rather than saying nothing (#2147).
+    static func detail(program: String, askedFor: String?, language: Language = .shared) -> String {
+        if let place = askedFor {
+            if program.isEmpty {
                 return language.format("agent.details_place", fallback: "It asked to work in %1$@. It works in tabs of its own while you watch, until you press Stop. It never sees passwords, card numbers, private tabs or Settings.", place)
             }
-            return language.format("agent.details_from_place", fallback: "From %1$@ on this Mac. It asked to work in %2$@. It works in tabs of its own while you watch, until you press Stop. It never sees passwords, card numbers, private tabs or Settings.", session.program, place)
+            return language.format("agent.details_from_place", fallback: "From %1$@ on this Mac. It asked to work in %2$@. It works in tabs of its own while you watch, until you press Stop. It never sees passwords, card numbers, private tabs or Settings.", program, place)
         }
-        if session.program.isEmpty {
-            return language.text("agent.details", fallback: "It works in tabs of its own while you watch, until you press Stop. It never sees passwords, card numbers, private tabs or Settings.")
+        if program.isEmpty {
+            return language.text("agent.details", fallback: "It didn't say where to work, so it works in this window's space and profile. It works in tabs of its own while you watch, until you press Stop. It never sees passwords, card numbers, private tabs or Settings.")
         }
-        return language.format("agent.details_from", fallback: "From %@ on this Mac. It works in tabs of its own while you watch, until you press Stop. It never sees passwords, card numbers, private tabs or Settings.", session.program)
+        return language.format("agent.details_from", fallback: "From %@ on this Mac. It didn't say where to work, so it works in this window's space and profile. It works in tabs of its own while you watch, until you press Stop. It never sees passwords, card numbers, private tabs or Settings.", program)
     }
 }
 
