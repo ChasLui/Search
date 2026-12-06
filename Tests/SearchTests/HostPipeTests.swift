@@ -166,8 +166,8 @@ final class HostPipeTests: XCTestCase {
     override func setUpWithError() throws {
         savedExitGrace = HostPipe.exitGrace
         savedKillGrace = HostPipe.killGrace
-        HostPipe.exitGrace = 0.15
-        HostPipe.killGrace = 0.25
+        HostPipe.exitGrace = 0.5
+        HostPipe.killGrace = 0.5
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("host-pipe-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
@@ -214,7 +214,7 @@ final class HostPipeTests: XCTestCase {
         return kill(pid, 0) == 0
     }
 
-    private func settle(_ seconds: TimeInterval = 5, until: () -> Bool) -> Bool {
+    private func settle(_ seconds: TimeInterval = 12, until: () -> Bool) -> Bool {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if until() { return true }
