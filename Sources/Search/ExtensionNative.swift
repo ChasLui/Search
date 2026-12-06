@@ -266,9 +266,9 @@ final class HostPipe: @unchecked Sendable {
     /// of its own still holding it) before the connection ends anyway. Not
     /// for a connected host whose group still runs: that one handed over,
     /// and its connection lasts until its output closes, as in Chrome.
-    static let exitGrace: TimeInterval = 1.5
+    nonisolated(unsafe) static var exitGrace: TimeInterval = 1.5
     /// How long a host has, once asked to stop, before it is killed, as in Chrome.
-    static let killGrace: TimeInterval = 2
+    nonisolated(unsafe) static var killGrace: TimeInterval = 2
     /// The most a host may send in one message, as in Chrome; a message to it is held to the same.
     static let frameCap = 1 << 20
 

@@ -56,22 +56,29 @@ enum DataPages {
           .dp a { color: inherit; }
           .dp .truncated { margin-top: 8px; color: #888; font-style: italic; }
         `;
-        const fold = (box) => {
-          const f = el("span", "fold");
-          f.addEventListener("click", (e) => {
+        const esc = (s) => String(s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+        const wireFold = (container) => {
+          container.addEventListener("click", (e) => {
+            const f = e.target && e.target.closest ? e.target.closest(".fold") : null;
+            if (!f) return;
+            const box = f.closest(".box");
+            if (!box) return;
             // ⌥-click folds or opens everything inside, as in Safari's.
             const shut = !box.classList.contains("shut");
             box.classList.toggle("shut", shut);
             if (e.altKey) box.querySelectorAll(".box").forEach((b) => b.classList.toggle("shut", shut));
           });
-          return f;
         };
 
         // A tree this large would hang the page: drawing stops there, and
         // says so at the end, as Safari's does.
         const LIMIT = 200000;
-        const truncated = () => el("div", "line truncated",
-          "Truncated: only the first " + LIMIT.toLocaleString("en-US") + " nodes are shown.");
+        const truncatedHTML = () => '<div class="line truncated">Truncated: only the first ' + LIMIT.toLocaleString("en-US") + ' nodes are shown.</div>';
 
         const root = d.documentElement;
         const xml = root && root.namespaceURI !== XHTML
@@ -83,66 +90,85 @@ enum DataPages {
             if (n.nodeType === Node.PROCESSING_INSTRUCTION_NODE && n.target === "xml-stylesheet") return;
           }
           let count = 0;
-          const open = (line, e, closed) => {
-            line.append(el("span", "punct", "<"), el("span", "tag", e.nodeName));
-            for (const a of e.attributes) {
-              line.append(" ", el("span", "attr", a.name), el("span", "punct", "=\""),
-                          el("span", "value", a.value), el("span", "punct", "\""));
+          const out = [];
+          const pushOpen = (e, closed) => {
+            out.push('<span class="punct">&lt;</span><span class="tag">', esc(e.nodeName), '</span>');
+            const attrs = e.attributes;
+            for (let i = 0; i < attrs.length; i++) {
+              const a = attrs[i];
+              out.push(' <span class="attr">', esc(a.name), '</span><span class="punct">=&quot;</span><span class="value">',
+                       esc(a.value), '</span><span class="punct">&quot;</span>');
             }
-            line.append(el("span", "punct", closed ? "/>" : ">"));
+            out.push('<span class="punct">', closed ? '/&gt;' : '&gt;', '</span>');
           };
-          const close = (line, e) => line.append(el("span", "punct", "</"), el("span", "tag", e.nodeName), el("span", "punct", ">"));
+          const pushClose = (e) => {
+            out.push('<span class="punct">&lt;/</span><span class="tag">', esc(e.nodeName), '</span><span class="punct">&gt;</span>');
+          };
           const draw = (n) => {
-            if (++count > LIMIT) return null;
+            if (++count > LIMIT) return;
             switch (n.nodeType) {
               case Node.ELEMENT_NODE: {
-                const kids = [...n.childNodes].filter((c) => !(c.nodeType === Node.TEXT_NODE && !c.data.trim()));
-                const box = el("div", "box");
-                const line = el("div", "line");
-                box.append(line);
-                if (!kids.length) { open(line, n, true); return box; }
-                if (kids.length === 1 && kids[0].nodeType === Node.TEXT_NODE && !kids[0].data.trim().includes("\n")) {
-                  open(line, n, false);
-                  line.append(el("span", "text", kids[0].data.trim()));
-                  close(line, n);
-                  return box;
+                const rawKids = n.childNodes;
+                const kids = [];
+                for (let i = 0; i < rawKids.length; i++) {
+                  const c = rawKids[i];
+                  if (!(c.nodeType === Node.TEXT_NODE && !c.data.trim())) kids.push(c);
                 }
-                line.append(fold(box));
-                open(line, n, false);
-                const more = el("span", "more", "…");
-                line.append(more);
-                const shutEnd = el("span", "more");
-                close(shutEnd, n);
-                line.append(shutEnd);
-                const inside = el("div", "kids");
-                for (const c of kids) { const k = draw(c); if (k) inside.append(k); }
-                const end = el("div", "line end");
-                close(end, n);
-                box.append(inside, end);
-                return box;
+                out.push('<div class="box"><div class="line">');
+                if (!kids.length) {
+                  pushOpen(n, true);
+                  out.push('</div></div>');
+                  return;
+                }
+                if (kids.length === 1 && kids[0].nodeType === Node.TEXT_NODE && !kids[0].data.trim().includes("\n")) {
+                  pushOpen(n, false);
+                  out.push('<span class="text">', esc(kids[0].data.trim()), '</span>');
+                  pushClose(n);
+                  out.push('</div></div>');
+                  return;
+                }
+                out.push('<span class="fold"></span>');
+                pushOpen(n, false);
+                out.push('<span class="more">…</span><span class="more">');
+                pushClose(n);
+                out.push('</span></div><div class="kids">');
+                for (let i = 0; i < kids.length; i++) {
+                  draw(kids[i]);
+                  if (count > LIMIT) break;
+                }
+                out.push('</div><div class="line end">');
+                pushClose(n);
+                out.push('</div></div>');
+                return;
               }
               case Node.TEXT_NODE:
-                return el("div", "line text", n.data.trim());
+                out.push('<div class="line text">', esc(n.data.trim()), '</div>');
+                return;
               case Node.CDATA_SECTION_NODE:
-                return el("div", "line cdata", "<![CDATA[ " + n.data.trim() + " ]]>");
+                out.push('<div class="line cdata">&lt;![CDATA[ ', esc(n.data.trim()), ' ]]&gt;</div>');
+                return;
               case Node.COMMENT_NODE:
-                return el("div", "line comment", "<!-- " + n.data.trim() + " -->");
+                out.push('<div class="line comment">&lt;!-- ', esc(n.data.trim()), ' --&gt;</div>');
+                return;
               case Node.PROCESSING_INSTRUCTION_NODE:
-                return el("div", "line pi", "<?" + n.target + " " + n.data + "?>");
+                out.push('<div class="line pi">&lt;?', esc(n.target), ' ', esc(n.data), '?&gt;</div>');
+                return;
               default:
-                return null;
+                return;
             }
           };
-          const tree = el("div", "dp");
           for (const n of d.childNodes) {
             if (n.nodeType === Node.DOCUMENT_TYPE_NODE) continue;
-            const k = draw(n);
-            if (k) tree.append(k);
+            draw(n);
+            if (count > LIMIT) break;
           }
-          if (count > LIMIT) tree.append(truncated());
+          if (count > LIMIT) out.push(truncatedHTML());
           const html = el("html");
           const body = el("body");
           const note = el("div", "note", "This XML file does not appear to have any style information associated with it. The document tree is shown below.");
+          const tree = el("div", "dp");
+          tree.innerHTML = out.join("");
+          wireFold(tree);
           body.append(note, tree);
           html.append(el("head"), body);
           d.replaceChild(html, root);
@@ -186,49 +212,58 @@ enum DataPages {
         };
         let count = 0;
 
-        const draw = (v, key, last) => {
-          if (++count > LIMIT) return null;
-          const box = el("div", "box");
-          const line = el("div", "line");
-          box.append(line);
-          if (key != null) line.append(el("span", "key", JSON.stringify(key)), el("span", "punct", ": "));
+        const draw = (v, key, last, out) => {
+          if (++count > LIMIT) return;
           const comma = last ? "" : ",";
           if (v !== null && typeof v === "object" && !(NUM in v)) {
             const list = Array.isArray(v);
-            const entries = list ? v.map((x, i) => [null, x]) : Object.entries(v);
-            const [a, b] = list ? ["[", "]"] : ["{", "}"];
-            if (!entries.length) { line.append(el("span", "punct", a + b + comma)); return box; }
-            line.prepend(fold(box));
-            line.append(el("span", "punct", a));
-            const n = entries.length;
-            line.append(el("span", "more", "…" + b + comma + "  // " + n + (list ? (n === 1 ? " item" : " items") : (n === 1 ? " key" : " keys"))));
-            const inside = el("div", "kids");
+            const keys = list ? null : Object.keys(v);
+            const n = list ? v.length : keys.length;
+            const a = list ? "[" : "{", b = list ? "]" : "}";
+            if (!n) {
+              out.push('<div class="box"><div class="line">');
+              if (key != null) out.push('<span class="key">', esc(JSON.stringify(key)), '</span><span class="punct">: </span>');
+              out.push('<span class="punct">', a, b, comma, '</span></div></div>');
+              return;
+            }
+            out.push('<div class="box"><div class="line"><span class="fold"></span>');
+            if (key != null) out.push('<span class="key">', esc(JSON.stringify(key)), '</span><span class="punct">: </span>');
+            out.push('<span class="punct">', a, '</span><span class="more">…', b, comma, '  // ', String(n),
+                     list ? (n === 1 ? ' item' : ' items') : (n === 1 ? ' key' : ' keys'),
+                     '</span></div><div class="kids">');
             for (let i = 0; i < n && count <= LIMIT; i++) {
-              const k = draw(entries[i][1], entries[i][0], i === n - 1);
-              if (k) inside.append(k);
+              if (list) draw(v[i], null, i === n - 1, out);
+              else draw(v[keys[i]], keys[i], i === n - 1, out);
             }
-            box.append(inside, el("div", "line end punct", b + comma));
-            return box;
+            out.push('</div><div class="line end punct">', b, comma, '</div></div>');
+            return;
           }
+          out.push('<div class="box"><div class="line">');
+          if (key != null) out.push('<span class="key">', esc(JSON.stringify(key)), '</span><span class="punct">: </span>');
           if (typeof v === "string") {
-            const s = el("span", "string");
             if (web(v)) {
-              const link = el("a", null, v);
-              link.href = v;
-              s.append("\"", link, "\"");
+              const ev = esc(v);
+              out.push('<span class="string">&quot;<a href="', ev, '">', ev, '</a>&quot;</span>');
             } else {
-              s.textContent = JSON.stringify(v);
+              out.push('<span class="string">', esc(JSON.stringify(v)), '</span>');
             }
-            line.append(s);
           } else if (v !== null && typeof v === "object") {
-            line.append(el("span", "number", v[NUM]));
+            out.push('<span class="number">', esc(v[NUM]), '</span>');
           } else {
-            line.append(el("span", v === null ? "null" : typeof v, String(v)));
+            out.push('<span class="', v === null ? 'null' : typeof v, '">', esc(String(v)), '</span>');
           }
-          if (comma) line.append(el("span", "punct", comma));
-          return box;
+          if (comma) out.push('<span class="punct">', comma, '</span>');
+          out.push('</div></div>');
         };
 
+        // Huge single-line JSON in a wrapped <pre> makes WebKit spend seconds
+        // line-breaking one text node; keep raw view unwrapped above 64 KiB.
+        if (text.length > 65536) {
+          pre.style.whiteSpace = "pre";
+          pre.style.wordWrap = "normal";
+          pre.style.overflowWrap = "normal";
+          pre.style.overflowX = "auto";
+        }
         let tree = null;
         const bar = el("label", "bar");
         const box = el("input");
@@ -238,9 +273,11 @@ enum DataPages {
         const show = () => {
           if (box.checked && !tree) {
             tree = el("div", "dp");
-            const top = draw(exact(), null, true);
-            if (top) tree.append(top);
-            if (count > LIMIT) tree.append(truncated());
+            const out = [];
+            draw(exact(), null, true, out);
+            if (count > LIMIT) out.push(truncatedHTML());
+            tree.innerHTML = out.join("");
+            wireFold(tree);
             value = null;
             d.body.append(tree);
           }
@@ -253,7 +290,7 @@ enum DataPages {
         style(common + `
           .bar { display: block; font: 13px -apple-system, system-ui, sans-serif; padding: 8px 16px;
                  border-bottom: 1px solid color-mix(in srgb, CanvasText 20%, transparent); user-select: none; }
-          pre { margin: 8px 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+          pre { margin: 8px 16px; white-space: pre-wrap; overflow-wrap: break-word; }
           .key { color: #881280; } .string { color: #1a1aa6; } .number { color: #1c00cf; }
           .boolean, .null { color: #994500; } .punct, .more { color: #888; }
           @media (prefers-color-scheme: dark) {

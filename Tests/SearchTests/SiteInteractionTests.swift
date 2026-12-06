@@ -10,6 +10,11 @@ final class SiteInteractionTests: XCTestCase {
     private typealias Ask = @convention(c) (UnsafeRawPointer, UnsafeRawPointer, UnsafeMutableRawPointer?, Answer) -> Void
     private typealias Text = @convention(c) (UnsafePointer<CChar>) -> UnsafeRawPointer
 
+    override class func setUp() {
+        TestWorld.enter()
+        super.setUp()
+    }
+
     /// WebKit's own record for `url`'s site: whether it was used.
     private func used(_ url: String, in store: WKWebsiteDataStore) async throws -> Bool {
         let kit = dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_NOW)
@@ -18,11 +23,11 @@ final class SiteInteractionTests: XCTestCase {
         final class Box { var value: Bool?; }
         let box = Box()
         let answer: Answer = { value, context in
-            Unmanaged<Box>.fromOpaque(context!).takeUnretainedValue().value = value
+            Unmanaged<Box>.fromOpaque(context!).takeRetainedValue().value = value
         }
         unsafeBitCast(ask, to: Ask.self)(Unmanaged.passUnretained(store).toOpaque(),
                                          unsafeBitCast(text, to: Text.self)(url),
-                                         Unmanaged.passUnretained(box).toOpaque(), answer)
+                                         Unmanaged.passRetained(box).toOpaque(), answer)
         for _ in 0..<200 where box.value == nil { try await Task.sleep(for: .milliseconds(25)) }
         return try XCTUnwrap(box.value)
     }

@@ -39,7 +39,7 @@ final class TabGroupDragOutTests: XCTestCase {
         TabDrag.testPointer = nil
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -334,7 +334,7 @@ final class TabGroupDragOutTests: XCTestCase {
     }
 
     private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(50))
     }
 
     private func send(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) async throws {
@@ -344,6 +344,6 @@ final class TabGroupDragOutTests: XCTestCase {
             pressure: type == .leftMouseUp ? 0 : 1
         ))
         window.sendEvent(event)
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(type == .leftMouseDragged ? 4 : 15))
     }
 }

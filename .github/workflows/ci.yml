@@ -13,15 +13,54 @@ permissions:
 jobs:
   tests:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 4 test shards + 1 beta-dmg = 5 concurrent macOS runners (matches
+        # GitHub Free concurrency with zero runner queueing).
+        shard: [1, 2, 3, 4]
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
+      - name: Compute Swift toolchain key
+        id: toolchain
+        run: echo "swift=$(swift --version 2>/dev/null | shasum -a 256 | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      # actions/cache v6.1.0: shard 1 restores and writes the shared .build cache;
+      # other shards restore read-only to avoid redundant uploads.
+      - name: Restore and cache Swift build (shard 1)
+        if: matrix.shard == 1
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .build
+          key: swift-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.swift }}-${{ hashFiles('Package.swift') }}-${{ hashFiles('Sources/CSRP/**', 'Sources/SearchPluginAPI/**', 'Sources/Search/**', 'Tests/NoWindows/**', 'Tests/SearchTests/**') }}
+          restore-keys: |
+            swift-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.swift }}-${{ hashFiles('Package.swift') }}-
+            swift-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.swift }}-
+
+      - name: Restore Swift build cache (shards 2-4)
+        if: matrix.shard != 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .build
+          key: swift-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.swift }}-${{ hashFiles('Package.swift') }}-${{ hashFiles('Sources/CSRP/**', 'Sources/SearchPluginAPI/**', 'Sources/Search/**', 'Tests/NoWindows/**', 'Tests/SearchTests/**') }}
+          restore-keys: |
+            swift-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.swift }}-${{ hashFiles('Package.swift') }}-
+            swift-tests-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.swift }}-
+
+      - name: Restore unchanged source mtimes for incremental build
+        run: python3 Tests/ci-cache-mtimes.py restore
+
       - name: Run Swift and localization tests
-        run: python3 Tests/run-ci-tests.py
+        run: python3 Tests/run-ci-tests.py --shard ${{ matrix.shard }}/4
+
+      - name: Record source mtimes for build cache
+        if: matrix.shard == 1
+        run: python3 Tests/ci-cache-mtimes.py save
 
   beta-dmg:
     runs-on: macos-26
@@ -47,7 +86,7 @@ jobs:
           echo "name=$artifact" >> "$GITHUB_OUTPUT"
 
       # actions/upload-artifact v7.0.2
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d2290b10a24752f3646cd9
         with:
           name: ${{ steps.dmg.outputs.name }}
           path: build/${{ steps.dmg.outputs.name }}.dmg

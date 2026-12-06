@@ -36,7 +36,7 @@ final class PairSeparateTests: XCTestCase {
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -173,7 +173,7 @@ final class PairSeparateTests: XCTestCase {
     }
 
     private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(50))
     }
 
     /// `y` down the rows from their top.
@@ -186,6 +186,6 @@ final class PairSeparateTests: XCTestCase {
             pressure: type == .leftMouseUp ? 0 : 1
         ))
         window.sendEvent(event)
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(type == .leftMouseDragged ? 4 : 15))
     }
 }

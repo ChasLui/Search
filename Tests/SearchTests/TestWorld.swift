@@ -57,6 +57,17 @@ enum TestWorld {
     private final class Cleanup: NSObject, XCTestObservation {
         static let shared = Cleanup()
 
+        func testSuiteDidFinish(_ testSuite: XCTestSuite) {
+            let name = testSuite.name
+            guard name != "All tests", name != "Selected tests", !name.hasSuffix(".xctest") else { return }
+            Disk.drain()
+            if let entries = try? FileManager.default.contentsOfDirectory(atPath: Store.folder.path) {
+                for entry in entries where (entry.hasPrefix("session") && entry.hasSuffix(".json")) || entry == "windows.json" {
+                    try? FileManager.default.removeItem(at: Store.folder.appendingPathComponent(entry))
+                }
+            }
+        }
+
         func testBundleDidFinish(_ testBundle: Bundle) {
             Disk.drain()
             try? FileManager.default.removeItem(at: home)
@@ -70,15 +81,19 @@ enum TestWorld {
                 // thousands of them. Removed until it stays gone.
                 if let preferences {
                     let plist = preferences.appendingPathComponent("\(suite).plist")
-                    var quiet = 0
-                    for _ in 0..<30 where quiet < 5 {
-                        if FileManager.default.fileExists(atPath: plist.path) {
-                            try? FileManager.default.removeItem(at: plist)
-                            quiet = 0
-                        } else {
-                            quiet += 1
+                    if ProcessInfo.processInfo.environment["CI"] == "true" {
+                        try? FileManager.default.removeItem(at: plist)
+                    } else {
+                        var quiet = 0
+                        for _ in 0..<20 where quiet < 3 {
+                            if FileManager.default.fileExists(atPath: plist.path) {
+                                try? FileManager.default.removeItem(at: plist)
+                                quiet = 0
+                            } else {
+                                quiet += 1
+                            }
+                            Thread.sleep(forTimeInterval: 0.025)
                         }
-                        Thread.sleep(forTimeInterval: 0.1)
                     }
                 }
             }

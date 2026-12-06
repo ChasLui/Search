@@ -28,7 +28,7 @@ final class SplitZonesTests: XCTestCase {
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -146,7 +146,7 @@ final class SplitZonesTests: XCTestCase {
         XCTAssertFalse(NSScreen.screens.contains { $0.frame.intersects(window.frame) }, "never on a screen")
         windows.append(window)
         browser.window = window
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(50))
         return (browser, t, window)
     }
 
@@ -159,7 +159,7 @@ final class SplitZonesTests: XCTestCase {
             x = min(end, x + 8)
             TabDrag.testPointer = window.convertToScreen(NSRect(x: x, y: 200, width: 0, height: 0)).origin
             _ = TabDrag.shared.update(browser: browser, tab: tab, translation: CGSize(width: x - 40, height: 0))
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .milliseconds(2))
         }
     }
 

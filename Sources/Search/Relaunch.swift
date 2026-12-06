@@ -20,21 +20,24 @@ enum Relaunch {
     /// `open` command, run as given and never through the shell's parser.
     static let script = """
         pid=$1; id=$2; shift 2
-        while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+        tick=${SEARCH_RELAUNCH_TICK:-0.1}
+        retry_wait=${SEARCH_RELAUNCH_RETRY_WAIT:-0.5}
+        ls_tries=${SEARCH_RELAUNCH_LS_TRIES:-30}
+        while kill -0 "$pid" 2>/dev/null; do sleep "$tick"; done
         n=0
-        while [ $n -lt 50 ] && [ -n "$(/usr/bin/lsappinfo find pid="$pid" 2>/dev/null)" ]; do sleep 0.1; n=$((n+1)); done
+        while [ $n -lt 50 ] && [ -n "$(/usr/bin/lsappinfo find pid="$pid" 2>/dev/null)" ]; do sleep "$tick"; n=$((n+1)); done
         n=0
         while :; do
           if "$@"; then
             [ -z "$id" ] && exit 0
             m=0
-            while [ $m -lt 30 ]; do
+            while [ $m -lt "$ls_tries" ]; do
               [ -n "$(/usr/bin/lsappinfo find bundleid="$id" 2>/dev/null)" ] && exit 0
-              sleep 0.1; m=$((m+1))
+              sleep "$tick"; m=$((m+1))
             done
           fi
           n=$((n+1)); [ $n -ge 5 ] && exit 1
-          sleep 0.5
+          sleep "$retry_wait"
         done
         """
 

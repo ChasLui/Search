@@ -41,7 +41,7 @@ final class PinDragTests: XCTestCase {
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -401,7 +401,7 @@ final class PinDragTests: XCTestCase {
     }
 
     private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(50))
     }
 
     /// Down at `start`, through `points` a few points at a time, and up at
@@ -412,7 +412,7 @@ final class PinDragTests: XCTestCase {
     /// down, and no tooltip comes during a drag.
     private func drag(from start: NSPoint, through points: [NSPoint], in window: NSWindow) async throws {
         let last = try await carry(from: start, through: points, in: window)
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(40))
         try await send(.leftMouseUp, at: last, in: window)
         try await settle()
     }
@@ -487,7 +487,7 @@ final class PinDragTests: XCTestCase {
         ))
         window.sendEvent(event)
         // Keep the synthetic drag below the tooltip delay for the stationary mouse.
-        try await Task.sleep(for: .milliseconds(10))
+        try await Task.sleep(for: .milliseconds(type == .leftMouseDragged ? 3 : 10))
     }
 }
 

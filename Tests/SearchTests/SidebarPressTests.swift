@@ -385,7 +385,7 @@ final class SidebarPressTests: XCTestCase {
     }
 
     private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(50))
     }
 
     /// As PinStuckTests posts: to this app alone, taken off the queue here.
@@ -402,7 +402,7 @@ final class SidebarPressTests: XCTestCase {
             NSApp.sendEvent(queued)
             if queued.type == type, queued.window === window { break }
         }
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(15))
     }
 
     private func send(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow, clicks: Int = 1) async throws {
@@ -410,7 +410,7 @@ final class SidebarPressTests: XCTestCase {
         // see it, TabClick's among them, which reads a double-click's count
         // from the press (idea 1216). Straight to the window, they never did.
         NSApp.sendEvent(try event(type, at: point, in: window, clicks: clicks))
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(type == .leftMouseDragged ? 4 : 15))
     }
 
     private func event(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow, clicks: Int = 1) throws -> NSEvent {
