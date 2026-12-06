@@ -86,21 +86,38 @@ enum YouTubeAds {
         return hosts + (Store.settings.stringArray(forKey: "test.youtubeHosts") ?? [])
     }
 
-    /// The scripts for the next document of a tab on `site` (its main
-    /// frame's host, without www): none while Shield is off or paused there.
+    private static let defaultHostList = encodeHostList(hosts)
+    @MainActor private static let defaultPageScript = WKUserScript(source: page(hosts: hosts), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    @MainActor private static let defaultSkipperScript = WKUserScript(source: skipper(hosts: hosts), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    @MainActor private static let defaultScripts = [defaultPageScript, defaultSkipperScript]
+
     @MainActor
     static func scripts(for site: String?) -> [WKUserScript] {
         guard Shield.shared.enabled, !Shield.shared.isPaused(on: site) else { return [] }
-        let hosts = hostsThisRun
+        return scriptsWhenShielded()
+    }
+
+    @MainActor
+    static func scriptsWhenShielded() -> [WKUserScript] {
+        if !Store.testing { return defaultScripts }
+        guard let extra = Store.settings.stringArray(forKey: "test.youtubeHosts"), !extra.isEmpty else {
+            return defaultScripts
+        }
+        let allHosts = hosts + extra
         return [
-            Armed.script(page(hosts: hosts), .atDocumentStart, mainFrameOnly: false, in: .page),
-            Armed.script(skipper(hosts: hosts), .atDocumentStart, mainFrameOnly: false, in: Web.world),
+            Armed.script(page(hosts: allHosts), .atDocumentStart, mainFrameOnly: false, in: .page),
+            Armed.script(skipper(hosts: allHosts), .atDocumentStart, mainFrameOnly: false, in: Web.world),
         ]
     }
 
-    static func hostList(_ hosts: [String]) -> String {
+    private static func encodeHostList(_ hosts: [String]) -> String {
         let data = (try? JSONSerialization.data(withJSONObject: hosts)) ?? Data("[]".utf8)
         return String(data: data, encoding: .utf8) ?? "[]"
+    }
+
+    static func hostList(_ hosts: [String]) -> String {
+        if hosts == self.hosts { return defaultHostList }
+        return encodeHostList(hosts)
     }
 
     /// In the page's own world, before any of its scripts.
@@ -494,11 +511,15 @@ enum YouTubeAds {
         (function () {
           'use strict';
           if (\(hostList(hosts)).indexOf(location.hostname) < 0) return;
-          var held = new WeakMap();
+          var held = new WeakMap(), players = new WeakMap();
           function look(event) {
             var video = event.target;
             if (!(video instanceof HTMLVideoElement)) return;
-            var player = video.closest('.html5-video-player');
+            var player = players.get(video);
+            if (!player || player.isConnected === false) {
+              player = video.closest('.html5-video-player');
+              if (player) players.set(video, player);
+            }
             var ad = !!player && player.classList.contains('ad-showing');
             var was = held.get(video);
             try {
@@ -616,32 +637,48 @@ enum YouTubeAds {
 enum YouTubeMenus {
     static let css = ".ytp-settings-menu .ytp-panel, .ytp-settings-menu .ytp-panel-menu { overscroll-behavior: contain; }"
 
-    @MainActor static var script: String {
+    private static let defaultScript = buildScript(hostList: YouTubeAds.hostList(YouTubeAds.hosts))
+    @MainActor private static let defaultUserScript = WKUserScript(source: defaultScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+
+    private static func buildScript(hostList: String) -> String {
         """
         (function () {
-          if (\(YouTubeAds.hostList(YouTubeAds.hostsThisRun)).indexOf(location.hostname) < 0) return;
+          if (\(hostList).indexOf(location.hostname) < 0) return;
           \(Veiling.sheets)
           window.__officeSheet('office-youtube-menus', '\(css)');
         })();
         """
     }
+
+    @MainActor static var script: String {
+        if !Store.testing { return defaultScript }
+        guard let extra = Store.settings.stringArray(forKey: "test.youtubeHosts"), !extra.isEmpty else {
+            return defaultScript
+        }
+        return buildScript(hostList: YouTubeAds.hostList(YouTubeAds.hosts + extra))
+    }
+
+    @MainActor static func userScript() -> WKUserScript {
+        if !Store.testing { return defaultUserScript }
+        guard let extra = Store.settings.stringArray(forKey: "test.youtubeHosts"), !extra.isEmpty else {
+            return defaultUserScript
+        }
+        return Armed.script(buildScript(hostList: YouTubeAds.hostList(YouTubeAds.hosts + extra)), .atDocumentStart, mainFrameOnly: false, in: Web.world)
+    }
 }
 
-// YouTube's Shorts menu shows the watch-page Ambient mode choice, but the
-// Shorts player reads its own flags in PREF and can default to on. Seed those
-// flags from an explicit watch-page choice until Shorts has a choice of its own.
-// Written in the cookie store, not by the page: WebKit caps a cookie set from
-// script at 7 days, and PREF holds every other logged-out YouTube setting too.
 final class YouTubeAmbient: NSObject, WKScriptMessageHandler {
     static let name = "searchYouTubeAmbient"
     static let shared = YouTubeAmbient()
 
-    /// Tells Search the PREF values the page sees, on load and on each navigation.
-    @MainActor static var script: String {
+    private static let defaultScript = buildScript(hostList: YouTubeAds.hostList(YouTubeAds.hosts))
+    @MainActor private static let defaultUserScript = WKUserScript(source: defaultScript, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+
+    private static func buildScript(hostList: String) -> String {
         """
         (function () {
           const host = location.hostname;
-          if (\(YouTubeAds.hostList(YouTubeAds.hostsThisRun)).indexOf(host) < 0) return;
+          if (\(hostList).indexOf(host) < 0) return;
           if (host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com')) return;
 
           function syncChoice() {
@@ -653,6 +690,22 @@ final class YouTubeAmbient: NSObject, WKScriptMessageHandler {
           document.addEventListener('yt-navigate-start', syncChoice, true);
         })();
         """
+    }
+
+    @MainActor static var script: String {
+        if !Store.testing { return defaultScript }
+        guard let extra = Store.settings.stringArray(forKey: "test.youtubeHosts"), !extra.isEmpty else {
+            return defaultScript
+        }
+        return buildScript(hostList: YouTubeAds.hostList(YouTubeAds.hosts + extra))
+    }
+
+    @MainActor static func userScript() -> WKUserScript {
+        if !Store.testing { return defaultUserScript }
+        guard let extra = Store.settings.stringArray(forKey: "test.youtubeHosts"), !extra.isEmpty else {
+            return defaultUserScript
+        }
+        return Armed.script(buildScript(hostList: YouTubeAds.hostList(YouTubeAds.hosts + extra)), .atDocumentStart, mainFrameOnly: true, in: Web.world)
     }
 
     /// PREF's value with the Shorts flags seeded from the watch-page choice,

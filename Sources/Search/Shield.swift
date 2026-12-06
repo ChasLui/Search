@@ -78,7 +78,13 @@ final class Shield: ObservableObject {
     /// On unless somebody said otherwise. Every tab's controller is told when
     /// this changes, so it takes effect on the next request rather than the
     /// next launch.
-    var enabled = true
+    var enabled = true {
+        didSet {
+            if enabled != oldValue { revision &+= 1 }
+        }
+    }
+
+    private(set) var revision: UInt64 = 0
 
     /// Sites it is off for — the ones it broke. A checkout that never
     /// finishes, a video that never starts: switching off here, for this site,
@@ -90,15 +96,38 @@ final class Shield: ObservableObject {
     }
 
     func isPaused(on host: String?) -> Bool {
-        guard let host else { return false }
-        return paused.contains { Self.matches($0, host: host) }
+        guard !paused.isEmpty, let host else { return false }
+        let clean = Self.normalizeForMatch(host)
+        if paused.contains(clean) { return true }
+        var slice = clean[...]
+        while let dot = slice.firstIndex(of: ".") {
+            slice = slice[slice.index(after: dot)...]
+            guard slice.contains(".") else { break }
+            if paused.contains(String(slice)) { return true }
+        }
+        return false
     }
 
-    private static func matches(_ site: String, host: String) -> Bool {
-        let host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        if host == site { return true }
-        // Single-label hosts can be paused exactly, never as a suffix.
-        return site.contains(".") && host.hasSuffix("." + site)
+    private static func normalizeForMatch(_ host: String) -> String {
+        var bytes = host.utf8[...]
+        while bytes.first == 0x2E { bytes = bytes.dropFirst() }
+        while bytes.last == 0x2E { bytes = bytes.dropLast() }
+        var needsLower = false
+        for b in bytes {
+            if (b >= 0x41 && b <= 0x5A) || b >= 0x80 {
+                needsLower = true
+                break
+            }
+        }
+        if !needsLower {
+            return bytes.count == host.utf8.count ? host : String(decoding: bytes, as: UTF8.self)
+        }
+        return String(decoding: bytes, as: UTF8.self).lowercased()
+    }
+
+    private static func matches(_ site: String, cleanHost: String) -> Bool {
+        if cleanHost == site { return true }
+        return site.contains(".") && cleanHost.hasSuffix("." + site)
     }
 
     func pause(_ host: String, _ off: Bool) {
@@ -108,12 +137,14 @@ final class Shield: ObservableObject {
     }
 
     func resumeBlocking(on host: String) {
-        savePaused(paused.filter { !Self.matches($0, host: host) })
+        let clean = Self.normalizeForMatch(host)
+        savePaused(paused.filter { !Self.matches($0, cleanHost: clean) })
     }
 
     private func savePaused(_ sites: Set<String>) {
         guard sites != paused else { return }
         paused = sites
+        revision &+= 1
         settings.set(sites.sorted(), forKey: "shield.paused")
         apply()
     }

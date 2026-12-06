@@ -274,10 +274,28 @@ final class PageTranslator {
         let parts: [String]
         let gaps: [Bool]
         let fixed: [Bool]
-        var plain: String {
-            var out = ""
-            for (index, part) in parts.enumerated() { out += (index > 0 && gaps[index] ? " " : "") + part }
-            return out
+        let plain: String
+
+        init(id: Int, parts: [String], gaps: [Bool], fixed: [Bool]) {
+            self.id = id
+            self.parts = parts
+            self.gaps = gaps
+            self.fixed = fixed
+            if parts.count == 1 {
+                self.plain = parts[0]
+            } else {
+                var total = 0
+                for (index, part) in parts.enumerated() {
+                    total += part.utf8.count + (index > 0 && gaps[index] ? 1 : 0)
+                }
+                var out = ""
+                out.reserveCapacity(total)
+                for (index, part) in parts.enumerated() {
+                    if index > 0 && gaps[index] { out.append(" ") }
+                    out.append(part)
+                }
+                self.plain = out
+            }
         }
     }
 
@@ -443,20 +461,20 @@ final class PageTranslator {
         return out
     }
 
-    /// A translated sentence cut back into `count` pieces at its marks: each
-    /// mark once and in order, and no other, or nil.
     nonisolated static func split(_ text: String, count: Int) -> [String]? {
-        let range = NSRange(text.startIndex..., in: text)
+        let range = NSRange(location: 0, length: text.utf16.count)
         let found = marks.matches(in: text, range: range)
         guard found.count == count - 1 else { return nil }
         var pieces: [String] = []
-        var rest = text[...]
-        for index in 1..<count {
-            guard let at = rest.range(of: mark(index)) else { return nil }
-            pieces.append(String(rest[..<at.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
-            rest = rest[at.upperBound...]
+        pieces.reserveCapacity(count)
+        var cursor = text.startIndex
+        for (offset, match) in found.enumerated() {
+            guard let matchRange = Range(match.range, in: text),
+                  text[matchRange] == mark(offset + 1) else { return nil }
+            pieces.append(String(text[cursor..<matchRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines))
+            cursor = matchRange.upperBound
         }
-        pieces.append(String(rest).trimmingCharacters(in: .whitespacesAndNewlines))
+        pieces.append(String(text[cursor...]).trimmingCharacters(in: .whitespacesAndNewlines))
         return pieces
     }
 
@@ -772,12 +790,17 @@ final class PageTranslator {
           }
           var roots = whole ? [document.body || document.documentElement] : touched;
           whole = false; touched = [];
-          var seen = [];
+          var seen = new Set();
           for (var i = 0; i < roots.length; i++) {
             var root = roots[i];
-            if (!root || !root.isConnected || seen.some(function (s) { return s.contains(root); })) continue;
+            if (!root || !root.isConnected) continue;
+            var covered = false;
+            for (var p = root; p; p = p.parentNode) {
+              if (seen.has(p)) { covered = true; break; }
+            }
+            if (covered) continue;
             if (root.nodeType === 1 && root !== document.body && !open(root)) continue;
-            seen.push(root);
+            seen.add(root);
             if (root.nodeType === 1 && root !== document.body && root !== document.documentElement) {
               if (element(root) !== NodeFilter.FILTER_SKIP) { close(); continue; }
             }
@@ -785,7 +808,16 @@ final class PageTranslator {
           }
           if (texts.size > 20000) texts.forEach(function (rec, node) { if (!node.isConnected) texts.delete(node); });
           var list = out; out = null;
-          var tops = list.map(function (u) { return top(u.at && u.at.nodeType === 1 ? u.at : u.at && u.at.parentElement); });
+          var topCache = new Map();
+          var tops = list.map(function (u) {
+            var el = u.at && u.at.nodeType === 1 ? u.at : u.at && u.at.parentElement;
+            if (!el) return top(el);
+            var cached = topCache.get(el);
+            if (cached !== undefined) return cached;
+            var val = top(el);
+            topCache.set(el, val);
+            return val;
+          });
           var order = list.map(function (u, i) { return i; }).sort(function (a, b) { return tops[a] - tops[b] || a - b; });
           return order.map(function (i) { var u = list[i]; return [u.id, u.parts, u.gaps, u.fixed]; });
         },
@@ -991,7 +1023,31 @@ extension Tab {
         let wanted = shy ? Shared.prefs.translateAlways.union(translateLanguages) : Shared.prefs.translateAlways
         guard !wanted.isEmpty else { return }
         web.callAsyncJavaScript(
-            "return [document.documentElement.lang || '', document.body ? document.body.innerText.slice(0, 3000) : '']",
+            """
+            return [document.documentElement.lang || '', (function () {
+              var body = document.body;
+              if (!body) return '';
+              var skip = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1 };
+              var walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
+                acceptNode: function (n) {
+                  var p = n.parentElement;
+                  if (!p) return NodeFilter.FILTER_REJECT;
+                  var tag = p.tagName;
+                  if (skip[tag] || tag === 'style' || tag === 'script') return NodeFilter.FILTER_REJECT;
+                  return NodeFilter.FILTER_ACCEPT;
+                }
+              });
+              var out = '', node;
+              while ((node = walk.nextNode()) && out.length < 3000) {
+                var s = node.nodeValue;
+                if (s) {
+                  var t = s.trim();
+                  if (t) out += (out ? ' ' : '') + t;
+                }
+              }
+              return out.slice(0, 3000);
+            })()]
+            """,
             in: nil, in: Web.world
         ) { [weak self] result in
             MainActor.assumeIsolated {

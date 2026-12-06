@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import os
 import Security
 import LocalAuthentication
 
@@ -33,7 +34,7 @@ struct Login: Identifiable, Equatable, Hashable {
 /// hundred kept passwords would otherwise be four hundred calls before the
 /// panel could draw itself. Nothing that writes a password or fills one into a
 /// page takes this type, so a row cannot be handed on as though it held one.
-struct Kept: Identifiable, Equatable, Hashable {
+struct Kept: Identifiable, Equatable, Hashable, Sendable {
     var host: String
     var user: String
     /// When it was last used to sign in, if known. Newest first in lists.
@@ -89,17 +90,80 @@ enum Vault {
     /// `wide` false: the host alone. For a box that only might be a sign-in's
     /// — accounts.google.com's Gmail account has nothing to do in a project's
     /// name on console.cloud.google.com.
+    private struct KeptCache: Sendable {
+        var byHost: [String: [Kept]] = [:]
+        var byDomain: [String: [Kept]] = [:]
+        var fetchedAt: TimeInterval = 0
+        var valid = false
+        var generation: UInt64 = 0
+    }
+
+    private static let keptCache = OSAllocatedUnfairLock(initialState: KeptCache())
+    private static let keptCacheTTL: TimeInterval = 3.0
+    private static let activeObserverOnce: Void = {
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            invalidateCache()
+        }
+    }()
+    private static let decoderLock = NSLock()
+    nonisolated(unsafe) private static let decoder = JSONDecoder()
+    private static let registrableCache = OSAllocatedUnfairLock(initialState: [String: String]())
+
+    private static func invalidateCache() {
+        keptCache.withLock { cache in
+            cache.valid = false
+            cache.generation &+= 1
+            cache.byHost.removeAll(keepingCapacity: false)
+            cache.byDomain.removeAll(keepingCapacity: false)
+        }
+    }
+
     static func kept(matching host: String, wide: Bool = true) -> [Kept] {
+        _ = activeObserverOnce
         let domain = registrable(host)
-        let exact = kept(for: host)
-        let wider = !wide ? [] : rows(where: [:])
-            .filter { ($0[kSecAttrServer as String] as? String).map { $0 != host && belongs($0, to: host, domain: domain) } ?? false }
-            .compactMap(kept(from:))
-            .filter { $0.http == nil }
-        // The host's own accounts first, the site's others after them: each
-        // group newest first.
+        let now = ProcessInfo.processInfo.systemUptime
+        let hit: (exact: [Kept], wider: [Kept])? = keptCache.withLock { cache in
+            guard cache.valid, now - cache.fetchedAt < keptCacheTTL else { return nil }
+            let exact = cache.byHost[host] ?? []
+            let wider = wide ? (cache.byDomain[domain] ?? []).filter { $0.host != host } : []
+            return (exact, wider)
+        }
+        if let hit {
+            return wide ? hit.exact + hit.wider : hit.exact
+        }
+
+        let gen = keptCache.withLock { $0.generation }
+        let allRows = rows(where: [:])
+        var byHost: [String: [Kept]] = [:]
+        var byDomain: [String: [Kept]] = [:]
+        for row in allRows {
+            guard let item = kept(from: row), item.http == nil else { continue }
+            byHost[item.host, default: []].append(item)
+            byDomain[registrable(item.host), default: []].append(item)
+        }
         let newest: (Kept, Kept) -> Bool = { ($0.used ?? .distantPast) > ($1.used ?? .distantPast) }
-        return exact.sorted(by: newest) + wider.sorted(by: newest)
+        for key in byHost.keys where (byHost[key]?.count ?? 0) > 1 {
+            byHost[key]?.sort(by: newest)
+        }
+        for key in byDomain.keys where (byDomain[key]?.count ?? 0) > 1 {
+            byDomain[key]?.sort(by: newest)
+        }
+        let fetchedAt = ProcessInfo.processInfo.systemUptime
+        keptCache.withLock { cache in
+            guard cache.generation == gen else { return }
+            cache.byHost = byHost
+            cache.byDomain = byDomain
+            cache.fetchedAt = fetchedAt
+            cache.valid = true
+        }
+        let exact = byHost[host] ?? []
+        guard wide else { return exact }
+        let wider = (byDomain[domain] ?? []).filter { $0.host != host }
+        return exact + wider
     }
 
     /// Everything this app holds, as the list needs it: no secrets. Each one
@@ -135,9 +199,12 @@ enum Vault {
     }
 
     private static func http(from row: [String: Any], host: String) -> HTTPAuthSpace? {
-        guard let domain = row[kSecAttrSecurityDomain as String] as? String, domain.hasPrefix(httpDomainPrefix),
-              let space = try? JSONDecoder().decode(HTTPAuthSpace.self, from: Data(domain.dropFirst(httpDomainPrefix.count).utf8)), space.host == host
-        else { return nil }
+        guard let domain = row[kSecAttrSecurityDomain as String] as? String, domain.hasPrefix(httpDomainPrefix) else { return nil }
+        let payload = Data(domain.dropFirst(httpDomainPrefix.count).utf8)
+        decoderLock.lock()
+        let space = try? decoder.decode(HTTPAuthSpace.self, from: payload)
+        decoderLock.unlock()
+        guard let space, space.host == host else { return nil }
         return space
     }
 
@@ -249,6 +316,7 @@ enum Vault {
     @discardableResult
     static func save(host: String, user: String, password: String, used: Date? = nil, clear: Bool = false,
                      http: HTTPAuthSpace? = nil) -> Bool {
+        defer { invalidateCache() }
         guard !host.isEmpty, !password.isEmpty, http == nil || http?.host == host,
               let data = encoded(password)
         else { return false }
@@ -297,10 +365,10 @@ enum Vault {
         save(host: login.host, user: login.user, password: login.password, used: Date(), clear: login.clear, http: login.http)
     }
 
-    /// Whether the keychain let it go: Remove All… counts only those.
     @discardableResult
     static func forget(host: String, user: String) -> Bool {
-        SecItemDelete([
+        defer { invalidateCache() }
+        return SecItemDelete([
             kSecClass as String: kSecClassInternetPassword,
             kSecAttrServer as String: host,
             kSecAttrAccount as String: user,
@@ -310,12 +378,14 @@ enum Vault {
 
     @discardableResult
     static func forget(_ kept: Kept) -> Bool {
-        SecItemDelete(identity(kept) as CFDictionary) == errSecSuccess
+        defer { invalidateCache() }
+        return SecItemDelete(identity(kept) as CFDictionary) == errSecSuccess
     }
 
     @discardableResult
     static func forgetHTTP(_ space: HTTPAuthSpace, user: String? = nil) -> Bool {
-        kept(forHTTP: space).filter { user == nil || $0.user == user }.map { forget($0) }.allSatisfy { $0 }
+        defer { invalidateCache() }
+        return kept(forHTTP: space).filter { user == nil || $0.user == user }.map { forget($0) }.allSatisfy { $0 }
     }
 
     // MARK: - sites that asked not to be asked
@@ -328,7 +398,11 @@ enum Vault {
     }
 
     static func never(_ host: String) { never.insert(host) }
-    static func isNever(_ host: String) -> Bool { never.contains(host) || never.contains(registrable(host)) }
+    static func isNever(_ host: String) -> Bool {
+        let sites = never
+        guard !sites.isEmpty else { return false }
+        return sites.contains(host) || sites.contains(registrable(host))
+    }
 
     // MARK: - showing one
 
@@ -460,7 +534,15 @@ enum Vault {
     /// example.com for www.example.com and accounts.example.com; bbc.co.uk
     /// stays bbc.co.uk.
     static func registrable(_ host: String) -> String {
-        Registrable.domain(of: host, isSuffix: Passkeys.publicSuffix.map { test in { test($0 as CFString) } })
+        if let cached = registrableCache.withLock({ $0[host] }) {
+            return cached
+        }
+        let computed = Registrable.domain(of: host, isSuffix: Passkeys.publicSuffix.map { test in { test($0 as CFString) } })
+        registrableCache.withLock { cache in
+            if cache.count >= 4096 { cache.removeAll(keepingCapacity: true) }
+            cache[host] = computed
+        }
+        return computed
     }
 
     static func host(of text: String) -> String {

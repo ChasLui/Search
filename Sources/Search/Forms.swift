@@ -362,7 +362,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       // input or a change. Only their passwords are offered a place in the
       // keychain. A box the page filled by itself — a masked key or secret
       // shown on a dashboard — never is, whatever button is pressed near it.
-      var touched = new WeakSet(), lastTyped = null;
+      var touched = new WeakSet(), lastTyped = null, anyInputTyped = false;
       function touch(box) { try { if (box) { touched.add(box); lastTyped = box; } } catch (e) {} }
       // The box itself, inside an open shadow root too: the event's target
       // is only its host from out here. The path is asked for only then:
@@ -380,6 +380,7 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           // A code typed in by hand: a one-time-code box, or one of a row
           // of one-character boxes.
           if (kind !== 'focusin' && box && box.tagName === 'INPUT') {
+            anyInputTyped = true;
             try { if ((box.getAttribute('autocomplete') || '').indexOf('one-time-code') >= 0 || saysCode(box) || cells(box)) keepSecret(box); } catch (err) {}
           }
         }, true);
@@ -1266,18 +1267,23 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
         else if (el && el === lastTyped && touched.has(el)) offer();
         else if (!both && nameBox(el)) offer();
       }, true);
-      // Plenty of sign-in buttons aren't in a form and never fire submit.
       document.addEventListener('click', function (e) {
         var el = e.target;
         if (framed || !el || !el.closest) return;
         if (el.closest('button, input[type="submit"], [role="button"]')) {
-          // Read now, before the page's own click handler: a sign-in built
-          // in the page (React and the like, no form) often swaps the form
-          // for a spinner in that very handler, and by the time the offer
-          // below looks there is no password box left to read. Only once a
-          // password was typed on the page: any other click reads nothing.
           early = lastTyped && lastTyped.value && touched.has(lastTyped) ? snapshot() : null;
-          setTimeout(offer, 0);
+          var mayOffer = !!early || !!lastTyped || anyInputTyped;
+          if (!mayOffer) {
+            var ins = document.getElementsByTagName('input');
+            for (var i = 0; i < ins.length; i++) {
+              var t = ins[i].type;
+              if (t !== 'hidden' && t !== 'submit' && t !== 'button' && t !== 'reset' && t !== 'checkbox' && t !== 'radio' && ins[i].value) {
+                mayOffer = true;
+                break;
+              }
+            }
+          }
+          if (mayOffer) setTimeout(offer, 0);
           if (cards) setTimeout(cardSent, 0);
         }
       }, true);
@@ -1314,8 +1320,28 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
           window.webkit.messageHandlers.officeForms.postMessage({ kind: 'settled' });
         }, 400);
       }
-      if (!framed) new MutationObserver(function () {
-        if (!looking) looking = setTimeout(look, 250);
+      function hasInputNode(nodes) {
+        for (var i = 0; i < nodes.length; i++) {
+          var n = nodes[i];
+          if (n.nodeType !== 1) continue;
+          var tag = n.tagName;
+          if (tag === 'INPUT' || tag === 'FORM' || n.shadowRoot || tag.indexOf('-') >= 0) return true;
+          if (n.childElementCount > 0 && n.getElementsByTagName('input').length > 0) return true;
+        }
+        return false;
+      }
+      if (!framed) new MutationObserver(function (records) {
+        if (looking) return;
+        var relevant = false;
+        for (var i = 0; i < records.length; i++) {
+          var r = records[i];
+          if (!told) {
+            if (r.addedNodes.length && hasInputNode(r.addedNodes)) { relevant = true; break; }
+          } else {
+            if (r.removedNodes.length && hasInputNode(r.removedNodes)) { relevant = true; break; }
+          }
+        }
+        if (relevant) looking = setTimeout(look, 250);
       }).observe(document.documentElement, { childList: true, subtree: true });
 
       // Whether the caret is somewhere on the page that takes typing.
@@ -1438,10 +1464,14 @@ final class FormRelay: NSObject, WKScriptMessageHandler {
       var moving = false;
       function moved() {
         if (moving) return;
+        if (!hungFrom) {
+          var a = active();
+          if (a === judged.el && !isFrame(a)) return;
+        }
         moving = true;
         requestAnimationFrame(function () { moving = false; caret(true); });
       }
-      window.addEventListener('scroll', moved, true);
+      window.addEventListener('scroll', moved, { capture: true, passive: true });
       window.addEventListener('resize', moved);
 
       // A page's full screen, in and out. WebKit's own state says it first

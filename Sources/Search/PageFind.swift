@@ -28,6 +28,7 @@ final class PageFind {
     static let limit = 1000
 
     private var newestGeneration: UInt64 = 0
+    private let installedViews = NSHashTable<WKWebView>.weakObjects()
 
     /// `steps` is how far to move: on a new search, from the first match
     /// (0 lands on it); otherwise from the current one, negative for back.
@@ -105,8 +106,12 @@ final class PageFind {
 
     func clear(on web: WKWebView, generation: UInt64) async -> Result {
         newestGeneration = max(newestGeneration, generation)
+        guard installedViews.contains(web) else {
+            return generation >= newestGeneration ? Self.emptyResult : Self.staleResult
+        }
         do {
-            _ = try await evaluate(
+            _ = try await call(
+                Self.invokeScript,
                 on: web,
                 arguments: [
                     "query": "",
@@ -118,14 +123,25 @@ final class PageFind {
                 ]
             )
         } catch {
-            // A page may have gone away between the clear and WebKit's reply.
         }
         return generation >= newestGeneration ? Self.emptyResult : Self.staleResult
     }
 
     private func evaluate(on web: WKWebView, arguments: [String: Any]) async throws -> Any {
+        if !installedViews.contains(web) {
+            installedViews.add(web)
+            return try await call(Self.installScript, on: web, arguments: arguments)
+        }
+        let value = try await call(Self.invokeScript, on: web, arguments: arguments)
+        if let dict = value as? [String: Any], (dict["status"] as? String) == "uninstalled" {
+            return try await call(Self.installScript, on: web, arguments: arguments)
+        }
+        return value
+    }
+
+    private func call(_ script: String, on web: WKWebView, arguments: [String: Any]) async throws -> Any {
         try await withCheckedThrowingContinuation { continuation in
-            web.callAsyncJavaScript(Self.script, arguments: arguments, in: nil, in: Web.world) {
+            web.callAsyncJavaScript(script, arguments: arguments, in: nil, in: Web.world) {
                 (result: Swift.Result<Any, Error>) in
                 continuation.resume(with: result)
             }
@@ -173,7 +189,19 @@ final class PageFind {
     /// to the nodes, until a mutation, a changed field or another frame says
     /// it is out of date: typing one more letter only runs the search again
     /// over the kept text, and measures the first `limit` matches.
-    private static let script = #"""
+    private static let invokeScript = "const fn = globalThis.__searchPageFind_v2; return fn ? fn(query, matchCase, wholeWords, steps, limit, generation) : { status: 'uninstalled' };"
+
+    private static let installScript = #"""
+    if (!globalThis.__searchPageFind_v2) {
+    const hiddenTags = new Set(["script", "style", "noscript", "template", "head", "title", "select", "option", "optgroup"]);
+    const unseen = /[\u00AD\u200B\u2060\uFEFF]/g;
+    const spaceRegex = /[\u00AD\u200B\u2060\uFEFF]+|\s+/g;
+    const nonAscii = /[^\x00-\x7F]/;
+    const accent = /\p{M}/gu;
+    const markRegex = /^\p{M}$/u;
+    const wordCharacter = /^[\p{L}\p{N}\p{M}_]$/u;
+    const bare = (text) => nonAscii.test(text) ? text.normalize("NFD").replace(accent, "") : text;
+    globalThis.__searchPageFind_v2 = function (query, matchCase, wholeWords, steps, limit, generation) {
     const needle = String(query ?? "");
     const epoch = Number(generation ?? 0);
     const moves = Math.trunc(Number(steps ?? 0)) || 0;
@@ -186,7 +214,8 @@ final class PageFind {
             index: -1, matches: [], complete: true, cursor: null, expression: null,
             runs: null, current: null, savedSelections: [], painted: [], highlights: new WeakMap(),
             observers: [], documents: [], controls: [], dirty: true,
-            fieldPainters: new Map(), fieldHosts: new WeakSet()
+            fieldPainters: new Map(), fieldHosts: new WeakSet(),
+            paintedCount: 0, paintedMap: new Map(), fieldRanges: new Map()
         };
         Object.defineProperty(globalThis, key, { value: state, configurable: true });
     }
@@ -260,8 +289,6 @@ final class PageFind {
     if (document.contentType === "application/pdf") {
         return answer("pdf");
     }
-
-    const hiddenTags = new Set(["script", "style", "noscript", "template", "head", "title", "select", "option", "optgroup"]);
 
     // Null when the element and what is inside it are not drawn; otherwise
     // whether it breaks the text into a block of its own, and whether its
@@ -350,17 +377,15 @@ final class PageFind {
         run.length += piece.length;
     }
 
-    // Soft hyphens and zero-width characters are read past, as WebKit's
-    // own find does, so "documentation" finds "docu&shy;mentation".
-    const unseen = /[\u00AD\u200B\u2060\uFEFF]/g;
     function addValue(run, node, value) {
-        const space = /[\u00AD\u200B\u2060\uFEFF]+|\s+/g;
+        spaceRegex.lastIndex = 0;
         let last = 0;
         let found;
-        while ((found = space.exec(value))) {
+        while ((found = spaceRegex.exec(value))) {
             if (found.index > last) addPiece(run, node, last, value.slice(last, found.index));
             const end = found.index + found[0].length;
-            if (/^[\u00AD\u200B\u2060\uFEFF]/.test(found[0])) { last = end; continue; }
+            const c0 = found[0].charCodeAt(0);
+            if (c0 >= 0xAD && (c0 === 0xAD || c0 === 0x200B || c0 === 0x2060 || c0 === 0xFEFF)) { last = end; continue; }
             if (!run.pending) run.pending = { sn: node, so: found.index, en: node, eo: end };
             else { run.pending.en = node; run.pending.eo = end; }
             last = end;
@@ -390,21 +415,16 @@ final class PageFind {
         return { node: run.nodes[run.en[k]], offset: run.eo[k] };
     }
 
-    // Composed and decomposed accents read alike: each letter with the marks
-    // after it is recomposed (NFC), and every unit of the result maps onto
-    // the whole letter. Only runs that change under NFC take this path.
     function canonicalize(run) {
+        if (!nonAscii.test(run.text)) return;
         if (run.text.normalize("NFC") !== run.text) remap(run, (letter) => letter.normalize("NFC"));
     }
 
-    // Without Match case, a letter typed without its accent finds it with
-    // one, as WebKit's own find does: "ete" finds "été", but "été" doesn't
-    // find "ete". A run with accents gets a twin without them, each of its
-    // letters mapped onto the whole letter it came from.
-    const accent = /\p{M}/gu;
-    const bare = (text) => text.normalize("NFD").replace(accent, "");
     function loosen(run) {
-        if (bare(run.text) === run.text) return;
+        if (!nonAscii.test(run.text) || bare(run.text) === run.text) {
+            run.loose = null;
+            return;
+        }
         const twin = Object.assign({}, run);
         remap(twin, bare);
         run.loose = twin;
@@ -428,7 +448,6 @@ final class PageFind {
                 }
             }
         }
-        const mark = /^\p{M}$/u;
         const parts = [];
         let length = 0;
         run.t0 = []; run.kind = []; run.sn = []; run.so = []; run.en = []; run.eo = [];
@@ -437,7 +456,7 @@ final class PageFind {
             offset += original.codePointAt(offset) > 0xFFFF ? 2 : 1;
             while (offset < n) {
                 const size = original.codePointAt(offset) > 0xFFFF ? 2 : 1;
-                if (!mark.test(original.slice(offset, offset + size))) break;
+                if (!markRegex.test(original.slice(offset, offset + size))) break;
                 offset += size;
             }
             const value = change(original.slice(first, offset));
@@ -461,7 +480,6 @@ final class PageFind {
                 run.text = run.parts.join("");
                 run.parts = null;
                 canonicalize(run);
-                loosen(run);
                 runs.push(run);
             }
             run = makeRun(context);
@@ -582,7 +600,6 @@ final class PageFind {
         return text.slice(index, index + 1);
     }
 
-    const wordCharacter = /^[\p{L}\p{N}\p{M}_]$/u;
     function isWholeWord(text, start, end) {
         const before = beforeCodePoint(text, start);
         const after = afterCodePoint(text, end);
@@ -632,7 +649,12 @@ final class PageFind {
         const runs = state.runs, expression = state.expression, cursor = state.cursor;
         if (!expression || !cursor) { state.complete = true; return; }
         while (state.matches.length < until && cursor.run < runs.length) {
-            const run = state.loose ? (runs[cursor.run].loose || runs[cursor.run]) : runs[cursor.run];
+            const baseRun = runs[cursor.run];
+            let run = baseRun;
+            if (state.loose) {
+                if (baseRun.loose === undefined) loosen(baseRun);
+                if (baseRun.loose) run = baseRun.loose;
+            }
             expression.lastIndex = cursor.from;
             const found = expression.exec(run.text);
             if (!found) { cursor.run += 1; cursor.from = 0; continue; }
@@ -698,6 +720,9 @@ final class PageFind {
             try { highlights.all.clear(); highlights.current.clear(); } catch (_) {}
         }
         state.painted = [];
+        state.paintedCount = 0;
+        state.paintedMap.clear();
+        state.fieldRanges.clear();
     }
 
     function highlightsIn(win) {
@@ -950,10 +975,28 @@ final class PageFind {
         return changed;
     }
 
+    function paintCurrentOnly() {
+        if (typeof Highlight !== "function") return;
+        for (const highlights of state.painted) {
+            try { highlights.current.clear(); } catch (_) {}
+        }
+        const current = state.matches[state.index];
+        if (current) {
+            try {
+                const highlights = highlightsIn(current.win);
+                const range = current.range || state.fieldRanges.get(current);
+                if (range) highlights.current.add(range);
+            } catch (_) {}
+            if (current.kind === "control") {
+                state.fieldPainters.get(current.win)?.reveal(current);
+            }
+        }
+    }
+
     function paint() {
         unpaint();
         if (typeof Highlight !== "function") return;
-        const painted = new Map(), fieldRanges = new Map();
+        const painted = state.paintedMap, fieldRanges = state.fieldRanges;
         for (const match of state.matches) {
             try {
                 let highlights = painted.get(match.win);
@@ -976,6 +1019,7 @@ final class PageFind {
                 highlights.all.add(range);
             } catch (_) {}
         }
+        state.paintedCount = state.matches.length;
         const current = state.matches[state.index];
         if (current) {
             try { painted.get(current.win)?.current.add(current.range || fieldRanges.get(current)); } catch (_) {}
@@ -1115,7 +1159,14 @@ final class PageFind {
     const total = state.matches.length;
     state.index = ((target % total) + total) % total;
     mark(state.matches[state.index]);
-    paint();
+    if (!changed && !rebuilt && state.matches.length === state.paintedCount && state.paintedCount > 0) {
+        paintCurrentOnly();
+    } else {
+        paint();
+    }
     return answer("ok", total, state.index + 1, !state.complete || !!state.cut);
+    };
+    }
+    return globalThis.__searchPageFind_v2(query, matchCase, wholeWords, steps, limit, generation);
     """#
 }

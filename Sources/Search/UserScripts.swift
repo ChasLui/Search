@@ -20,14 +20,26 @@ import WebKit
 
 /// One compiled URL match or exclude pattern for a user script.
 struct UserScriptPattern: Equatable, Sendable {
+    enum HostFilter: Equatable, Sendable {
+        case any
+        case exact(String)
+        case suffix(String)
+    }
+
     let raw: String
     let regexPattern: String
+    let hostFilter: HostFilter
     private let regex: NSRegularExpression
 
     init?(raw: String, regexPattern: String) {
+        self.init(raw: raw, regexPattern: regexPattern, hostFilter: .any)
+    }
+
+    private init?(raw: String, regexPattern: String, hostFilter: HostFilter) {
         guard let compiled = try? NSRegularExpression(pattern: regexPattern, options: []) else { return nil }
         self.raw = raw
         self.regexPattern = regexPattern
+        self.hostFilter = hostFilter
         self.regex = compiled
     }
 
@@ -37,21 +49,24 @@ struct UserScriptPattern: Equatable, Sendable {
 
     /// Whether a normalized `http(s)://host/path?query` URL matches this pattern.
     func matches(_ normalizedURL: String) -> Bool {
-        let range = NSRange(normalizedURL.startIndex..<normalizedURL.endIndex, in: normalizedURL)
+        let range = NSRange(location: 0, length: normalizedURL.utf16.count)
         return regex.firstMatch(in: normalizedURL, options: [], range: range) != nil
+    }
+
+    static func normalizedWithHost(_ url: URL) -> (target: String, host: String)? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        let rawPath = unescapingUnreserved(url.path(percentEncoded: true))
+        let path = rawPath.isEmpty ? "/" : rawPath
+        let query = url.query(percentEncoded: true).map { "?\($0)" } ?? ""
+        return ("\(scheme)://\(host)\(path)\(query)", host)
     }
 
     /// Normalizes a web URL to `scheme://host/path?query` (lowercased scheme and
     /// host, port omitted, empty path normalized to `/`). Returns nil for
     /// non-http(s) URLs so user scripts never match search://, file://, or data:.
     static func normalized(_ url: URL) -> String? {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
-        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
-        // The path as the page has it (trailing slash and %-escapes kept), as Chrome matches.
-        let rawPath = unescapingUnreserved(url.path(percentEncoded: true))
-        let path = rawPath.isEmpty ? "/" : rawPath
-        let query = url.query(percentEncoded: true).map { "?\($0)" } ?? ""
-        return "\(scheme)://\(host)\(path)\(query)"
+        normalizedWithHost(url)?.target
     }
 
     /// Decodes the %-escapes of letters, digits, `-`, `_` and `~` in a path, as
@@ -112,19 +127,23 @@ struct UserScriptPattern: Equatable, Sendable {
         guard !hostPart.isEmpty, !pathPart.isEmpty else { return nil }
 
         let hostRegex: String
+        let hostFilter: HostFilter
         if hostPart == "*" {
             hostRegex = "[^/]+"
+            hostFilter = .any
         } else if hostPart.hasPrefix("*.") {
             let base = String(hostPart.dropFirst(2))
             guard validHost(base) else { return nil }
             hostRegex = "(?:[^/]+\\.)?" + escapeRegex(base)
+            hostFilter = .suffix(base)
         } else {
             guard validHost(hostPart) else { return nil }
             hostRegex = escapeRegex(hostPart)
+            hostFilter = .exact(hostPart)
         }
 
         let pathRegex = globToRegex(pathPart)
-        return UserScriptPattern(raw: trimmed, regexPattern: "^\(schemeRegex)://\(hostRegex)\(pathRegex)$")
+        return UserScriptPattern(raw: trimmed, regexPattern: "^\(schemeRegex)://\(hostRegex)\(pathRegex)$", hostFilter: hostFilter)
     }
 
     /// Parses an `@exclude` or `@exclude-match` pattern. Uses `@match` syntax when
@@ -264,6 +283,10 @@ final class UserScript: Identifiable {
     /// Whether this script should run on `url`.
     func matches(_ url: URL?) -> Bool {
         guard let url, let target = UserScriptPattern.normalized(url) else { return false }
+        return matchesNormalized(target)
+    }
+
+    func matchesNormalized(_ target: String) -> Bool {
         guard matches.contains(where: { $0.matches(target) }) else { return false }
         return !excludes.contains(where: { $0.matches(target) })
     }
@@ -403,10 +426,11 @@ final class UserScripts: ObservableObject {
     var on = false {
         didSet {
             guard on != oldValue else { return }
+            revision &+= 1
             if on {
                 reload()
             } else {
-                loaded = []
+                setLoaded([])
                 skipped = []
                 changed.send()
             }
@@ -415,6 +439,38 @@ final class UserScripts: ObservableObject {
 
     @Published private(set) var loaded: [UserScript] = []
     @Published private(set) var skipped: [Skipped] = []
+    private(set) var revision: UInt64 = 0
+    private var exactHostIndex: [String: [Int]] = [:]
+    private var suffixHostIndex: [String: [Int]] = [:]
+    private var anyHostIndices: [Int] = []
+
+    private func setLoaded(_ scripts: [UserScript]) {
+        loaded = scripts
+        revision &+= 1
+        exactHostIndex.removeAll(keepingCapacity: true)
+        suffixHostIndex.removeAll(keepingCapacity: true)
+        anyHostIndices.removeAll(keepingCapacity: true)
+        for (idx, script) in scripts.enumerated() {
+            if script.matches.contains(where: { $0.hostFilter == .any }) {
+                anyHostIndices.append(idx)
+                continue
+            }
+            for pattern in script.matches {
+                switch pattern.hostFilter {
+                case .any:
+                    break
+                case .exact(let h):
+                    if exactHostIndex[h]?.last != idx {
+                        exactHostIndex[h, default: []].append(idx)
+                    }
+                case .suffix(let base):
+                    if suffixHostIndex[base]?.last != idx {
+                        suffixHostIndex[base, default: []].append(idx)
+                    }
+                }
+            }
+        }
+    }
 
     /// Fires whenever scripts are toggled on/off or reloaded, so open tabs rearm.
     let changed = PassthroughSubject<Void, Never>()
@@ -448,7 +504,7 @@ final class UserScripts: ObservableObject {
         generation += 1
         let mine = generation
         guard on else {
-            loaded = []
+            setLoaded([])
             skipped = []
             changed.send()
             return Task {}
@@ -459,7 +515,7 @@ final class UserScripts: ObservableObject {
                 Self.scan(directory)
             }.value
             guard let self, self.on, self.generation == mine else { return }
-            self.loaded = found.map { UserScript(id: $0.id, file: $0.file, header: $0.header, source: $0.source) }
+            self.setLoaded(found.map { UserScript(id: $0.id, file: $0.file, header: $0.header, source: $0.source) })
             self.skipped = skippedNow
             self.changed.send()
         }
@@ -531,8 +587,38 @@ final class UserScripts: ObservableObject {
     /// Matching `WKUserScript`s for a non-private tab loading `url`.
     /// Returns nothing when disabled, for private tabs, or for non-http(s) URLs.
     func scripts(for url: URL?, shy: Bool = false) -> [WKUserScript] {
-        guard on, !shy, let url else { return [] }
-        return loaded.filter { $0.matches(url) }.map(\.script)
+        guard on, !shy, !loaded.isEmpty, let url,
+              let (target, host) = UserScriptPattern.normalizedWithHost(url)
+        else { return [] }
+        var seen: Set<Int> = []
+        var candidates: [Int] = []
+        func collect(_ indices: [Int]?) {
+            guard let indices else { return }
+            for i in indices where seen.insert(i).inserted {
+                candidates.append(i)
+            }
+        }
+        collect(anyHostIndices)
+        collect(exactHostIndex[host])
+        if !suffixHostIndex.isEmpty {
+            collect(suffixHostIndex[host])
+            var slice = host[...]
+            while let dot = slice.firstIndex(of: ".") {
+                slice = slice[slice.index(after: dot)...]
+                collect(suffixHostIndex[String(slice)])
+            }
+        }
+        guard !candidates.isEmpty else { return [] }
+        if candidates.count > 1 { candidates.sort() }
+        var result: [WKUserScript] = []
+        result.reserveCapacity(candidates.count)
+        for i in candidates {
+            let item = loaded[i]
+            if item.matchesNormalized(target) {
+                result.append(item.script)
+            }
+        }
+        return result
     }
 
     /// Creates the Scripts folder if needed and opens it in Finder.
