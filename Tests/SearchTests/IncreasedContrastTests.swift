@@ -285,12 +285,14 @@ final class IncreasedContrastTests: XCTestCase {
             return tab
         }
         browser.select(tabs[0])
+        for _ in 0..<50 where tabs[0].committed == nil || tabs[0].loading {
+            try await Task.sleep(for: .milliseconds(100))
+        }
 
         set(false)
         // No colorSchemeContrast given: only the system's say-so changes.
         let side = try show(Column(browser: browser, prefs: prefs, increased: nil),
                             width: Metrics.side, height: 200, dark: false)
-        _ = try await picture(side, nil)
         let off = try await picture(side, nil)
         set(true)
         let on = try await picture(side, nil)
@@ -301,6 +303,7 @@ final class IncreasedContrastTests: XCTestCase {
         }
         close(side)
         XCTAssertGreaterThan(differs(off, on), 150, "the edge comes as the setting is turned on")
+        XCTAssertGreaterThan(differs(on, offAgain), 150, "the edge leaves as the setting is turned off")
         XCTAssertEqual(differs(off, offAgain), 0, "and goes as it is turned off")
     }
 
