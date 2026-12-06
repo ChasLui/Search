@@ -129,20 +129,24 @@ extension Browser {
         guard prefs.sleepsTabs else { return }
         let wait = given ?? Browser.sleepAfter
         let now = Date()
-        // The rows of the other spaces too: parked is not the same as used.
-        let idle = (tabs + parkedTabs)
-            .filter { leftLongEnough($0, wait, pressed: given != nil, now: now) && awake(because: $0) == nil }
-            .sorted { $0.touched < $1.touched }
-        // One after another, not all at once: each is pictured at the screen's
-        // pixels first, and under memory pressure every idle tab pictured
-        // together asked for most memory in the very moment there was least.
-        // A page that never answers holds up the rest for a moment at most.
+        let pressed = given != nil
+        let visible = shut ? Set<Tab.ID>() : visibleTabIDs
+        var idle: [Tab] = []
+        for tab in tabs where leftLongEnough(tab, wait, pressed: pressed, now: now)
+            && awake(because: tab, onScreen: true, byHand: false, visible: visible, isParked: false) == nil {
+            idle.append(tab)
+        }
+        for row in parked.values {
+            for tab in row.tabs where leftLongEnough(tab, wait, pressed: pressed, now: now)
+                && awake(because: tab, onScreen: true, byHand: false, visible: visible, isParked: true) == nil {
+                idle.append(tab)
+            }
+        }
+        idle.sort { $0.touched < $1.touched }
         var rest = idle[...]
         func next() {
             guard let tab = rest.popFirst() else { return }
-            // Looked at since the list was made, while the ones before it
-            // slept: not idle any more.
-            guard leftLongEnough(tab, wait, pressed: given != nil, now: Date()) else { return next() }
+            guard leftLongEnough(tab, wait, pressed: pressed, now: Date()) else { return next() }
             var moved = false
             let onward = {
                 guard !moved else { return }
@@ -175,8 +179,11 @@ extension Browser {
     @discardableResult
     func hushShut() -> [Tab] {
         guard shut else { return [] }
-        let hushed = (tabs + parkedTabs).filter(hushesOnShut)
-        // An empty handler, not nil: see Tab.discard (#1031).
+        var hushed: [Tab] = []
+        for tab in tabs where hushesOnShut(tab) { hushed.append(tab) }
+        for row in parked.values {
+            for tab in row.tabs where hushesOnShut(tab) { hushed.append(tab) }
+        }
         for tab in hushed { tab.built?.pauseAllMediaPlayback {} }
         return hushed
     }
@@ -203,9 +210,16 @@ extension Browser {
     func sleepShut(again: Bool = true) {
         guard prefs.sleepsTabs, shut else { return }
         var loading = false
-        for tab in tabs + parkedTabs {
-            if awake(because: tab) == "still loading" { loading = true }
+        let emptyVisible = Set<Tab.ID>()
+        for tab in tabs {
+            if awake(because: tab, onScreen: true, byHand: false, visible: emptyVisible, isParked: false) == "still loading" { loading = true }
             sleep(tab)
+        }
+        for row in parked.values {
+            for tab in row.tabs {
+                if awake(because: tab, onScreen: true, byHand: false, visible: emptyVisible, isParked: true) == "still loading" { loading = true }
+                sleep(tab)
+            }
         }
         guard again, loading else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.sleepShut(again: false) }
@@ -225,11 +239,12 @@ extension Browser {
     /// place in the row, as a pin in another space does; the clock still
     /// leaves it alone.
     func awake(because tab: Tab, onScreen: Bool = true, byHand: Bool = false) -> String? {
-        // With the last window closed (`shut`) nothing is on screen.
-        if onScreen, !shut, visibleTabIDs.contains(tab.id) { return "on screen" }
-        if tab.pin != nil, let kept = pinKept(tab) {
-            // By hand, a pin on screen's space goes as one elsewhere would:
-            // only a site that may notify keeps it.
+        awake(because: tab, onScreen: onScreen, byHand: byHand, visible: nil, isParked: nil)
+    }
+
+    private func awake(because tab: Tab, onScreen: Bool, byHand: Bool, visible: Set<Tab.ID>?, isParked: Bool?) -> String? {
+        if onScreen, !shut, (visible ?? visibleTabIDs).contains(tab.id) { return "on screen" }
+        if tab.pin != nil, let kept = pinKept(tab, isParked: isParked) {
             if !(byHand && kept == "pinned") { return kept }
             if mayNotify(tab) { return "pinned, and its site may send notifications" }
         }
@@ -258,8 +273,9 @@ extension Browser {
     /// Why a pin stays awake: always in the space on screen; in one you
     /// aren't in, or with the last window closed, only while its site may
     /// send notifications.
-    private func pinKept(_ tab: Tab) -> String? {
-        guard shut || parked.values.contains(where: { $0.tabs.contains { $0 === tab } }) else { return "pinned" }
+    private func pinKept(_ tab: Tab, isParked: Bool? = nil) -> String? {
+        let parkedHere = isParked ?? parked.values.contains(where: { $0.tabs.contains { $0 === tab } })
+        guard shut || parkedHere else { return "pinned" }
         return mayNotify(tab) ? "pinned, and its site may send notifications" : nil
     }
 
@@ -583,8 +599,15 @@ enum KeptSession {
 
     /// Publish the captured state only if the tab actually goes to sleep.
     static func remember(_ storage: String?, for tab: Tab, in browser: Browser) {
-        let open = Set((browser.tabs + browser.parkedTabs).map(\.id))
-        kept = kept.filter { open.contains($0.key) }
+        if !kept.isEmpty {
+            var open = Set<UUID>()
+            open.reserveCapacity(browser.tabs.count)
+            for each in browser.tabs { open.insert(each.id) }
+            for row in browser.parked.values {
+                for each in row.tabs { open.insert(each.id) }
+            }
+            kept = kept.filter { open.contains($0.key) }
+        }
         kept[tab.id] = storage
     }
 
@@ -679,8 +702,15 @@ enum KeptPlace {
     }
 
     static func remember(_ place: String?, for tab: Tab, in browser: Browser) {
-        let open = Set((browser.tabs + browser.parkedTabs).map(\.id))
-        kept = kept.filter { open.contains($0.key) }
+        if !kept.isEmpty {
+            var open = Set<UUID>()
+            open.reserveCapacity(browser.tabs.count)
+            for each in browser.tabs { open.insert(each.id) }
+            for row in browser.parked.values {
+                for each in row.tabs { open.insert(each.id) }
+            }
+            kept = kept.filter { open.contains($0.key) }
+        }
         kept[tab.id] = place
     }
 

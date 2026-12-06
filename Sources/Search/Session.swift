@@ -94,18 +94,26 @@ enum Session {
     }
 
     /// A row as a fresh start leaves it (see startFresh).
+    private static let decoder = JSONDecoder()
+    private static let encoder = JSONEncoder()
+
     static func fresh(_ shape: Shape) -> Shape {
         let groups = shape.groups ?? []
         let grouped = Set(groups.map(\.id))
         var places: [Int: Int] = [:]
+        places.reserveCapacity(shape.tabs.count)
         var tabs: [Entry] = []
+        tabs.reserveCapacity(shape.tabs.count)
+        var usedGroups = Set<UUID>()
         for (index, entry) in shape.tabs.enumerated() {
-            let kept = entry.pin != nil || entry.name != nil || entry.groupID.map(grouped.contains) == true
+            let inGroup = entry.groupID.map(grouped.contains) == true
+            let kept = entry.pin != nil || entry.name != nil || inGroup
             guard kept else { continue }
             places[index] = tabs.count
             tabs.append(entry)
+            if inGroup, let gid = entry.groupID { usedGroups.insert(gid) }
         }
-        let keptGroups = groups.filter { group in tabs.contains { $0.groupID == group.id } }
+        let keptGroups = groups.filter { usedGroups.contains($0.id) }
         let splits = shape.splits.compactMap { pair -> Split? in
             let moved = pair.tabs.compactMap { places[$0] }
             guard moved.count == pair.tabs.count else { return nil }
@@ -127,24 +135,22 @@ enum Session {
     static func read(space: UUID = Space.firstID) -> Shape {
         let file = file(space)
         guard let data = try? Data(contentsOf: file) else { return Shape(tabs: [], active: 0) }
-        guard let shape = try? JSONDecoder().decode(Shape.self, from: data) else {
-            // A file that's there but won't decode is not the same as no
-            // file: something wrote it, and overwriting it on the next save
-            // without a trace is how yesterday's tabs actually disappear.
-            // Set aside, and the newest copy kept that reads (Backups)
-            // brought back in its place.
-            let kept = Store.recover(file) { (try? JSONDecoder().decode(Shape.self, from: $0)) != nil }
-            return kept.flatMap { try? JSONDecoder().decode(Shape.self, from: $0) } ?? Shape(tabs: [], active: 0)
+        guard let shape = try? decoder.decode(Shape.self, from: data) else {
+            let kept = Store.recover(file) { (try? decoder.decode(Shape.self, from: $0)) != nil }
+            return kept.flatMap { try? decoder.decode(Shape.self, from: $0) } ?? Shape(tabs: [], active: 0)
         }
         return shape
     }
 
-    /// `now` writes on the calling thread. Quitting doesn't wait for a
-    /// background queue, and a session handed to one on the way out is a
-    /// session that may never reach the disk.
+    static func encode(_ shape: Shape) -> Data? {
+        var out: [UInt8] = []
+        out.reserveCapacity(max(64, shape.tabs.count * 128))
+        guard SessionJSON.appendShape(shape, to: &out) else { return try? encoder.encode(shape) }
+        return Data(out)
+    }
+
     static func write(now: Bool = false, space: UUID = Space.firstID, _ shape: Shape) {
-        // One after another, the newest last (see Disk).
-        Disk.write(file(space), now: now) { try? JSONEncoder().encode(shape) }
+        Disk.write(file(space), now: now) { Session.encode(shape) }
     }
 }
 
@@ -175,6 +181,24 @@ extension Session.Entry {
         lifted = try? c.decodeIfPresent(UUID.self, forKey: .lifted)
         unseen = try? c.decodeIfPresent(Bool.self, forKey: .unseen)
     }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(url, forKey: .url)
+        try c.encode(title, forKey: .title)
+        if let pin { try c.encode(pin, forKey: .pin) }
+        if let name { try c.encode(name, forKey: .name) }
+        if let home { try c.encode(home, forKey: .home) }
+        if let groupID { try c.encode(groupID, forKey: .groupID) }
+        if let pinID { try c.encode(pinID, forKey: .pinID) }
+        if let touched { try c.encode(touched, forKey: .touched) }
+        if let letGo { try c.encode(letGo, forKey: .letGo) }
+        if let listed { try c.encode(listed, forKey: .listed) }
+        try c.encode(muted, forKey: .muted)
+        if let twinID { try c.encode(twinID, forKey: .twinID) }
+        if let lifted { try c.encode(lifted, forKey: .lifted) }
+        if let unseen { try c.encode(unseen, forKey: .unseen) }
+    }
 }
 
 extension Session.Shape {
@@ -186,6 +210,14 @@ extension Session.Shape {
         active = try c.decode(Int.self, forKey: .active)
         groups = try? c.decodeIfPresent([TabGroup].self, forKey: .groups)
         splits = (try? c.decodeIfPresent([Session.Split].self, forKey: .splits)) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(tabs, forKey: .tabs)
+        try c.encode(active, forKey: .active)
+        if let groups { try c.encode(groups, forKey: .groups) }
+        try c.encode(splits, forKey: .splits)
     }
 }
 
@@ -216,6 +248,268 @@ extension Session.Split {
         try c.encode(tabs, forKey: .tabs)
         try c.encode(axis, forKey: .axis)
         try c.encode(sizes, forKey: .sizes)
-        try c.encodeIfPresent(focused, forKey: .focused)
+        if let focused { try c.encode(focused, forKey: .focused) }
+    }
+}
+
+enum SessionJSON {
+    private static let hex: [UInt8] = [
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46
+    ]
+    private static let trueBytes: [UInt8] = [0x74, 0x72, 0x75, 0x65]
+    private static let falseBytes: [UInt8] = [0x66, 0x61, 0x6C, 0x73, 0x65]
+    private static let keyTabs: [UInt8] = Array(#""tabs":"#.utf8)
+    private static let keyActive: [UInt8] = Array(#","active":"#.utf8)
+    private static let keyGroups: [UInt8] = Array(#","groups":"#.utf8)
+    private static let keySplits: [UInt8] = Array(#","splits":"#.utf8)
+    private static let keyURL: [UInt8] = Array(#""url":"#.utf8)
+    private static let keyTitle: [UInt8] = Array(#","title":"#.utf8)
+    private static let keyPin: [UInt8] = Array(#","pin":"#.utf8)
+    private static let keyName: [UInt8] = Array(#","name":"#.utf8)
+    private static let keyHome: [UInt8] = Array(#","home":"#.utf8)
+    private static let keyGroupID: [UInt8] = Array(#","groupID":"#.utf8)
+    private static let keyPinID: [UInt8] = Array(#","pinID":"#.utf8)
+    private static let keyTouched: [UInt8] = Array(#","touched":"#.utf8)
+    private static let keyLetGo: [UInt8] = Array(#","letGo":"#.utf8)
+    private static let keyListed: [UInt8] = Array(#","listed":"#.utf8)
+    private static let keyMuted: [UInt8] = Array(#","muted":"#.utf8)
+    private static let keyTwinID: [UInt8] = Array(#","twinID":"#.utf8)
+    private static let keyLifted: [UInt8] = Array(#","lifted":"#.utf8)
+    private static let keyUnseen: [UInt8] = Array(#","unseen":"#.utf8)
+    private static let keyID: [UInt8] = Array(#""id":"#.utf8)
+    private static let keyCollapsed: [UInt8] = Array(#","collapsed":"#.utf8)
+    private static let keyColour: [UInt8] = Array(#","colour":"#.utf8)
+    private static let keyAxis: [UInt8] = Array(#","axis":"#.utf8)
+    private static let keySizes: [UInt8] = Array(#","sizes":"#.utf8)
+    private static let keyFocused: [UInt8] = Array(#","focused":"#.utf8)
+    private static let axisHorizontal: [UInt8] = Array(#""horizontal""#.utf8)
+    private static let axisVertical: [UInt8] = Array(#""vertical""#.utf8)
+
+    @inline(__always)
+    static func appendBool(_ value: Bool, to out: inout [UInt8]) {
+        out.append(contentsOf: value ? trueBytes : falseBytes)
+    }
+
+    @inline(__always)
+    static func appendInt(_ value: Int, to out: inout [UInt8]) {
+        if value == 0 {
+            out.append(0x30)
+            return
+        }
+        var magnitude: UInt
+        if value < 0 {
+            out.append(0x2D)
+            magnitude = 0 &- UInt(bitPattern: value)
+        } else {
+            magnitude = UInt(bitPattern: value)
+        }
+        var digits: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                     UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        )
+        withUnsafeMutableBytes(of: &digits) { raw in
+            var idx = 20
+            while magnitude > 0 {
+                idx -= 1
+                raw[idx] = 0x30 &+ UInt8(magnitude % 10)
+                magnitude /= 10
+            }
+            out.append(contentsOf: raw[idx..<20])
+        }
+    }
+
+    @inline(__always)
+    static func appendDouble(_ value: Double, to out: inout [UInt8]) -> Bool {
+        guard value.isFinite else { return false }
+        out.append(contentsOf: String(value).utf8)
+        return true
+    }
+
+    @inline(__always)
+    static func appendUUID(_ uuid: UUID, to out: inout [UInt8]) {
+        var raw = uuid.uuid
+        out.append(0x22)
+        withUnsafeBytes(of: &raw) { bytes in
+            for i in 0..<16 {
+                if i == 4 || i == 6 || i == 8 || i == 10 { out.append(0x2D) }
+                let b = bytes[i]
+                out.append(hex[Int(b >> 4)])
+                out.append(hex[Int(b & 0x0F)])
+            }
+        }
+        out.append(0x22)
+    }
+
+    static func appendString(_ value: String, to out: inout [UInt8]) {
+        out.append(0x22)
+        let handled: Bool = value.utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            var start = 0
+            let count = buf.count
+            var i = 0
+            while i < count {
+                let b = buf[i]
+                if b < 0x20 || b == 0x22 || b == 0x5C {
+                    if i > start { out.append(contentsOf: buf[start..<i]) }
+                    appendEscapedByte(b, to: &out)
+                    start = i + 1
+                }
+                i += 1
+            }
+            if start < count { out.append(contentsOf: buf[start..<count]) }
+            return true
+        } ?? false
+        if !handled {
+            for b in value.utf8 {
+                if b < 0x20 || b == 0x22 || b == 0x5C {
+                    appendEscapedByte(b, to: &out)
+                } else {
+                    out.append(b)
+                }
+            }
+        }
+        out.append(0x22)
+    }
+
+    @inline(__always)
+    private static func appendEscapedByte(_ b: UInt8, to out: inout [UInt8]) {
+        out.append(0x5C)
+        switch b {
+        case 0x22: out.append(0x22)
+        case 0x5C: out.append(0x5C)
+        case 0x08: out.append(0x62)
+        case 0x0C: out.append(0x66)
+        case 0x0A: out.append(0x6E)
+        case 0x0D: out.append(0x72)
+        case 0x09: out.append(0x74)
+        default:
+            out.append(0x75)
+            out.append(0x30)
+            out.append(0x30)
+            out.append(hex[Int(b >> 4)])
+            out.append(hex[Int(b & 0x0F)])
+        }
+    }
+
+    static func appendKey(_ key: StaticString, first: Bool, to out: inout [UInt8]) {
+        if !first { out.append(0x2C) }
+        out.append(0x22)
+        key.withUTF8Buffer { out.append(contentsOf: $0) }
+        out.append(0x22)
+        out.append(0x3A)
+    }
+
+    static func appendShape(_ shape: Session.Shape, to out: inout [UInt8]) -> Bool {
+        out.append(0x7B)
+        out.append(contentsOf: keyTabs)
+        out.append(0x5B)
+        for (index, entry) in shape.tabs.enumerated() {
+            if index > 0 { out.append(0x2C) }
+            out.append(0x7B)
+            out.append(contentsOf: keyURL)
+            appendString(entry.url, to: &out)
+            out.append(contentsOf: keyTitle)
+            appendString(entry.title, to: &out)
+            if let pin = entry.pin {
+                out.append(contentsOf: keyPin)
+                appendString(pin, to: &out)
+            }
+            if let name = entry.name {
+                out.append(contentsOf: keyName)
+                appendString(name, to: &out)
+            }
+            if let home = entry.home {
+                out.append(contentsOf: keyHome)
+                appendString(home, to: &out)
+            }
+            if let groupID = entry.groupID {
+                out.append(contentsOf: keyGroupID)
+                appendUUID(groupID, to: &out)
+            }
+            if let pinID = entry.pinID {
+                out.append(contentsOf: keyPinID)
+                appendUUID(pinID, to: &out)
+            }
+            if let touched = entry.touched {
+                out.append(contentsOf: keyTouched)
+                guard appendDouble(touched.timeIntervalSinceReferenceDate, to: &out) else { return false }
+            }
+            if let letGo = entry.letGo {
+                out.append(contentsOf: keyLetGo)
+                guard appendDouble(letGo.timeIntervalSinceReferenceDate, to: &out) else { return false }
+            }
+            if let listed = entry.listed {
+                out.append(contentsOf: keyListed)
+                appendBool(listed, to: &out)
+            }
+            out.append(contentsOf: keyMuted)
+            appendBool(entry.muted, to: &out)
+            if let twinID = entry.twinID {
+                out.append(contentsOf: keyTwinID)
+                appendUUID(twinID, to: &out)
+            }
+            if let lifted = entry.lifted {
+                out.append(contentsOf: keyLifted)
+                appendUUID(lifted, to: &out)
+            }
+            if let unseen = entry.unseen {
+                out.append(contentsOf: keyUnseen)
+                appendBool(unseen, to: &out)
+            }
+            out.append(0x7D)
+        }
+        out.append(0x5D)
+        out.append(contentsOf: keyActive)
+        appendInt(shape.active, to: &out)
+        if let groups = shape.groups {
+            out.append(contentsOf: keyGroups)
+            out.append(0x5B)
+            for (index, group) in groups.enumerated() {
+                if index > 0 { out.append(0x2C) }
+                out.append(0x7B)
+                out.append(contentsOf: keyID)
+                appendUUID(group.id, to: &out)
+                out.append(contentsOf: keyName)
+                appendString(group.name, to: &out)
+                out.append(contentsOf: keyCollapsed)
+                appendBool(group.collapsed, to: &out)
+                if let colour = group.colour {
+                    out.append(contentsOf: keyColour)
+                    appendInt(colour, to: &out)
+                }
+                out.append(0x7D)
+            }
+            out.append(0x5D)
+        }
+        out.append(contentsOf: keySplits)
+        out.append(0x5B)
+        for (index, split) in shape.splits.enumerated() {
+            if index > 0 { out.append(0x2C) }
+            out.append(0x7B)
+            out.append(contentsOf: keyTabs)
+            out.append(0x5B)
+            for (i, tabIdx) in split.tabs.enumerated() {
+                if i > 0 { out.append(0x2C) }
+                appendInt(tabIdx, to: &out)
+            }
+            out.append(0x5D)
+            out.append(contentsOf: keyAxis)
+            out.append(contentsOf: split.axis == .vertical ? axisVertical : axisHorizontal)
+            out.append(contentsOf: keySizes)
+            out.append(0x5B)
+            for (i, size) in split.sizes.enumerated() {
+                if i > 0 { out.append(0x2C) }
+                guard appendDouble(size, to: &out) else { return false }
+            }
+            out.append(0x5D)
+            if let focused = split.focused {
+                out.append(contentsOf: keyFocused)
+                appendInt(focused, to: &out)
+            }
+            out.append(0x7D)
+        }
+        out.append(0x5D)
+        out.append(0x7D)
+        return true
     }
 }

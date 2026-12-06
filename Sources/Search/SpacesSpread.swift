@@ -954,9 +954,28 @@ private struct SpreadPanel: View {
     /// nothing to go back to.
     private var row: Parked { browser.spreadRow(space.id) }
 
+    private func partitioned(_ row: Parked, groups: [TabGroup]) -> (pins: [Tab], byGroup: [UUID: [Tab]], loose: [Tab], hasTabs: Bool) {
+        let known = Set(groups.map(\.id))
+        var pins: [Tab] = []
+        var byGroup: [UUID: [Tab]] = [:]
+        var loose: [Tab] = []
+        for tab in row.tabs where !tab.isBlank {
+            if tab.pin != nil {
+                pins.append(tab)
+            } else if let groupID = tab.groupID, known.contains(groupID) {
+                byGroup[groupID, default: []].append(tab)
+            } else {
+                loose.append(tab)
+            }
+        }
+        return (pins, byGroup, loose, !pins.isEmpty || !loose.isEmpty || !byGroup.isEmpty)
+    }
+
     var body: some View {
         let row = self.row
-        let tabs = row.tabs.filter { !$0.isBlank }
+        let groups = browser.prefs.usesTabGroups ? (row.groups ?? browser.spreadGroups(space.id)) : []
+        let layout = partitioned(row, groups: groups)
+        let front = row.splits.first { pair in row.active.map(pair.contains) ?? false }?.left ?? row.active
         VStack(alignment: .leading, spacing: 6) {
             if draft != nil {
                 nameField
@@ -965,17 +984,10 @@ private struct SpreadPanel: View {
             }
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 2) {
-                    // As the column has them: pins, each group under its
-                    // heading, then the tabs in none.
-                    let groups = browser.spreadGroups(space.id)
-                    let known = Set(groups.map(\.id))
-                    let front = row.splits.first { pair in row.active.map(pair.contains) ?? false }?.left ?? row.active
-                    ForEach(tabs.filter { $0.pin != nil }, id: \.id) { tab in tabRow(tab, active: row.active) }
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(layout.pins, id: \.id) { tab in tabRow(tab, active: row.active) }
                     ForEach(groups) { group in
-                        let members = tabs.filter { $0.pin == nil && $0.groupID == group.id }
-                        // Picked up by its heading, the group is carried whole,
-                        // faint where it is while it is.
+                        let members = layout.byGroup[group.id] ?? []
                         let away = carriedTab == group.id
                         SpreadGroupHeading(group: group, count: members.count, over: overGroup == group.id,
                                            renaming: $renamingGroup,
@@ -987,17 +999,16 @@ private struct SpreadPanel: View {
                                 return NSItemProvider(object: "group:\(group.id.uuidString)" as NSString)
                             }
                             .modifier(GroupDrop(drop: dropOnGroup(group.id)))
-                        // Folded, only the tab in front, if it is one of them.
                         ForEach(group.collapsed ? members.filter { $0.id == front } : members, id: \.id) { tab in
                             tabRow(tab, active: row.active)
                                 .padding(.leading, 12)
                                 .opacity(away ? 0.4 : 1)
                         }
                     }
-                    ForEach(tabs.filter { $0.pin == nil && !($0.groupID.map(known.contains) ?? false) }, id: \.id) { tab in
+                    ForEach(layout.loose, id: \.id) { tab in
                         tabRow(tab, active: row.active)
                     }
-                    if tabs.isEmpty && groups.isEmpty {
+                    if !layout.hasTabs && groups.isEmpty {
                         Text(language.text("spaces_spread.no_tabs", fallback: "No tabs"))
                             .font(.system(size: 12))
                             .foregroundStyle(Palette.muted)

@@ -78,9 +78,21 @@ final class Archive: ObservableObject {
     /// A tab Search just closed. A page already here moves to the top.
     func add(_ url: URL, title: String, at closed: Date = Date()) {
         guard !retired, let url = History.kept(url) else { return }
+        let now = Date()
+        let since = now.addingTimeInterval(-Archive.lasts)
         var list = tabs.filter { $0.url != url }
-        list.insert(Archived(url: url, title: title, closed: closed), at: 0)
-        tabs = Archive.trimmed(list, now: Date())
+        let entry = Archived(url: url, title: title, closed: closed)
+        if list.isEmpty || closed >= list[0].closed {
+            if closed >= since {
+                list.insert(entry, at: 0)
+            }
+            while let last = list.last, last.closed < since { list.removeLast() }
+            if list.count > Archive.cap { list.removeSubrange(Archive.cap...) }
+            tabs = list
+        } else {
+            list.insert(entry, at: 0)
+            tabs = Archive.trimmed(list, now: now)
+        }
         save()
     }
 
@@ -113,11 +125,23 @@ final class Archive: ObservableObject {
     /// is next added; and, with words typed, what has all of them in its
     /// title or address.
     func listed(matching hunt: String = "", now: Date = Date()) -> [Archived] {
-        let words = hunt.lowercased().split(whereSeparator: \.isWhitespace)
-        return Archive.trimmed(tabs, now: now).filter { tab in
-            let text = (tab.title + " " + tab.url.absoluteString).lowercased()
-            return words.allSatisfy { text.contains($0) }
+        let since = now.addingTimeInterval(-Archive.lasts)
+        let words = hunt.split(whereSeparator: \.isWhitespace)
+        if words.isEmpty {
+            var end = 0
+            while end < tabs.count, tabs[end].closed >= since { end += 1 }
+            return end == tabs.count ? tabs : Array(tabs[..<end])
         }
+        var out: [Archived] = []
+        for tab in tabs {
+            if tab.closed < since { break }
+            let address = tab.url.absoluteString
+            if words.allSatisfy({ tab.title.range(of: $0, options: .caseInsensitive) != nil
+                                    || address.range(of: $0, options: .caseInsensitive) != nil }) {
+                out.append(tab)
+            }
+        }
+        return out
     }
 
     /// Newest first, a month at most, and no more than the cap.
@@ -270,11 +294,12 @@ struct ArchivePanel: View {
     private func lines(_ listed: [Archived]) -> [Line] {
         let calendar = Calendar.current
         var made: [Line] = []
+        made.reserveCapacity(listed.count + 8)
         var at = 0
         while at < listed.count {
             let day = calendar.startOfDay(for: listed[at].closed)
-            var end = at
-            while end < listed.count, calendar.startOfDay(for: listed[end].closed) == day { end += 1 }
+            var end = at + 1
+            while end < listed.count, listed[end].closed >= day { end += 1 }
             made.append(Line(id: "day \(day.timeIntervalSince1970)", kind: .day(When.day(day)), first: made.isEmpty))
             for index in at..<end {
                 made.append(Line(id: listed[index].id.uuidString,

@@ -89,11 +89,28 @@ struct DeviceTabs: Codable, Equatable {
     /// page naming a group the list doesn't have is in none.
     var sections: [(group: Group?, pages: [Page])] {
         let known = groups ?? []
+        if known.isEmpty {
+            return tabs.isEmpty ? [] : [(group: nil, pages: tabs)]
+        }
         let ids = Set(known.map(\.id))
-        let grouped = known.map { group in (group: Optional(group), pages: tabs.filter { $0.group == group.id }) }
-            .filter { !$0.pages.isEmpty }
-        let loose = tabs.filter { $0.group.map { !ids.contains($0) } ?? true }
-        return grouped + (loose.isEmpty ? [] : [(group: nil, pages: loose)])
+        var byGroup: [UUID: [Page]] = [:]
+        var loose: [Page] = []
+        for page in tabs {
+            if let gid = page.group, ids.contains(gid) {
+                byGroup[gid, default: []].append(page)
+            } else {
+                loose.append(page)
+            }
+        }
+        var out: [(group: Group?, pages: [Page])] = []
+        out.reserveCapacity(known.count + 1)
+        for group in known {
+            if let pages = byGroup[group.id], !pages.isEmpty {
+                out.append((group: group, pages: pages))
+            }
+        }
+        if !loose.isEmpty { out.append((group: nil, pages: loose)) }
+        return out
     }
 }
 
@@ -115,7 +132,7 @@ struct SharedSettings: Codable, Equatable {
 /// What sync remembers: when each record last changed, its last JSON (in
 /// this app's canonical encoding), the server's fields for each record, and
 /// the engine's place. Pure: the rules live here and are tested here.
-struct ICloudLedger: Codable, Equatable {
+struct ICloudLedger: Codable, Equatable, Sendable {
     var device = UUID().uuidString
     /// The first full fetch is done: from then on, what changes here goes up.
     var joined = false
@@ -301,7 +318,9 @@ enum ICloudMerge {
         return out
     }
 
-    static func decode<T: Decodable>(_ type: T.Type, _ data: Data) -> T? { try? JSONDecoder().decode(type, from: data) }
+    static let decoder = JSONDecoder()
+
+    static func decode<T: Decodable>(_ type: T.Type, _ data: Data) -> T? { try? decoder.decode(type, from: data) }
 
     // MARK: bookmarks in parts (idea 1423)
 
@@ -341,22 +360,20 @@ enum ICloudMerge {
         func size(_ object: Any) -> Int { dump(object)?.count ?? 0 }
         var parts: [[[String: Any]]] = [[]]
         var used = 0
-        /// How many of `path`'s folders the part under way already has open
-        /// at its end.
-        func open(_ path: [[String: Any]]) -> Int {
+        func open(_ path: [(shell: [String: Any], overhead: Int)]) -> Int {
             var level = parts[parts.count - 1]
             var depth = 0
-            for shell in path {
-                guard let last = level.last, last["id"] as? String == shell["id"] as? String,
+            for step in path {
+                guard let last = level.last, last["id"] as? String == step.shell["id"] as? String,
                       let kids = last["children"] as? [[String: Any]] else { break }
                 level = kids
                 depth += 1
             }
             return depth
         }
-        func insert(_ leaf: [String: Any], _ path: ArraySlice<[String: Any]>, into list: inout [[String: Any]]) {
-            guard let shell = path.first else { list.append(leaf); return }
-            if list.last?["id"] as? String == shell["id"] as? String, list.last?["children"] != nil {
+        func insert(_ leaf: [String: Any], _ path: ArraySlice<(shell: [String: Any], overhead: Int)>, into list: inout [[String: Any]]) {
+            guard let step = path.first else { list.append(leaf); return }
+            if list.last?["id"] as? String == step.shell["id"] as? String, list.last?["children"] != nil {
                 var last = list.removeLast()
                 var kids = last["children"] as? [[String: Any]] ?? []
                 last["children"] = nil
@@ -364,30 +381,36 @@ enum ICloudMerge {
                 last["children"] = kids
                 list.append(last)
             } else {
-                var made = shell
+                var made = step.shell
                 var kids: [[String: Any]] = []
                 insert(leaf, path.dropFirst(), into: &kids)
                 made["children"] = kids
                 list.append(made)
             }
         }
-        func place(_ leaf: [String: Any], through path: [[String: Any]]) {
-            let shells = { (from: Int) in path[from...].reduce(0) { $0 + size($1) + 16 } }
-            var cost = size(leaf) + 1 + shells(open(path))
+        func place(_ leaf: [String: Any], through path: [(shell: [String: Any], overhead: Int)]) {
+            let leafCost = size(leaf) + 1
+            let openDepth = open(path)
+            var shellCost = 0
+            for idx in openDepth..<path.count { shellCost += path[idx].overhead }
+            var cost = leafCost + shellCost
             if used + cost > budget, used > 0 {
                 parts.append([])
                 used = 0
-                cost = size(leaf) + 1 + shells(0)
+                var fullShellCost = 0
+                for step in path { fullShellCost += step.overhead }
+                cost = leafCost + fullShellCost
             }
             insert(leaf, path[...], into: &parts[parts.count - 1])
             used += cost
         }
-        func walk(_ nodes: [[String: Any]], through path: [[String: Any]]) {
+        func walk(_ nodes: [[String: Any]], through path: [(shell: [String: Any], overhead: Int)]) {
             for node in nodes {
                 if let kids = node["children"] as? [[String: Any]], !kids.isEmpty {
                     var shell = node
                     shell["children"] = nil
-                    walk(kids, through: path + [shell])
+                    let overhead = size(shell) + 16
+                    walk(kids, through: path + [(shell, overhead)])
                 } else {
                     place(node, through: path)
                 }
@@ -398,14 +421,18 @@ enum ICloudMerge {
         return out.count == parts.count ? out : [whole]
     }
 
-    /// The parts of the bookmarks, back as the one list they were cut from
-    /// (a folder carried on in the next part is one folder again).
     static func joinBookmarks(_ parts: [Data]) -> Data? {
         guard parts.count > 1 else { return parts.first }
         func merge(_ into: inout [[String: Any]], _ more: [[String: Any]]) {
+            var folderIndex: [String: Int] = [:]
+            for (idx, existing) in into.enumerated() {
+                if let id = existing["id"] as? String, existing["children"] != nil {
+                    folderIndex[id] = idx
+                }
+            }
             for node in more {
                 if let id = node["id"] as? String, let kids = node["children"] as? [[String: Any]],
-                   let at = into.lastIndex(where: { $0["id"] as? String == id && $0["children"] != nil }) {
+                   let at = folderIndex[id] {
                     var host = into[at]
                     var have = host["children"] as? [[String: Any]] ?? []
                     host["children"] = nil
@@ -414,6 +441,9 @@ enum ICloudMerge {
                     host["children"] = have
                     into[at] = host
                 } else {
+                    if let id = node["id"] as? String, node["children"] != nil {
+                        folderIndex[id] = into.count
+                    }
                     into.append(node)
                 }
             }
@@ -466,16 +496,30 @@ enum ICloudMerge {
     /// doesn't know them, or one that had them flat, never takes a pin out
     /// of its folder on a Mac joining.
     static func union(pins theirs: [PinDef], _ ours: [PinDef]) -> [PinDef] {
+        var oursByID: [UUID: PinDef] = [:]
+        var oursByHome: [String: PinDef] = [:]
+        oursByID.reserveCapacity(ours.count)
+        oursByHome.reserveCapacity(ours.count)
+        for def in ours {
+            if oursByID[def.id] == nil { oursByID[def.id] = def }
+            if oursByHome[def.home] == nil { oursByHome[def.home] = def }
+        }
+        var theirIDs = Set<UUID>()
+        var theirHomes = Set<String>()
+        theirIDs.reserveCapacity(theirs.count)
+        theirHomes.reserveCapacity(theirs.count)
         let kept = theirs.map { def -> PinDef in
+            theirIDs.insert(def.id)
+            theirHomes.insert(def.home)
             guard def.folder == nil || def.listed == nil,
-                  let mine = ours.first(where: { $0.id == def.id }) ?? ours.first(where: { $0.home == def.home })
+                  let mine = oursByID[def.id] ?? oursByHome[def.home]
             else { return def }
             var def = def
             if def.listed == nil, mine.listed == true { def.listed = true }
             if def.folder == nil, def.listed == true, let folder = mine.folder { def.folder = folder }
             return def
         }
-        return kept + ours.filter { mine in !theirs.contains { $0.id == mine.id || $0.home == mine.home } }
+        return kept + ours.filter { !theirIDs.contains($0.id) && !theirHomes.contains($0.home) }
     }
 
     /// Joining: iCloud's bookmarks, then ours that aren't there by id or by
@@ -507,7 +551,8 @@ enum ICloudMerge {
     }
 
     static func union(spaces theirs: [Space], _ ours: [Space]) -> [Space] {
-        theirs + ours.filter { mine in !theirs.contains { $0.id == mine.id } }
+        let theirIDs = Set(theirs.map(\.id))
+        return theirs + ours.filter { !theirIDs.contains($0.id) }
     }
 
     // MARK: pin folders
@@ -1043,7 +1088,13 @@ final class ICloudSync: ObservableObject {
         NotificationCenter.default.publisher(for: .CKAccountChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.recheck() }.store(in: &bag)
-        Shared.prefs.objectWillChange.sink { [weak self] in self?.schedule() }.store(in: &bag)
+        let prefs = Shared.prefs
+        Publishers.Merge4(
+            prefs.$engine.dropFirst().map { _ in () },
+            prefs.$customEngine.dropFirst().map { _ in () },
+            prefs.$customSuggest.dropFirst().map { _ in () },
+            prefs.$look.dropFirst().map { _ in () }
+        ).sink { [weak self] in self?.schedule() }.store(in: &bag)
         // Tabs open and close without telling anyone: looked at every half
         // minute, sent only when the list differs. iCloud asked again every
         // five.
@@ -1084,6 +1135,12 @@ final class ICloudSync: ObservableObject {
         retry = nil
         retries = 0
         retryDelay = nil
+        cachedDeviceTabs = nil
+        cachedSpaces = nil
+        cachedPins.removeAll()
+        cachedFolders.removeAll()
+        cachedBookmarks = nil
+        cachedSettings = nil
     }
 
     /// What iCloud said about the account: the line for it, and another
@@ -1224,44 +1281,82 @@ final class ICloudSync: ObservableObject {
 
     // MARK: what changes here
 
-    /// Everything this Mac has, offered: only what differs goes up.
+    private var cachedDeviceTabs: (data: Data, tabs: DeviceTabs)?
+    private var cachedSpaces: (data: Data, value: [Space])?
+    private var cachedPins: [UUID: (data: Data, value: [PinDef])] = [:]
+    private var cachedFolders: [UUID: (data: Data, value: [PinFolder])] = [:]
+    private var cachedBookmarks: (parts: [Data], value: [Bookmark])?
+    private var cachedSettings: (data: Data, value: SharedSettings)?
+
     func publish() {
         guard engine != nil, ledger.joined else { return }
         catchUp()
         settleHome()
-        // After the home is settled, so a new Mac's own empty first space
-        // has gone and isn't one of the spaces it shows.
-        if !local.spacesOn, local.spaces().count > 1 { local.showSpaces() }
+        let spaces = local.spaces()
+        if !local.spacesOn, spaces.count > 1 { local.showSpaces() }
         let now = Date()
         var due: [String] = []
-        // The tabs, stamped only when the list itself changed: the stamp in
-        // the JSON would otherwise make every look a change.
         let pages = local.openTabs()
         let groups = local.openGroups(for: pages)
-        let last = ledger.values[ledger.deviceKey].flatMap { ICloudMerge.decode(DeviceTabs.self, $0) }
-        if last?.tabs != pages || last?.groups != groups || last?.name != local.deviceName || last?.platform != "macos",
-           let data = ICloudMerge.outgoing(DeviceTabs(name: local.deviceName, platform: "macos", at: now, tabs: pages,
-                                                      groups: groups),
-                                           over: nil, shape: .device),
-           ledger.offer(ledger.deviceKey, data, now: now) {
-            due.append(ledger.deviceKey)
+        let last: DeviceTabs?
+        if let deviceData = ledger.values[ledger.deviceKey] {
+            if let cached = cachedDeviceTabs, cached.data == deviceData {
+                last = cached.tabs
+            } else if let decoded = ICloudMerge.decode(DeviceTabs.self, deviceData) {
+                cachedDeviceTabs = (deviceData, decoded)
+                last = decoded
+            } else {
+                last = nil
+            }
+        } else {
+            last = nil
         }
-        let spaces = local.spaces()
+        let deviceName = local.deviceName
+        if last?.tabs != pages || last?.groups != groups || last?.name != deviceName || last?.platform != "macos" {
+            let deviceTabs = DeviceTabs(name: deviceName, platform: "macos", at: now, tabs: pages, groups: groups)
+            if let data = ICloudMerge.outgoing(deviceTabs, over: nil, shape: .device),
+               ledger.offer(ledger.deviceKey, data, now: now) {
+                cachedDeviceTabs = (data, deviceTabs)
+                due.append(ledger.deviceKey)
+            }
+        }
         func put<T: Encodable>(_ key: String, _ value: T, _ shape: ICloudMerge.Shape) {
             if let data = ICloudMerge.outgoing(value, over: ledger.values[key], shape: shape),
                ledger.offer(key, data, now: now) { due.append(key) }
         }
-        put("spaces", spaces.map(ICloudMerge.forCloud), .spaces)
+        if let existing = ledger.values["spaces"], let cached = cachedSpaces, cached.data == existing, cached.value == spaces {
+        } else {
+            put("spaces", spaces.map(ICloudMerge.forCloud), .spaces)
+            if let current = ledger.values["spaces"] { cachedSpaces = (current, spaces) }
+        }
         for space in spaces {
-            // The folders before the pins, as they are applied. A space
-            // that never had one writes no record for it.
             let folders = local.pinFolders(space.id)
             let key = ICloudMerge.foldersKey(space.id)
-            if !folders.isEmpty || ledger.values[key] != nil { put(key, folders.map(ICloudMerge.forCloud), .folders) }
-            put("pins." + space.id.uuidString, local.pins(space.id), .pins)
+            if !folders.isEmpty || ledger.values[key] != nil {
+                if let existing = ledger.values[key], let cached = cachedFolders[space.id],
+                   cached.data == existing, cached.value == folders {
+                } else {
+                    put(key, folders.map(ICloudMerge.forCloud), .folders)
+                    if let current = ledger.values[key] { cachedFolders[space.id] = (current, folders) }
+                }
+            }
+            let pins = local.pins(space.id)
+            let pinsKey = "pins." + space.id.uuidString
+            if let existing = ledger.values[pinsKey], let cached = cachedPins[space.id],
+               cached.data == existing, cached.value == pins {
+            } else {
+                put(pinsKey, pins, .pins)
+                if let current = ledger.values[pinsKey] { cachedPins[space.id] = (current, pins) }
+            }
         }
         let dropped = offerBookmarks(local.bookmarks(), now: now, into: &due)
-        put("settings", local.settings(), .settings)
+        let settings = local.settings()
+        if let existing = ledger.values["settings"], let cached = cachedSettings,
+           cached.data == existing, cached.value == settings {
+        } else {
+            put("settings", settings, .settings)
+            if let current = ledger.values["settings"] { cachedSettings = (current, settings) }
+        }
         if !dropped.isEmpty {
             engine?.delete(dropped)
             save()
@@ -1291,8 +1386,16 @@ final class ICloudSync: ObservableObject {
     /// that wrote them. Returns the parts that are no more.
     private func offerBookmarks(_ roots: [Bookmark], now: Date, into due: inout [String]) -> [String] {
         let kept = ICloudMerge.bookmarksParts(in: ledger.values)
-        let last = ICloudMerge.joinBookmarks(kept.map(\.data))
-        guard let whole = ICloudMerge.outgoing(roots, over: last, shape: .bookmarks), whole != last else { return [] }
+        let keptData = kept.map(\.data)
+        if let cached = cachedBookmarks, !keptData.isEmpty, cached.parts == keptData, cached.value == roots {
+            return []
+        }
+        let last = ICloudMerge.joinBookmarks(keptData)
+        guard let whole = ICloudMerge.outgoing(roots, over: last, shape: .bookmarks) else { return [] }
+        if whole == last {
+            cachedBookmarks = (keptData, roots)
+            return []
+        }
         let parts = ICloudMerge.splitBookmarks(whole)
         for (n, data) in parts.enumerated() {
             let key = ICloudMerge.bookmarksKey(n + 1)
@@ -1300,6 +1403,7 @@ final class ICloudSync: ObservableObject {
         }
         let gone = kept.map(\.key).filter { (ICloudMerge.bookmarksPart($0) ?? 0) > parts.count }
         for key in gone { ledger.removed(key) }
+        cachedBookmarks = (parts, roots)
         return gone
     }
 
@@ -1580,6 +1684,8 @@ final class ICloudSync: ObservableObject {
     // MARK: kept on disk
 
     private var saving = false
+    private nonisolated static let ledgerEncoder = JSONEncoder()
+    private nonisolated static let ledgerDecoder = JSONDecoder()
 
     private func save() {
         guard let file, !saving else { return }
@@ -1588,16 +1694,15 @@ final class ICloudSync: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.saving = false
-                guard let data = try? JSONEncoder().encode(self.ledger) else { return }
-                try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: file, options: .atomic)
+                let snapshot = self.ledger
+                Disk.write(file) { try? ICloudSync.ledgerEncoder.encode(snapshot) }
             }
         }
     }
 
     private func load() -> ICloudLedger? {
         guard let file, let data = try? Data(contentsOf: file),
-              let saved = try? JSONDecoder().decode(ICloudLedger.self, from: data) else { return nil }
+              let saved = try? ICloudSync.ledgerDecoder.decode(ICloudLedger.self, from: data) else { return nil }
         // Copied from another Mac: its tabs are that Mac's, not this one's.
         let own = saved.claimed(by: mac).deviceKey
         for (key, value) in saved.values where key.hasPrefix("device.") && key != own {

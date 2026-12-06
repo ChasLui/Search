@@ -62,41 +62,76 @@ final class Profiles: ObservableObject {
     // MARK: - the file
 
     private nonisolated static var file: URL { Store.file("profiles.json") }
+    private nonisolated static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var readCache: (path: String, stamp: FileStamp, value: [Profile])?
+    private nonisolated static let encoder = JSONEncoder()
+    private nonisolated static let decoder = JSONDecoder()
 
     nonisolated static func read() -> [Profile] {
+        let url = file
+        let path = url.path
+        guard let stamp = FileStamp.of(path) else {
+            cacheLock.lock()
+            if readCache?.path == path { readCache = nil }
+            cacheLock.unlock()
+            return [.personal]
+        }
+        cacheLock.lock()
+        if let cached = readCache, cached.path == path, cached.stamp == stamp {
+            let value = cached.value
+            cacheLock.unlock()
+            return value
+        }
+        cacheLock.unlock()
         var saved: [Profile] = []
-        if let data = try? Data(contentsOf: file) {
-            if let list = try? JSONDecoder().decode([Profile].self, from: data) {
+        if let data = try? Data(contentsOf: url) {
+            if let list = try? decoder.decode([Profile].self, from: data) {
                 saved = list
             } else {
-                // Read as none, every other profile and its spaces were out
-                // of reach (idea 1458): set aside, the newest copy that
-                // reads brought back.
-                let kept = Store.recover(file) { (try? JSONDecoder().decode([Profile].self, from: $0)) != nil }
-                saved = kept.flatMap { try? JSONDecoder().decode([Profile].self, from: $0) } ?? []
+                let kept = Store.recover(url) { (try? decoder.decode([Profile].self, from: $0)) != nil }
+                saved = kept.flatMap { try? decoder.decode([Profile].self, from: $0) } ?? []
             }
         }
         let personal = saved.first(where: \.isPersonal).map { Profile(id: Profile.personalID, name: $0.name, home: $0.home) } ?? .personal
         let others = saved.filter { !$0.isPersonal }
-        // Where Personal stands in the file is where it was moved to; a file
-        // without it (only ever written by hand) has it first.
-        guard let at = saved.firstIndex(where: \.isPersonal) else { return [personal] + others }
-        var list = others
-        list.insert(personal, at: min(saved[..<at].filter { !$0.isPersonal }.count, list.count))
-        return list
+        let result: [Profile]
+        if let at = saved.firstIndex(where: \.isPersonal) {
+            var list = others
+            list.insert(personal, at: min(saved[..<at].filter { !$0.isPersonal }.count, list.count))
+            result = list
+        } else {
+            result = [personal] + others
+        }
+        if let currentStamp = FileStamp.of(path) {
+            cacheLock.lock()
+            readCache = (path, currentStamp, result)
+            cacheLock.unlock()
+        }
+        return result
     }
 
     private func write() {
         let snapshot = list
-        // A list with only Personal, named as it always was, is no file at all.
+        let url = Profiles.file
         if snapshot.count == 1, snapshot[0] == .personal {
-            try? FileManager.default.removeItem(at: Profiles.file)
+            try? FileManager.default.removeItem(at: url)
+            Profiles.cacheLock.lock()
+            if Profiles.readCache?.path == url.path { Profiles.readCache = nil }
+            Profiles.cacheLock.unlock()
             return
         }
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? FileManager.default.createDirectory(at: Profiles.file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        Backups.before(replacing: Profiles.file, with: data.count)
-        if (try? data.write(to: Profiles.file, options: .atomic)) != nil { Backups.wrote(Profiles.file, data) }
+        guard let data = try? Profiles.encoder.encode(snapshot) else { return }
+        let folder = url.deletingLastPathComponent()
+        if access(folder.path, F_OK) != 0 {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        Backups.before(replacing: url, with: data.count)
+        if (try? data.write(to: url, options: .atomic)) != nil {
+            Profiles.cacheLock.lock()
+            if Profiles.readCache?.path == url.path { Profiles.readCache = nil }
+            Profiles.cacheLock.unlock()
+            Backups.wrote(url, data)
+        }
     }
 
     // MARK: - what each holds
@@ -104,14 +139,15 @@ final class Profiles: ObservableObject {
     /// Each profile's own store, made once: WebKit shares processes between
     /// views that ask for the same store object.
     private static var stores: [UUID: WKWebsiteDataStore] = [:]
+    private static var attachedPersonal: WKWebsiteDataStore?
 
-    /// The cookies and sign-ins its spaces share. Personal's is the store
-    /// there always was; any other's is WebKit's store under the profile's
-    /// own identifier.
     static func store(_ id: UUID) -> WKWebsiteDataStore {
         if id == Profile.personalID {
             let shared = Store.websites
-            BrowserProxy.shared.attach(shared)
+            if attachedPersonal !== shared {
+                attachedPersonal = shared
+                BrowserProxy.shared.attach(shared)
+            }
             return shared
         }
         if let made = stores[id] { return made }
