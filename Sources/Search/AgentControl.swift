@@ -2137,41 +2137,7 @@ final class AgentControl: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
             return
         }
-        let checkScript = PageScripts.check(condition.page)
-        let observerScript = """
-        return await new Promise(function (resolve) {
-          var done = false, timer = 0, interval = 0, watch = null;
-          function finish(raw) {
-            if (done) return;
-            done = true;
-            if (watch) watch.disconnect();
-            clearTimeout(timer);
-            clearInterval(interval);
-            resolve(raw);
-          }
-          function probe() {
-            var raw = (\(checkScript));
-            try {
-              var parsed = JSON.parse(raw);
-              if (parsed.error || parsed.met === true) { finish(raw); return true; }
-            } catch (e) { finish(raw); return true; }
-            return false;
-          }
-          if (probe()) return;
-          if (cap <= 0) { finish((\(checkScript))); return; }
-          var pending = 0;
-          function schedule() {
-            if (pending || done) return;
-            pending = setTimeout(function () { pending = 0; if (!done) probe(); }, 10);
-          }
-          try {
-            watch = new MutationObserver(schedule);
-            watch.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-          } catch (e) {}
-          interval = setInterval(function () { if (!done) probe(); }, 150);
-          timer = setTimeout(function () { finish((\(checkScript))); }, cap);
-        });
-        """
+        let observerScript = PageScripts.checkObserver(condition.page)
         var inFlight = false
         var needsRearm = false
         func runObserver() {

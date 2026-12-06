@@ -317,7 +317,7 @@ final class NetExtOptTests: XCTestCase {
         }
     }
 
-    func testValidatedCodebaseURLAndHeldUpdateSkip() async {
+    func testValidatedCodebaseURLAndDirectDownload() async {
         XCTAssertEqual(
             Crx.validatedCodebaseURL("https://clients2.googleusercontent.com/crx/blobs/abc?a=1&amp;b=2")?.absoluteString,
             "https://clients2.googleusercontent.com/crx/blobs/abc?a=1&b=2"
@@ -339,14 +339,10 @@ final class NetExtOptTests: XCTestCase {
             CodebaseTestProtocol.tracker = nil
         }
 
-        let backgroundOk = await extensions.update(item, manual: false)
-        XCTAssertTrue(backgroundOk)
-        XCTAssertEqual(tracker.urls.count, 1)
+        let result = await extensions.update(item)
+        XCTAssertFalse(result)
+        XCTAssertEqual(tracker.urls.count, 2)
         XCTAssertEqual(tracker.urls.first?.host, "clients2.google.com")
-
-        let manualResult = await extensions.update(item, manual: true)
-        XCTAssertFalse(manualResult)
-        XCTAssertEqual(tracker.urls.count, 3)
         XCTAssertEqual(tracker.urls.last?.absoluteString, "https://clients2.googleusercontent.com/crx/blobs/direct-blob?x=1&y=2")
     }
 

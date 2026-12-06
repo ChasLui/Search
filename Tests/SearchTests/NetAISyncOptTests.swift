@@ -129,12 +129,45 @@ final class NetAISyncOptTests: XCTestCase {
                     DispatchQueue.global(qos: .userInitiated).async {
                         var yesNoSig: Int32 = 1
                         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yesNoSig, socklen_t(MemoryLayout<Int32>.size))
+                        var yesNoDelay: Int32 = 1
+                        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yesNoDelay, socklen_t(MemoryLayout<Int32>.size))
+                        var tv = timeval(tv_sec: 2, tv_usec: 0)
+                        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                        var reqData = Data()
                         var reqBuf = [UInt8](repeating: 0, count: 16384)
-                        let n = Darwin.read(client, &reqBuf, reqBuf.count)
-                        let req = n > 0 ? String(decoding: reqBuf[0..<n], as: UTF8.self) : ""
-                        let firstLine = req.split(separator: "\r\n").first.map(String.init) ?? ""
+                        let sep = Data("\r\n\r\n".utf8)
+                        var headerEnd: Range<Data.Index>?
+                        while headerEnd == nil && reqData.count < 65536 {
+                            let n = Darwin.read(client, &reqBuf, reqBuf.count)
+                            if n <= 0 { break }
+                            reqData.append(reqBuf, count: n)
+                            headerEnd = reqData.range(of: sep)
+                        }
+                        let headerText: String
+                        if let headerEnd {
+                            headerText = String(decoding: reqData[..<headerEnd.lowerBound], as: UTF8.self)
+                            var contentLength = 0
+                            for line in headerText.split(separator: "\r\n") {
+                                let parts = line.split(separator: ":", maxSplits: 1)
+                                if parts.count == 2 && parts[0].lowercased() == "content-length" {
+                                    contentLength = Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
+                                }
+                            }
+                            let bodyHave = reqData.count - headerEnd.upperBound
+                            var remaining = max(0, contentLength - bodyHave)
+                            while remaining > 0 {
+                                let n = Darwin.read(client, &reqBuf, min(reqBuf.count, remaining))
+                                if n <= 0 { break }
+                                remaining -= n
+                            }
+                        } else {
+                            headerText = String(decoding: reqData, as: UTF8.self)
+                        }
+                        let firstLine = headerText.split(separator: "\r\n").first.map(String.init) ?? ""
                         let path = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
                         handler(path, client)
+                        Darwin.shutdown(client, SHUT_WR)
+                        while Darwin.read(client, &reqBuf, reqBuf.count) > 0 {}
                         close(client)
                     }
                 }
@@ -637,5 +670,54 @@ final class NetAISyncOptTests: XCTestCase {
         let watch2 = IPhoneAskWatch(store: store2)
         XCTAssertFalse(watch2.open)
         XCTAssertFalse(watch2.isWatching)
+    }
+
+    @MainActor
+    func testPageScriptsCheckObserverMatchesImmediateAndMutation() async throws {
+        final class NavDone: NSObject, WKNavigationDelegate {
+            var done: (() -> Void)?
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                done?()
+                done = nil
+            }
+        }
+        let html = """
+        <!doctype html><html><body><p id="msg">Hello Ada</p><div id="late"></div></body></html>
+        """
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 600, height: 400), configuration: config)
+        let nav = NavDone()
+        web.navigationDelegate = nav
+        await withCheckedContinuation { cont in
+            nav.done = { cont.resume() }
+            web.loadHTMLString(html, baseURL: URL(string: "https://observer.example.test/"))
+        }
+
+        let rawImmediate = try await web.callAsyncJavaScript(
+            PageScripts.checkObserver(["text": "Hello Ada"]),
+            arguments: ["cap": 1000],
+            in: nil,
+            contentWorld: Web.world
+        )
+        let immediate = try XCTUnwrap(rawImmediate as? String, "unexpected immediate result: \(String(describing: rawImmediate))")
+        let immData = try XCTUnwrap(immediate.data(using: .utf8))
+        let immObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: immData) as? [String: Any])
+        XCTAssertEqual(immObj["met"] as? Bool, true)
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(80))
+            _ = try? await web.evaluateJavaScript("document.getElementById('late').textContent = 'Arrived Now';", in: nil, contentWorld: Web.world)
+        }
+        let rawMutated = try await web.callAsyncJavaScript(
+            PageScripts.checkObserver(["text": "Arrived Now"]),
+            arguments: ["cap": 2000],
+            in: nil,
+            contentWorld: Web.world
+        )
+        let mutated = try XCTUnwrap(rawMutated as? String, "unexpected mutated result: \(String(describing: rawMutated))")
+        let mutData = try XCTUnwrap(mutated.data(using: .utf8))
+        let mutObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: mutData) as? [String: Any])
+        XCTAssertEqual(mutObj["met"] as? Bool, true)
     }
 }

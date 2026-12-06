@@ -22,12 +22,10 @@ struct ShortcutsPage: View {
         if Command.archive.contains(command.id), prefs.tabLife == .never { return false }
         if Command.capture.contains(command.id), !prefs.capturesPages { return false }
         if Command.styles.contains(command.id), !prefs.sitesStyles { return false }
+        if command.found(by: hunt, key: store.key(for: command.id)) { return true }
         let words = hunt.trimmingCharacters(in: .whitespaces)
-        guard !words.isEmpty else { return true }
-        let key = store.key(for: command.id)?.display ?? ""
-        return command.title.localizedCaseInsensitiveContains(words)
-            || command.localizedTitle.localizedCaseInsensitiveContains(words)
-            || key.localizedCaseInsensitiveContains(words.replacingOccurrences(of: " ", with: ""))
+        return command.localizedTitle.localizedCaseInsensitiveContains(words)
+            || command.section.localizedTitle.localizedCaseInsensitiveContains(words)
     }
 
     /// The keys that pick a tab by its place: not a menu command, and not

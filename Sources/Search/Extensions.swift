@@ -2002,9 +2002,6 @@ final class Extensions: NSObject, ObservableObject {
             setHeld(item.id, nil)
             return true
         }
-        if !manual && item.heldUpdate == version {
-            return true
-        }
         let codebaseURL = check.range(of: #"\bcodebase="([^"]+)""#, options: .regularExpression)
             .map { String(check[$0].dropFirst(10).dropLast()) }
             .flatMap { Crx.validatedCodebaseURL($0) }
