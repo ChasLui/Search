@@ -315,8 +315,9 @@ final class ExtensionDevtoolsHost: NSObject, WKNavigationDelegate {
             let owner = Extensions.shared
             guard case .success(let value) = result, let tabs = value as? [[String: Any]],
                   let inspected = self.inspected, let browser = self.browser,
-                  Self.authorized(context: self.context, for: inspected, in: browser, owner: owner)?.web === self.inspectedWeb,
-                  let found = tabs.first(where: { ExtensionShims.located($0, context: self.context, owner: owner) === inspected })?["id"] as? Int,
+                  Self.authorized(context: self.context, for: inspected, in: browser, owner: owner)?.web === self.inspectedWeb else { return self.close() }
+            let lookup = ExtensionShims.WindowTabLookup(context: self.context, owner: owner)
+            guard let found = tabs.first(where: { lookup.locate($0)?.tab === inspected })?["id"] as? Int,
                   var parts = URLComponents(url: self.page, resolvingAgainstBaseURL: true) else { return self.close() }
             let fields = [URLQueryItem(name: "searchDevtools", value: self.token),
                           URLQueryItem(name: "searchDevtoolsTab", value: String(found)),

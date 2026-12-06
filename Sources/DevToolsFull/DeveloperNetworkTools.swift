@@ -77,29 +77,63 @@ final class DeveloperNetworkTools: ObservableObject {
                       path: row["path"] as? String ?? "")
         }
 
+        struct JarEntry {
+            let domain: String
+            let path: String
+            let matchDomain: String
+            let matchPath: String
+            let rawDomainCount: Int
+            let rawPathCount: Int
+        }
+
+        struct JarIndex {
+            let byName: [String: [JarEntry]]
+
+            init(_ jar: [(name: String, domain: String, path: String)]) {
+                var grouped: [String: [JarEntry]] = [:]
+                for stored in jar {
+                    var domain = stored.domain.lowercased()
+                    if domain.hasPrefix(".") { domain.removeFirst() }
+                    guard !domain.isEmpty else { continue }
+                    let matchPath = stored.path.isEmpty ? "/" : stored.path
+                    grouped[stored.name, default: []].append(JarEntry(
+                        domain: stored.domain, path: stored.path, matchDomain: domain, matchPath: matchPath,
+                        rawDomainCount: stored.domain.count, rawPathCount: stored.path.count))
+                }
+                self.byName = grouped
+            }
+        }
+
         /// The domain and path the jar keeps each request cookie under: the
         /// jar's cookie of that name that the address would be sent, the most
         /// specific path first, as the browser picks what to send.
         static func resolve(_ cookies: [Cookie], url: String,
                             jar: [(name: String, domain: String, path: String)]) -> [Cookie] {
-            guard let address = URLComponents(string: url), let host = address.host?.lowercased() else { return cookies }
+            resolve(cookies, url: url, jarIndex: JarIndex(jar))
+        }
+
+        static func resolve(_ cookies: [Cookie], url: String, jarIndex: JarIndex) -> [Cookie] {
+            guard !cookies.isEmpty, let address = URLComponents(string: url), let host = address.host?.lowercased() else { return cookies }
             let path = address.percentEncodedPath.isEmpty ? "/" : address.percentEncodedPath
             return cookies.map { cookie in
-                let candidates = jar.filter { stored in
-                    guard stored.name == cookie.name else { return false }
-                    var domain = stored.domain.lowercased()
-                    if domain.hasPrefix(".") { domain.removeFirst() }
-                    guard !domain.isEmpty, host == domain || host.hasSuffix("." + domain) else { return false }
-                    let cookiePath = stored.path.isEmpty ? "/" : stored.path
-                    return path.hasPrefix(cookiePath)
+                guard let entries = jarIndex.byName[cookie.name] else { return cookie }
+                var best: JarEntry?
+                for stored in entries {
+                    guard host == stored.matchDomain || host.hasSuffix("." + stored.matchDomain) else { continue }
+                    guard path.hasPrefix(stored.matchPath) else { continue }
+                    if let current = best {
+                        let better = stored.rawPathCount == current.rawPathCount
+                            ? stored.rawDomainCount > current.rawDomainCount
+                            : stored.rawPathCount > current.rawPathCount
+                        if better { best = stored }
+                    } else {
+                        best = stored
+                    }
                 }
-                guard let best = candidates.max(by: { left, right in
-                    left.path.count == right.path.count
-                        ? left.domain.count < right.domain.count : left.path.count < right.path.count
-                }) else { return cookie }
+                guard let best else { return cookie }
                 var resolved = cookie
                 resolved.domain = best.domain
-                resolved.path = best.path.isEmpty ? "/" : best.path
+                resolved.path = best.matchPath
                 return resolved
             }
         }
@@ -390,10 +424,11 @@ final class DeveloperNetworkTools: ObservableObject {
         let unresolved = next.filter { !$0.value.requestCookiesResolved }.map(\.key)
         if !unresolved.isEmpty, let store = session?.web?.configuration.websiteDataStore.httpCookieStore {
             let jar = await store.allCookies().map { (name: $0.name, domain: $0.domain, path: $0.path) }
+            let jarIndex = Cookie.JarIndex(jar)
             let urls = Dictionary((session?.requests ?? []).map { ($0.id, $0.url) }, uniquingKeysWith: { _, last in last })
             for id in unresolved {
                 guard var extra = next[id] else { continue }
-                if let url = urls[id] { extra.requestCookies = Cookie.resolve(extra.requestCookies, url: url, jar: jar) }
+                if let url = urls[id] { extra.requestCookies = Cookie.resolve(extra.requestCookies, url: url, jarIndex: jarIndex) }
                 extra.requestCookiesResolved = true
                 next[id] = extra
             }

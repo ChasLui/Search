@@ -21,7 +21,7 @@ struct SplitDropMarks: ViewModifier {
 /// left or right as the hand is, holds its mark and title. The hand moving
 /// across the row moves that half with it, to the other side.
 struct MergeHint: View {
-    @ObservedObject var browser: Browser
+    let browser: Browser
     let tab: Tab
     @ObservedObject private var merge = TabMerge.shared
     @Environment(\.greys) private var greys
@@ -33,28 +33,30 @@ struct MergeHint: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            if let shown, let source = browser.tabs.first(where: { $0.id == shown.sourceID }) {
-                let half = geometry.size.width / 2
-                let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-                // The row as the pair will be: the tab let go on keeps its
-                // look, the one carried wears the live grey, as it will
-                // have the keys.
-                ZStack(alignment: .topLeading) {
-                    Half(tab: tab, sideTitle: browser.prefs.sideTitle, carried: false)
-                        .frame(width: half, height: geometry.size.height)
-                        .offset(x: shown.onLeft ? half : 0)
-                    Half(tab: source, sideTitle: browser.prefs.sideTitle, carried: true)
-                        .frame(width: half, height: geometry.size.height)
-                        .background(shape.fill(greys.wash))
-                        .offset(x: shown.onLeft ? 0 : half)
+        Group {
+            if let shown, let source = browser.tab(for: shown.sourceID) {
+                GeometryReader { geometry in
+                    let half = geometry.size.width / 2
+                    let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    // The row as the pair will be: the tab let go on keeps its
+                    // look, the one carried wears the live grey, as it will
+                    // have the keys.
+                    ZStack(alignment: .topLeading) {
+                        Half(tab: tab, sideTitle: browser.prefs.sideTitle, carried: false)
+                            .frame(width: half, height: geometry.size.height)
+                            .offset(x: shown.onLeft ? half : 0)
+                        Half(tab: source, sideTitle: browser.prefs.sideTitle, carried: true)
+                            .frame(width: half, height: geometry.size.height)
+                            .background(shape.fill(greys.wash))
+                            .offset(x: shown.onLeft ? 0 : half)
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+                    .background(shape.fill(Palette.ground))
+                    .background(shape.fill(greys.tile))
+                    .overlay(shape.strokeBorder(Palette.ink.opacity(0.25), lineWidth: 1))
+                    .transition(.opacity)
+                    .animation(Motion.quick, value: shown.onLeft)
                 }
-                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
-                .background(shape.fill(Palette.ground))
-                .background(shape.fill(greys.tile))
-                .overlay(shape.strokeBorder(Palette.ink.opacity(0.25), lineWidth: 1))
-                .transition(.opacity)
-                .animation(Motion.quick, value: shown.onLeft)
             }
         }
         .animation(Motion.quick, value: shown?.sourceID)

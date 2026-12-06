@@ -89,11 +89,11 @@ enum IconTiles {
 }
 
 /// One tab as a tile of the column of icons.
-struct IconTile: View {
+struct IconTile: View, Equatable {
     @ObservedObject private var language = Language.shared
     @Environment(\.greys) private var greys
     @Environment(\.tabShortcutNumbers) private var shortcutNumbers
-    @ObservedObject var browser: Browser
+    let browser: Browser
     @ObservedObject var prefs: Preferences
     @ObservedObject var tab: Tab
     @ObservedObject var nav: Navigation
@@ -103,6 +103,31 @@ struct IconTile: View {
     var interactive = true
     /// Half of a pair: the pair's tile draws the ground and the edge.
     var half = false
+    private let selected: Bool
+    private let pickedAmongOthers: Bool
+    private let peek: Tab?
+
+    init(browser: Browser, prefs: Preferences, tab: Tab, nav: Navigation, live: Bool, pill: Namespace.ID,
+         close: @escaping () -> Void, interactive: Bool = true, half: Bool = false) {
+        self.browser = browser
+        self.prefs = prefs
+        self.tab = tab
+        self.nav = nav
+        self.live = live
+        self.pill = pill
+        self.close = close
+        self.interactive = interactive
+        self.half = half
+        self.selected = browser.selectedTabIDs.contains(tab.id)
+        self.pickedAmongOthers = browser.isPickedAmongOthers(tab)
+        self.peek = browser.peekFrom == tab.id ? browser.peekTab : nil
+    }
+
+    static func == (a: IconTile, b: IconTile) -> Bool {
+        a.browser === b.browser && a.prefs === b.prefs && a.tab === b.tab && a.live == b.live
+            && a.pill == b.pill && a.interactive == b.interactive && a.half == b.half
+            && a.selected == b.selected && a.pickedAmongOthers == b.pickedAmongOthers && a.peek === b.peek
+    }
 
     @State private var hovering = false
     /// Over the cross itself, which reaches past the tile's corner.
@@ -139,6 +164,7 @@ struct IconTile: View {
 
     var body: some View {
         let _ = Bench.count("row")
+        let tipText = displayTip
         ZStack {
             if middleCrossShows {
                 Image(systemName: "xmark")
@@ -187,7 +213,7 @@ struct IconTile: View {
             } else if tab.capture.camera == .active || tab.capture.microphone == .active {
                 // The camera or the microphone live (CaptureSign.swift).
                 CaptureDot(tab: tab)
-            } else if browser.peekFrom == tab.id, let page = browser.peekTab {
+            } else if let page = peek {
                 PeekBadge(page: page, size: 12).padding(1)
             }
         }
@@ -196,7 +222,7 @@ struct IconTile: View {
         }
         .background { if !half { ground.animation(Motion.quick, value: live) } }
         .overlay {
-            if browser.selectedTabIDs.contains(tab.id) {
+            if selected {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(Palette.ink.opacity(0.35), lineWidth: 1)
                     .allowsHitTesting(false)
@@ -204,7 +230,7 @@ struct IconTile: View {
         }
         .modifier(Give(pressed: pressed && prefs.tabsGive))
         .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .modifier(TabPress(enabled: interactive && !browser.isPickedAmongOthers(tab), active: live, selected: $selectedOnPress, pressing: $pressed) {
+        .modifier(TabPress(enabled: interactive && !pickedAmongOthers, active: live, selected: $selectedOnPress, pressing: $pressed) {
             browser.clearTabSelection()
             browser.select(tab)
         })
@@ -248,12 +274,7 @@ struct IconTile: View {
             IconTiles.appeared(now, tile: me)
             if let frame { IconTiles.seen(now, tile: me, frame: frame, tip: tip) }
         }
-        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
-            if interactive { IconTiles.seen(tab.id, tile: me, frame: frame, tip: tip) }
-        }
-        .onChange(of: tip) { _, tip in
-            if interactive, let frame = IconTiles.frame(of: me) { IconTiles.seen(tab.id, tile: me, frame: frame, tip: tip) }
-        }
+        .modifier(IconTileProbe(enabled: Store.testing && interactive, tabID: tab.id, tile: me, tip: Store.testing && interactive ? tip : ""))
         .contextMenu { if interactive { TabMenu(browser: browser, tab: tab, close: close) } }
         // A tile has no address to open: its card hangs from it (ideas 1081, 1118).
         .modifier(SiteCardPanel.Square(id: tab.id, on: interactive))
@@ -265,9 +286,9 @@ struct IconTile: View {
         // The title, after the system's tooltip delay. Nothing else comes
         // out under the pointer: no title sliding out, no column widening.
         // The glance says its name; the tab in front has none, so it keeps its tip.
-        .help(glances && !live ? "" : displayTip)
+        .help(glances && !live ? "" : tipText)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(displayTip)
+        .accessibilityLabel(tipText)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(named: Text("Close tab", bundle: Language.resources)) { if interactive { close() } }
         .animation(nil, value: hovering)
@@ -298,10 +319,31 @@ struct IconTile: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(greys.pinLive)
                 .modifier(LiveMatch(id: LivePill.id(browser), in: pill))
-        } else if browser.selectedTabIDs.contains(tab.id) {
+        } else if selected {
             RoundedRectangle(cornerRadius: 9, style: .continuous).fill(greys.wash)
         } else if hovering {
             RoundedRectangle(cornerRadius: 9, style: .continuous).fill(greys.hover)
+        }
+    }
+}
+
+private struct IconTileProbe: ViewModifier {
+    let enabled: Bool
+    let tabID: Tab.ID
+    let tile: UUID
+    let tip: String
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
+                    IconTiles.seen(tabID, tile: tile, frame: frame, tip: tip)
+                }
+                .onChange(of: tip) { _, tip in
+                    if let frame = IconTiles.frame(of: tile) { IconTiles.seen(tabID, tile: tile, frame: frame, tip: tip) }
+                }
+        } else {
+            content
         }
     }
 }
@@ -335,8 +377,8 @@ struct CornerSpeaker: View {
 /// A split as one tile: its marks, one over the other — two to four —
 /// inside one edge. Each half is pressed on its own, as a half of a split's
 /// row is.
-struct IconPair: View {
-    @ObservedObject var browser: Browser
+struct IconPair: View, Equatable {
+    let browser: Browser
     @ObservedObject var prefs: Preferences
     /// Its pages, in order. Each half watches its own.
     let pages: [Tab]
@@ -344,12 +386,54 @@ struct IconPair: View {
     var focusedID: Tab.ID? = nil
     let interactive: Bool
     let pill: Namespace.ID
+    private let resolvedFocused: Tab.ID?
+    private let selectedMask: UInt8
+    private let pickedMask: UInt8
+    private let peekFrom: Tab.ID?
+    private let peekTab: Tab?
 
     @Environment(\.greys) private var greys
     /// Carried and about to come apart: the half that stays dims.
     @ObservedObject private var separation = PairSeparation.shared
 
-    private var focused: Tab.ID? { live ? (focusedID ?? browser.activeID) : nil }
+    init(browser: Browser, prefs: Preferences, pages: [Tab], live: Bool, focusedID: Tab.ID? = nil,
+         interactive: Bool, pill: Namespace.ID) {
+        self.browser = browser
+        self.prefs = prefs
+        self.pages = pages
+        self.live = live
+        self.focusedID = focusedID
+        self.interactive = interactive
+        self.pill = pill
+        self.resolvedFocused = live ? (focusedID ?? browser.activeID) : nil
+        var sel: UInt8 = 0
+        var picked: UInt8 = 0
+        let hasSelected = !browser.selectedTabIDs.isEmpty
+        var matchedPeekFrom: Tab.ID?
+        for (i, tab) in pages.enumerated() where i < 8 {
+            let bit: UInt8 = 1 << i
+            if hasSelected && browser.selectedTabIDs.contains(tab.id) {
+                sel |= bit
+                if browser.isPickedAmongOthers(tab) { picked |= bit }
+            }
+            if browser.peekFrom == tab.id { matchedPeekFrom = tab.id }
+        }
+        self.selectedMask = sel
+        self.pickedMask = picked
+        self.peekFrom = matchedPeekFrom
+        self.peekTab = matchedPeekFrom != nil ? browser.peekTab : nil
+    }
+
+    static func == (a: IconPair, b: IconPair) -> Bool {
+        a.browser === b.browser && a.prefs === b.prefs
+            && a.pages.count == b.pages.count && zip(a.pages, b.pages).allSatisfy { $0 === $1 }
+            && a.live == b.live && a.resolvedFocused == b.resolvedFocused
+            && a.interactive == b.interactive && a.pill == b.pill
+            && a.selectedMask == b.selectedMask && a.pickedMask == b.pickedMask
+            && a.peekFrom == b.peekFrom && a.peekTab === b.peekTab
+    }
+
+    private var focused: Tab.ID? { resolvedFocused }
     private var first: Tab.ID? { pages.first?.id }
     private var last: Tab.ID? { pages.last?.id }
 

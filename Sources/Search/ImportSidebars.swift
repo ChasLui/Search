@@ -144,26 +144,39 @@ enum Ardia {
 
         func chain(_ id: String?, in groups: [String: [String: Any]]) -> [(id: String, name: String)] {
             var out: [(id: String, name: String)] = []
+            var seen: Set<String> = []
             var at = id
-            while let current = at, out.count < 64, !out.contains(where: { $0.id == current }), let group = groups[current] {
-                out.insert((current, ImportSidebars.text(group["name"]) ?? "Folder"), at: 0)
+            while let current = at, out.count < 64, seen.insert(current).inserted, let group = groups[current] {
+                out.append((current, ImportSidebars.text(group["name"]) ?? "Folder"))
                 at = group["parentId"] as? String
             }
+            out.reverse()
             return out
+        }
+        var mainChains: [String: [(id: String, name: String)]] = [:]
+        mainChains.reserveCapacity(groups.count)
+        for id in groups.keys {
+            mainChains[id] = chain(id, in: groups)
         }
         // A tab's folder: the deepest pinned group listing it, as a group
         // lists its subfolders' tabs too.
-        func folders(_ groups: [String: [String: Any]]) -> [String: String] {
-            var of: [String: String] = [:]
-            for (id, group) in groups.sorted(by: { $0.key < $1.key }) where group["pinned"] as? Bool != false {
-                for case let tab as String in (group["tabIds"] as? [Any]) ?? [] {
-                    if let other = of[tab], chain(other, in: groups).count >= chain(id, in: groups).count { continue }
-                    of[tab] = id
-                }
+        var folderOf: [String: String] = [:]
+        var folderDepth: [String: Int] = [:]
+        for (id, group) in groups.sorted(by: { $0.key < $1.key }) where group["pinned"] as? Bool != false {
+            let depth = mainChains[id]?.count ?? 0
+            for case let tab as String in (group["tabIds"] as? [Any]) ?? [] {
+                if let existingDepth = folderDepth[tab], existingDepth >= depth { continue }
+                folderOf[tab] = id
+                folderDepth[tab] = depth
             }
-            return of
         }
-        let folderOf = folders(groups)
+        var tabsByProfile: [String: [(tabID: String, tab: [String: Any])]] = [:]
+        for window in windowIDs {
+            for case let tabID as String in (windows[window]?["tabIds"] as? [Any]) ?? [] {
+                guard let tab = tabs[tabID], let profileId = tab["profileId"] as? String else { continue }
+                tabsByProfile[profileId, default: []].append((tabID, tab))
+            }
+        }
         let parked = top["parkedPins"] as? [String: Any] ?? [:]
 
         var spaces: [ArcSidebar.Space] = []
@@ -180,24 +193,24 @@ enum Ardia {
 
             var seen = Set<String>()
             var favorites: [ArcSidebar.Item] = []
+            var favoriteURLs: Set<URL> = []
             var tree = PinnedTree()
-            func take(_ tab: [String: Any], folder: String?, in groups: [String: [String: Any]]) {
+            func take(_ tab: [String: Any], folder: String?, in groups: [String: [String: Any]],
+                      chains: [String: [(id: String, name: String)]]? = nil) {
                 let pin = tab["pin"] as? [String: Any]
                 let filed = folder.flatMap { groups[$0] } != nil
                 guard pin != nil || filed else { return }
                 let key = (tab["pinKey"] as? String) ?? (tab["id"] as? String) ?? UUID().uuidString
                 guard seen.insert(key).inserted, let item = item(tab) else { return }
                 if pin?["as"] as? String == "tile" {
-                    if !favorites.contains(where: { $0.url == item.url }) { favorites.append(item) }
+                    if favoriteURLs.insert(item.url).inserted { favorites.append(item) }
                 } else {
-                    tree.insert(item, path: chain(folder, in: groups))
+                    let path = folder.flatMap { chains?[$0] } ?? chain(folder, in: groups)
+                    tree.insert(item, path: path)
                 }
             }
-            for window in windowIDs {
-                for case let tabID as String in (windows[window]?["tabIds"] as? [Any]) ?? [] {
-                    guard let tab = tabs[tabID], tab["profileId"] as? String == id else { continue }
-                    take(tab, folder: folderOf[tabID], in: groups)
-                }
+            for entry in tabsByProfile[id] ?? [] {
+                take(entry.tab, folder: folderOf[entry.tabID], in: groups, chains: mainChains)
             }
             // A profile no window is open in keeps its pins parked.
             if favorites.isEmpty && tree.count == 0, let park = parked[id] as? [String: Any] {
@@ -380,37 +393,78 @@ enum DiaTabs {
         let limit = 256 << 20
         guard let main = try? ImportRead.data(file, inside: root, limit: limit),
               main.count >= page, main.count % page == 0 else { return nil }
-        var pages: [Int: Data] = [:]
-        var count = main.count / page
-        for index in 0..<count { pages[index + 1] = main.subdata(in: index * page..<(index + 1) * page) }
+        let mainCount = main.count / page
+        var count = mainCount
+        var walPages: [Int: Int] = [:]
+        var walData = Data()
         let walFile = URL(fileURLWithPath: file.path + "-wal")
         if let wal = try? ImportRead.data(walFile, inside: root, limit: limit), wal.count > 32, int(wal, 8) == page {
-            let salt = wal.subdata(in: 16..<24)
-            var pending: [Int: Data] = [:]
+            walData = wal
+            let walStart = wal.startIndex
+            var pending: [Int: Int] = [:]
             var at = 32
-            // A frame: its page's number, the database's size after it when
-            // it ends a transaction, the log's salt, then the page. Frames of
-            // an older log carry another salt; frames after the last commit
-            // belong to a transaction never finished.
-            while at + 24 + page <= wal.count, wal.subdata(in: at + 8..<at + 16) == salt {
+            while at + 24 + page <= wal.count {
+                var saltMatch = true
+                for offset in 0..<8 {
+                    if wal[walStart + at + 8 + offset] != wal[walStart + 16 + offset] {
+                        saltMatch = false
+                        break
+                    }
+                }
+                guard saltMatch else { break }
                 let number = int(wal, at)
                 guard number >= 1, number <= 1 << 20 else { break }
-                pending[number] = wal.subdata(in: at + 24..<at + 24 + page)
+                pending[number] = at + 24
                 let size = int(wal, at + 4)
                 if size > 0 {
-                    pages.merge(pending) { $1 }
-                    pending = [:]
+                    walPages.merge(pending) { $1 }
+                    pending.removeAll(keepingCapacity: true)
                     count = size
                 }
                 at += 24 + page
             }
         }
-        guard count >= 1, count <= pages.count else { return nil }
-        var out = Data(capacity: count * page)
+        guard count >= 1, count <= mainCount + walPages.count else { return nil }
         for number in 1...count {
-            guard let encrypted = pages[number], let plain = decrypt(page: encrypted, first: number == 1, key: key) else { return nil }
-            out.append(plain)
+            if number > mainCount && walPages[number] == nil { return nil }
         }
+        var out = Data(count: count * page)
+        let headerBytes = Array("SQLite format 3\0".utf8)
+        let ok = out.withUnsafeMutableBytes { outBuf -> Bool in
+            guard let outBase = outBuf.baseAddress else { return false }
+            outBase.copyMemory(from: headerBytes, byteCount: 16)
+            return main.withUnsafeBytes { mainBuf -> Bool in
+                guard let mainBase = mainBuf.baseAddress else { return false }
+                return key.withUnsafeBytes { keyBuf -> Bool in
+                    guard let keyBase = keyBuf.baseAddress else { return false }
+                    return walData.withUnsafeBytes { walBuf -> Bool in
+                        let walBase = walBuf.baseAddress
+                        for number in 1...count {
+                            let srcBase: UnsafeRawPointer
+                            if let walOffset = walPages[number] {
+                                guard let walBase else { return false }
+                                srcBase = walBase.advanced(by: walOffset)
+                            } else {
+                                srcBase = mainBase.advanced(by: (number - 1) * page)
+                            }
+                            let start = number == 1 ? 16 : 0
+                            let bodyLength = page - reserve - start
+                            let ivPtr = srcBase.advanced(by: page - reserve)
+                            let dstPtr = outBase.advanced(by: (number - 1) * page + start)
+                            var moved = 0
+                            let status = CCCrypt(
+                                CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0,
+                                keyBase, key.count, ivPtr,
+                                srcBase.advanced(by: start), bodyLength,
+                                dstPtr, bodyLength, &moved)
+                            guard status == kCCSuccess, moved == bodyLength else { return false }
+                        }
+                        return true
+                    }
+                }
+            }
+        }
+        guard ok else { return nil }
         // The right key makes the first page SQLite's header: pages of 4096,
         // 80 bytes reserved, the payload fractions 64, 32, 32.
         guard out.count >= 100, out[16] == 0x10, out[17] == 0, out[20] == UInt8(reserve),
@@ -425,30 +479,9 @@ enum DiaTabs {
         return out
     }
 
-    private static func decrypt(page data: Data, first: Bool, key: Data) -> Data? {
-        // The first page starts with the key's salt where SQLite's own
-        // header would be; the rest are encrypted whole.
-        let start = first ? 16 : 0
-        let body = data.subdata(in: start..<page - reserve)
-        let iv = data.subdata(in: page - reserve..<page - reserve + 16)
-        var plain = Data(count: body.count)
-        var moved = 0
-        let status = plain.withUnsafeMutableBytes { out in
-            body.withUnsafeBytes { input in
-                key.withUnsafeBytes { k in
-                    iv.withUnsafeBytes { v in
-                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0, k.baseAddress, key.count, v.baseAddress,
-                                input.baseAddress, body.count, out.baseAddress, body.count, &moved)
-                    }
-                }
-            }
-        }
-        guard status == kCCSuccess, moved == body.count else { return nil }
-        return (first ? Data("SQLite format 3\0".utf8) : Data()) + plain + Data(count: reserve)
-    }
-
     private static func int(_ data: Data, _ at: Int) -> Int {
-        data.subdata(in: at..<at + 4).reduce(0) { $0 << 8 | Int($1) }
+        let i = data.startIndex + at
+        return Int(data[i]) << 24 | Int(data[i + 1]) << 16 | Int(data[i + 2]) << 8 | Int(data[i + 3])
     }
 
     // MARK: reading it
@@ -518,7 +551,18 @@ enum DiaTabs {
         let nodes = rows("SELECT id, kind, entity_id, parent_id, space_id FROM nodes WHERE deleted_at IS NULL ORDER BY \"order\", id")
         guard !nodes.isEmpty || !rows("SELECT id FROM spaces LIMIT 1").isEmpty else { return nil }
         var children: [Int64: [[String: Any]]] = [:]
-        for node in nodes { if let parent = node["parent_id"] as? Int64 { children[parent, default: []].append(node) } }
+        var pinnedBySpace: [String: [[String: Any]]] = [:]
+        var favoritesBySpace: [String: [[String: Any]]] = [:]
+        for node in nodes {
+            if let parent = node["parent_id"] as? Int64 { children[parent, default: []].append(node) }
+            if let space = node["space_id"] as? String {
+                switch node["kind"] as? String {
+                case "pinned_container": pinnedBySpace[space, default: []].append(node)
+                case "favorites": favoritesBySpace[space, default: []].append(node)
+                default: break
+                }
+            }
+        }
         func byID(_ sql: String) -> [String: [String: Any]] {
             var out: [String: [String: Any]] = [:]
             for row in rows(sql) { if let id = row["id"] as? String, out[id] == nil { out[id] = row } }
@@ -548,8 +592,8 @@ enum DiaTabs {
             }
         }
         func contents(_ kind: String, in space: String) -> [ArcSidebar.Node] {
-            nodes.filter { $0["kind"] as? String == kind && $0["space_id"] as? String == space }
-                .flatMap { kids($0).flatMap { tree($0, depth: 0) } }
+            let roots = (kind == "pinned_container" ? pinnedBySpace[space] : favoritesBySpace[space]) ?? []
+            return roots.flatMap { kids($0).flatMap { tree($0, depth: 0) } }
         }
         func flat(_ nodes: [ArcSidebar.Node]) -> [ArcSidebar.Item] {
             nodes.flatMap { node -> [ArcSidebar.Item] in
@@ -566,7 +610,8 @@ enum DiaTabs {
                                          pinned: contents("pinned_container", in: id),
                                          colour: ImportSidebars.colour(named: row["theme"] as? String))
             var favorites: [ArcSidebar.Item] = []
-            for item in flat(contents("favorites", in: id)) where !favorites.contains(where: { $0.url == item.url }) {
+            var seenFavorites: Set<URL> = []
+            for item in flat(contents("favorites", in: id)) where seenFavorites.insert(item.url).inserted {
                 favorites.append(item)
             }
             space.favorites = favorites

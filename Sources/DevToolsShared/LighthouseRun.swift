@@ -201,6 +201,95 @@ struct Robots: Equatable {
     var status: Int
     var body: String
 
+    private final class RobotsFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: Int
+        private var status: Int?
+        private var received = Data()
+        private var truncated = false
+        private var cancelled = false
+        private var done: CheckedContinuation<Robots?, Never>?
+        private var task: URLSessionDataTask?
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        func run(request: URLRequest, over session: URLSession) async -> Robots? {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    lock.lock()
+                    if cancelled {
+                        lock.unlock()
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let dataTask = session.dataTask(with: request)
+                    dataTask.delegate = self
+                    self.done = continuation
+                    self.task = dataTask
+                    lock.unlock()
+                    dataTask.resume()
+                }
+            } onCancel: {
+                lock.lock()
+                cancelled = true
+                let current = task
+                lock.unlock()
+                current?.cancel()
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                completionHandler(.cancel)
+                return
+            }
+            lock.lock()
+            status = http.statusCode
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            if truncated {
+                lock.unlock()
+                return
+            }
+            let remaining = limit - received.count
+            if data.count >= remaining {
+                if remaining > 0 {
+                    received.append(data.prefix(remaining))
+                }
+                truncated = true
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            received.append(data)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let continuation = done
+            done = nil
+            self.task = nil
+            let outcome: Robots?
+            if let status, (truncated || error == nil) {
+                outcome = Robots(status: status, body: String(decoding: received, as: UTF8.self))
+            } else {
+                outcome = nil
+            }
+            lock.unlock()
+            continuation?.resume(returning: outcome)
+        }
+    }
+
     static func fetch(for page: URL, with session: URLSession) async -> Robots? {
         guard var parts = URLComponents(url: page, resolvingAgainstBaseURL: false) else { return nil }
         parts.path = "/robots.txt"
@@ -211,21 +300,7 @@ struct Robots: Equatable {
         guard let url = parts.url else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 10
-        // Read up to the first 500 kB only: a server that never stops
-        // can't fill memory.
-        guard let (bytes, response) = try? await session.bytes(for: request),
-              let http = response as? HTTPURLResponse else { return nil }
-        var data = [UInt8]()
-        do {
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count >= 500_000 { break }
-            }
-        } catch {
-            return nil
-        }
-        bytes.task.cancel()
-        return Robots(status: http.statusCode, body: String(decoding: data, as: UTF8.self))
+        return await RobotsFetch(limit: 500_000).run(request: request, over: session)
     }
 
     /// Lines that aren't a known directive, by line number.

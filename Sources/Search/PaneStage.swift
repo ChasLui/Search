@@ -179,17 +179,17 @@ final class PaneStage: NSView {
     /// window panels, and follow every layout of the focused page.
     func showFind(_ browser: Browser?) {
         guard let browser else {
+            guard findBar != nil else { return }
             findBar?.removeFromSuperview()
             findBar = nil
             findWidth = nil
             return
         }
-        if findBar == nil {
-            let bar = FindHost(rootView: FindBar(browser: browser))
-            bar.rootView.onPillFrame = { [weak bar] in bar?.pillFrame = $0 }
-            findBar = bar
-            addSubview(bar, positioned: .above, relativeTo: nil)
-        }
+        guard findBar == nil else { return }
+        let bar = FindHost(rootView: FindBar(browser: browser))
+        bar.rootView.onPillFrame = { [weak bar] in bar?.pillFrame = $0 }
+        findBar = bar
+        addSubview(bar, positioned: .above, relativeTo: nil)
         needsLayout = true
     }
 
@@ -202,6 +202,7 @@ final class PaneStage: NSView {
     /// above the pages for the reason the accounts are.
     func showPairing(_ pairing: (browser: Browser, pairing: Browser.ApplePairing)?) {
         guard let pairing else {
+            guard pairingCard != nil else { return }
             pairingCard?.removeFromSuperview()
             pairingCard = nil
             pairingFor = nil
@@ -227,6 +228,7 @@ final class PaneStage: NSView {
     /// seen, though the list was up and a click on the box did nothing.
     func showAccounts(_ accounts: (browser: Browser, asked: Browser.Suggesting)?) {
         guard let accounts else {
+            guard accountList != nil else { return }
             accountList?.removeFromSuperview()
             accountList = nil
             accountsFor = nil
@@ -329,6 +331,8 @@ final class PaneStage: NSView {
     }
 
     private func apply(_ tabs: [Tab], split: TabSplit?, focused: Tab.ID?) {
+        let sameTabs = tabs.count == self.tabs.count && zip(tabs, self.tabs).allSatisfy { $0 === $1 }
+        if sameTabs && split == self.split && focused == self.focused { return }
         let ids = tabs.map(ObjectIdentifier.init)
         if ids != watched {
             watched = ids

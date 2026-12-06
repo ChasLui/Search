@@ -782,6 +782,7 @@ struct FetchDoor: View {
     @ObservedObject var browser: Browser
     @ObservedObject var gauge: FetchGauge
     @ObservedObject var prefs: Preferences
+    @ObservedObject private var downloadsDoor: DownloadsDoorState
     /// Which side of it the floating card stands on: under it in the row,
     /// beside it at the column's foot.
     let arrowEdge: Edge
@@ -807,6 +808,7 @@ struct FetchDoor: View {
         self.browser = browser
         self.gauge = gauge
         self.prefs = browser.prefs
+        self.downloadsDoor = browser.downloadsDoor
         self.arrowEdge = arrowEdge
         self.live = live
     }
@@ -830,7 +832,7 @@ struct FetchDoor: View {
     var body: some View {
         // Always there with Settings › Downloads › Always show the downloads
         // button: an arrow at rest, the circle while a file comes in.
-        if Self.shows(gauge, prefs, hanging: browser.downloadsHanging) {
+        if Self.shows(gauge, prefs, hanging: downloadsDoor.hanging) {
             Button { browser.showDownloads(toggles: true) } label: {
                 FetchGlyph(gauge: gauge, rest: hovering ? Palette.ink.opacity(0.7) : Palette.muted,
                            check: checking)
@@ -863,7 +865,7 @@ struct FetchDoor: View {
             .background(ButtonSpot { view in
                 spot.view = view
                 if live { browser.doorSpot.view = view }
-                if browser.downloadsHanging { float(true) }
+                if downloadsDoor.hanging { float(true) }
             })
             // Every button of the profile's windows pulses as one of its downloads begins;
             // the window a flight is coming to waits for it to land.
@@ -877,10 +879,10 @@ struct FetchDoor: View {
                     withAnimation(.easeOut(duration: DownloadFlight.checkFade)) { checkGone = true }
                 }
             }
-            .onChange(of: browser.downloadsHanging) { _, on in float(on) }
+            .onChange(of: downloadsDoor.hanging) { _, on in float(on) }
             // The doors moving while the list hangs: it follows them.
             .onChange(of: live) { _, live in
-                float(browser.downloadsHanging)
+                float(downloadsDoor.hanging)
                 if live { browser.doorSpot.view = spot.view }
             }
             .onDisappear {

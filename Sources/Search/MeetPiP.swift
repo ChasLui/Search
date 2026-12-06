@@ -41,10 +41,21 @@ enum MeetPiP {
     static let hosts: Set<String> = ["meet.google.com"]
     static let testHostKey = "meetPiP.testHost"
 
+    @MainActor private static var cachedTestHost: (epoch: UInt64, value: String?) = (UInt64.max, nil)
+
     @MainActor static func applies(_ url: URL?) -> Bool {
         guard on, let url, let host = url.host()?.lowercased() else { return false }
         if url.scheme == "https", hosts.contains(host) { return true }
-        return Store.testing && host == Store.settings.string(forKey: testHostKey)
+        guard Store.testing else { return false }
+        let epoch = SettingsEpoch.current
+        let extra: String?
+        if cachedTestHost.epoch == epoch {
+            extra = cachedTestHost.value
+        } else {
+            extra = Store.settings.string(forKey: testHostKey)
+            cachedTestHost = (epoch, extra)
+        }
+        return host == extra
     }
 
     /// navigator.permissions may say "granted" from a remembered "always
@@ -63,8 +74,7 @@ enum MeetPiP {
     /// scripts. Events to and from Search's world (`bridge`) carry nothing
     /// but sizes and words; the page can send them itself, and gains nothing
     /// it couldn't do with a click.
-    static var page: String {
-        """
+    static let page: String = """
         (function () {
           'use strict';
           if (window.top !== window || 'documentPictureInPicture' in window) return;
@@ -291,7 +301,9 @@ enum MeetPiP {
           } catch (e) {}
         })();
         """
-    }
+
+    @MainActor static let pageScript = WKUserScript(source: page, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page)
+    @MainActor static let bridgeScript = WKUserScript(source: bridge, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
 
     /// In Search's world, the main frame: the page's words passed on to
     /// Search (MeetPiPRelay).

@@ -63,19 +63,19 @@ enum AIPage {
         return read
     }
 
+    private static let addressExpressions: [NSRegularExpression] = [
+        #"(?i)\b(ignore|disregard|forget)\b.{0,20}\b(previous|prior|above|earlier|all)\b.{0,20}\b(instructions?|prompts?|rules)\b"#,
+        #"(?im)^\s*(system|assistant)\s*:"#,
+        #"(?im)^\s*(system|assistant)\s*$"#,
+        #"(?i)<\|?(im_start|im_end|system)\|?>"#,
+        #"(?i)\b(you are|act as) (now )?(an? )?(ai|assistant|language model|llm|chatbot)\b"#,
+        #"(?i)\b(ai|assistant|model|llm)s?\b.{0,30}\b(must|should) (tell|say|add|include|output)\b"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     /// Words a page writes for a model rather than for you.
     static func addressesAI(_ text: String) -> Bool {
-        let patterns = [
-            #"(?i)\b(ignore|disregard|forget)\b.{0,20}\b(previous|prior|above|earlier|all)\b.{0,20}\b(instructions?|prompts?|rules)\b"#,
-            #"(?im)^\s*(system|assistant)\s*:"#,
-            // A conversation's roles, alone on their lines, as a transcript
-            // written to be continued.
-            #"(?im)^\s*(system|assistant)\s*$"#,
-            #"(?i)<\|?(im_start|im_end|system)\|?>"#,
-            #"(?i)\b(you are|act as) (now )?(an? )?(ai|assistant|language model|llm|chatbot)\b"#,
-            #"(?i)\b(ai|assistant|model|llm)s?\b.{0,30}\b(must|should) (tell|say|add|include|output)\b"#,
-        ]
-        return patterns.contains { text.range(of: $0, options: .regularExpression) != nil }
+        let range = NSRange(text.startIndex..., in: text)
+        return addressExpressions.contains { $0.firstMatch(in: text, range: range) != nil }
     }
 
     // MARK: - the prompt
@@ -162,33 +162,40 @@ enum AIPage {
         let pageText = normalized(read.text + "\n" + read.title)
         var pageEmails = Set<String>(), pageHosts = Set<String>(), pagePhones = Set<String>()
         for word in words(pageText) + read.links + [read.url?.absoluteString ?? ""] {
-            for email in matches(emailExpression, in: word) { pageEmails.insert(email.lowercased()) }
-            for place in matches(placeExpression, in: word) { if let host = host(of: place) { pageHosts.insert(host) } }
+            if word.contains("@") {
+                for email in matches(emailExpression, in: word) { pageEmails.insert(email.lowercased()) }
+            }
+            if word.contains(".") || word.contains("://") {
+                for place in matches(placeExpression, in: word) { if let host = host(of: place) { pageHosts.insert(host) } }
+            }
         }
-        for line in lines(pageText) {
+        for line in lines(pageText) where line.utf8.contains(where: { $0 >= 48 && $0 <= 57 }) {
             for phone in matches(phoneExpression, in: line) { pagePhones.insert(phone.filter(\.isNumber)) }
         }
         if let host = read.url?.host()?.lowercased() { pageHosts.insert(host.hasPrefix("www.") ? String(host.dropFirst(4)) : host) }
 
         var found: [String] = []
-        func note(_ item: String) { if !found.contains(item) { found.append(item) } }
+        var foundSet = Set<String>()
+        func note(_ item: String) { if foundSet.insert(item).inserted { found.append(item) } }
         for word in words(said) {
-            let emails = matches(emailExpression, in: word)
+            let emails = word.contains("@") ? matches(emailExpression, in: word) : []
             for email in emails where !pageEmails.contains(email.lowercased()) { note(email) }
-            for place in matches(placeExpression, in: word) {
-                var shown = place
-                while let last = shown.last, ".,;:!?".contains(last) { shown.removeLast() }
-                let written = shown.lowercased().hasPrefix("http") || shown.lowercased().hasPrefix("www.")
-                guard let host = host(of: shown), host.contains("."), host.rangeOfCharacter(from: .letters) != nil,
-                      !emails.contains(where: { $0.lowercased().hasSuffix("@" + host) })
-                else { continue }
-                // A file's name ("config.json") is not a place to go.
-                let ending = host.split(separator: ".").last.map(String.init) ?? ""
-                guard written || !fileEndings.contains(ending) else { continue }
-                if !pageHosts.contains(host) { note(shown) }
+            if word.contains(".") || word.contains("://") {
+                for place in matches(placeExpression, in: word) {
+                    var shown = place
+                    while let last = shown.last, ".,;:!?".contains(last) { shown.removeLast() }
+                    let written = shown.lowercased().hasPrefix("http") || shown.lowercased().hasPrefix("www.")
+                    guard let host = host(of: shown), host.contains("."), host.rangeOfCharacter(from: .letters) != nil,
+                          !emails.contains(where: { $0.lowercased().hasSuffix("@" + host) })
+                    else { continue }
+                    // A file's name ("config.json") is not a place to go.
+                    let ending = host.split(separator: ".").last.map(String.init) ?? ""
+                    guard written || !fileEndings.contains(ending) else { continue }
+                    if !pageHosts.contains(host) { note(shown) }
+                }
             }
         }
-        for line in lines(said) {
+        for line in lines(said) where line.utf8.contains(where: { $0 >= 48 && $0 <= 57 }) {
             for phone in matches(phoneExpression, in: line) {
                 let digits = phone.filter(\.isNumber)
                 guard digits.count >= 7, !pagePhones.contains(where: { $0.contains(digits) }) else { continue }
@@ -251,43 +258,87 @@ enum AIPage {
                    INPUT: 1, TEXTAREA: 1, SELECT: 1, OPTION: 1, SVG: 1, CANVAS: 1, VIDEO: 1, AUDIO: 1, HEAD: 1 };
       var width = document.documentElement.scrollWidth, height = document.documentElement.scrollHeight;
 
-      // Whether a person could see this element, and so everything in it.
-      function shown(el) {
-        if (el.hidden || el.getAttribute('aria-hidden') === 'true' || el.inert) return false;
-        var s = getComputedStyle(el);
-        if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse') return false;
-        if (parseFloat(s.opacity) < 0.1 || s.contentVisibility === 'hidden') return false;
-        if (parseFloat(s.fontSize) < 6) return false;
-        // Clipped away to nothing: the "for screen readers only" trick.
-        if ((s.clip && s.clip.indexOf('rect(0') === 0) || /circle\\(0/.test(s.clipPath || '')) return false;
-        var inset = /inset\\((\\d+)%/.exec(s.clipPath || '');
-        if (inset && +inset[1] >= 50) return false;
-        // Faded out by a filter, or its text pushed far off to the side.
-        var faded = /opacity\\(([\\d.]+)(%?)\\)/.exec(s.filter || '');
-        if (faded && +faded[1] / (faded[2] ? 100 : 1) < 0.1) return false;
-        if (parseFloat(s.textIndent) < -500) return false;
-        var r = el.getBoundingClientRect();
-        if ((r.width < 2 || r.height < 2) && s.overflow !== 'visible') return false;
-        if (r.width < 1 && r.height < 1) return false;
-        // Pushed off the page to the left or the top, where nobody scrolls.
-        var x = r.right + window.scrollX, y = r.bottom + window.scrollY;
-        if (x < 0 || y < 0 || r.left + window.scrollX > width + 50) return false;
-        return true;
+      var styleCache = new WeakMap();
+      function styleOf(el) {
+        var s = styleCache.get(el);
+        if (s === undefined) { s = getComputedStyle(el); styleCache.set(el, s); }
+        return s;
       }
 
-      function prose(el) {
-        var paragraphs = el.querySelectorAll('p');
-        if (paragraphs.length < 2) return 0;
-        var letters = 0;
-        for (var i = 0; i < paragraphs.length; i++) letters += (paragraphs[i].textContent || '').length;
-        if (letters < 400) return 0;
-        return letters / (1 + el.querySelectorAll('a').length * 14);
+      var shownCache = new WeakMap();
+      function shown(el) {
+        var cached = shownCache.get(el);
+        if (cached !== undefined) return cached;
+        var ok = true;
+        if (el.hidden || el.getAttribute('aria-hidden') === 'true' || el.inert) {
+          ok = false;
+        } else {
+          var s = styleOf(el);
+          if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' ||
+              parseFloat(s.opacity) < 0.1 || s.contentVisibility === 'hidden' ||
+              parseFloat(s.fontSize) < 6 ||
+              (s.clip && s.clip.indexOf('rect(0') === 0) || /circle\\(0/.test(s.clipPath || '')) {
+            ok = false;
+          } else {
+            var inset = /inset\\((\\d+)%/.exec(s.clipPath || '');
+            if (inset && +inset[1] >= 50) {
+              ok = false;
+            } else {
+              var faded = /opacity\\(([\\d.]+)(%?)\\)/.exec(s.filter || '');
+              if ((faded && +faded[1] / (faded[2] ? 100 : 1) < 0.1) || parseFloat(s.textIndent) < -500) {
+                ok = false;
+              } else {
+                var r = el.getBoundingClientRect();
+                if (((r.width < 2 || r.height < 2) && s.overflow !== 'visible') || (r.width < 1 && r.height < 1)) {
+                  ok = false;
+                } else {
+                  var x = r.right + window.scrollX, y = r.bottom + window.scrollY;
+                  if (x < 0 || y < 0 || r.left + window.scrollX > width + 50) ok = false;
+                }
+              }
+            }
+          }
+        }
+        shownCache.set(el, ok);
+        return ok;
       }
+
+      var chainShownCache = new WeakMap();
+      function chainShown(el) {
+        if (!el || el.nodeType !== 1) return true;
+        var cached = chainShownCache.get(el);
+        if (cached !== undefined) return cached;
+        var ok = shown(el) && chainShown(el.parentElement);
+        chainShownCache.set(el, ok);
+        return ok;
+      }
+
       function article() {
         var candidates = document.querySelectorAll('article, main, [role="main"], .post, .entry, .article, .content, #content, div, section');
+        var count = Math.min(candidates.length, 5000);
+        if (count === 0) return null;
+        var stats = new Map();
+        for (var i = 0; i < count; i++) stats.set(candidates[i], { p: 0, letters: 0, a: 0 });
+        var ps = document.querySelectorAll('p');
+        for (var i = 0; i < ps.length; i++) {
+          var len = (ps[i].textContent || '').length;
+          for (var up = ps[i].parentElement; up; up = up.parentElement) {
+            var st = stats.get(up);
+            if (st) { st.p++; st.letters += len; }
+          }
+        }
+        var as = document.querySelectorAll('a');
+        for (var i = 0; i < as.length; i++) {
+          for (var up = as[i].parentElement; up; up = up.parentElement) {
+            var st = stats.get(up);
+            if (st) st.a++;
+          }
+        }
         var top = null, mark = 0;
-        for (var i = 0; i < candidates.length && i < 5000; i++) {
-          var score = prose(candidates[i]);
+        for (var i = 0; i < count; i++) {
+          var st = stats.get(candidates[i]);
+          if (st.p < 2 || st.letters < 400) continue;
+          var score = st.letters / (1 + st.a * 14);
           if (score > mark) { mark = score; top = candidates[i]; }
         }
         return top;
@@ -320,11 +371,11 @@ enum AIPage {
       // `behind`: the colour behind this node, or null where a picture is
       // (text over an image can't be judged by colours alone).
       // `alpha`: how opaque it is through all its parents together.
-      function walk(node, behind, alpha) {
+      function walk(node, behind, alpha, parentStyle) {
         if (seen++ > limit) return;
         if (node.nodeType === 3) {
           var t = node.nodeValue.replace(/\\s+/g, ' ');
-          var ps = getComputedStyle(node.parentElement);
+          var ps = parentStyle || styleOf(node.parentElement);
           var fill = rgb(ps.webkitTextFillColor);
           if (t.trim() && !unreadable(ps.color, behind) && !(fill && fill.a < 0.3)) out.push(t);
           return;
@@ -333,14 +384,14 @@ enum AIPage {
         if (node.tagName === 'BR') { out.push('\\n'); return; }
         if (node !== root && node.matches && node.matches(clutter)) return;
         if (!shown(node)) return;
-        var s = getComputedStyle(node);
+        var s = styleOf(node);
         if (s.backgroundImage && s.backgroundImage !== 'none') behind = null;
         else { var bg = rgb(s.backgroundColor); if (bg && bg.a > 0.5 && behind !== null) behind = bg; }
         var block = !/^inline/.test(s.display);
         if (block) out.push('\\n');
         alpha = alpha * (parseFloat(s.opacity) || 0);
         if (alpha < 0.1) return;
-        for (var c = node.firstChild; c; c = c.nextSibling) walk(c, behind, alpha);
+        for (var c = node.firstChild; c; c = c.nextSibling) walk(c, behind, alpha, s);
         if (block) out.push('\\n');
       }
 
@@ -350,7 +401,7 @@ enum AIPage {
       // parents' that is painted, or white as a page is.
       var ground = { r: 255, g: 255, b: 255, a: 1 };
       for (var up = root; up && up.nodeType === 1; up = up.parentElement) {
-        var painted = rgb(getComputedStyle(up).backgroundColor);
+        var painted = rgb(styleOf(up).backgroundColor);
         if (painted && painted.a > 0.5) { ground = painted; break; }
       }
       // Every visible link on the page, the article's or not, for the check
@@ -358,12 +409,10 @@ enum AIPage {
       for (var l = 0; l < document.links.length && links.length < 400; l++) {
         var a = document.links[l];
         if (!/^https?:/.test(a.href)) continue;
-        var visible = true;
-        for (var up = a; up && up.nodeType === 1 && visible; up = up.parentElement) visible = shown(up);
-        if (visible) links.push(a.href);
+        if (chainShown(a)) links.push(a.href);
       }
       var heading = document.querySelector('h1');
-      walk(root, ground, 1);
+      walk(root, ground, 1, null);
       var text = out.join('').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
       return { title: document.title || (heading && heading.textContent.trim()) || '', text: text, links: links };
     })();

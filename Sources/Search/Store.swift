@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import WebKit
 
@@ -52,9 +53,18 @@ enum Store {
     /// A test run gets a store of its own, under a fixed name so it persists
     /// between probes the way the real one does. Wiping the test store is
     /// then as safe as wiping its folder.
+    private static let websitesLock = NSLock()
+    nonisolated(unsafe) private static var cachedWebsites: (id: UUID, store: WKWebsiteDataStore)?
+
     static var websites: WKWebsiteDataStore {
         guard testing, !ownContainer else { return .default() }
-        return WKWebsiteDataStore(forIdentifier: probeStore(1))
+        let id = probeStore(1)
+        websitesLock.lock()
+        defer { websitesLock.unlock() }
+        if let cached = cachedWebsites, cached.id == id { return cached.store }
+        let store = WKWebsiteDataStore(forIdentifier: id)
+        cachedWebsites = (id, store)
+        return store
     }
 
     /// Settings › Privacy › Prevent cross-site tracking, turned off. WebKit's
@@ -188,12 +198,24 @@ enum Store {
     /// the ones fresh.sh wipes; a named world puts a hash of its name (FNV-1a,
     /// 32 bits) in place of the second and third groups of zeros, so each
     /// keeps its own from one run to the next.
-    static func probeStore(_ kind: UInt32) -> UUID {
+    private static let worldHash: UInt32 = {
         var hash: UInt32 = 0
         if let world, world != "test" {
             hash = 2_166_136_261
             for byte in world.utf8 { hash = (hash ^ UInt32(byte)) &* 16_777_619 }
         }
+        return hash
+    }()
+
+    private static let probeStore1: UUID = {
+        let hash = worldHash
+        let text = String(format: "5E4C%04X-%04X-4000-8000-%012X", hash >> 16, hash & 0xFFFF, UInt32(1))
+        return UUID(uuidString: text)!
+    }()
+
+    static func probeStore(_ kind: UInt32) -> UUID {
+        if kind == 1 { return probeStore1 }
+        let hash = worldHash
         let text = String(format: "5E4C%04X-%04X-4000-8000-%012X", hash >> 16, hash & 0xFFFF, kind)
         return UUID(uuidString: text)!
     }
@@ -305,46 +327,81 @@ enum Backups {
 
     static var folder: URL { Store.folder.appendingPathComponent("Backups", isDirectory: true) }
 
+    private static let storeFolderPath: String = Store.folder.standardizedFileURL.path
+    private static let backupsFolderPath: String = Store.folder.standardizedFileURL.path + "/Backups"
     private static let lock = NSLock()
+    private static let queue = DispatchQueue(label: "search.backups", qos: .userInitiated)
+    private static let latestLock = NSLock()
+    nonisolated(unsafe) private static var latestSeq: [String: Int] = [:]
+    nonisolated(unsafe) private static var seqCounter = 0
+    nonisolated(unsafe) private static var cachedDay: (string: String, start: TimeInterval, end: TimeInterval)?
 
-    /// `file` is about to be replaced by `data`: the copies it calls for,
-    /// made. Only for a file of the store's folder that Backups keeps.
+    private static func inStoreFolder(_ file: URL) -> Bool {
+        let path = file.path
+        if path.hasPrefix(storeFolderPath) {
+            let rest = path.dropFirst(storeFolderPath.count)
+            if rest.first == "/" {
+                let tail = rest.dropFirst()
+                if !tail.contains("/"), tail != ".", tail != ".." { return true }
+            }
+        }
+        return file.deletingLastPathComponent().standardizedFileURL.path == storeFolderPath
+    }
+
+    static func drain() {
+        queue.sync {}
+    }
+
     static func before(replacing file: URL, with size: Int) {
         let name = file.lastPathComponent
-        guard keeps(name), file.deletingLastPathComponent().standardizedFileURL == Store.folder.standardizedFileURL,
-              let old = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int
-        else { return }
+        guard keeps(name), inStoreFolder(file) else { return }
+        var st = stat()
+        guard stat(file.path, &st) == 0 else { return }
+        let old = Int(st.st_size)
         lock.lock()
         defer { lock.unlock() }
-        let files = FileManager.default
-        let day = folder.appendingPathComponent(today(), isDirectory: true)
-        let copy = day.appendingPathComponent(name)
-        if !files.fileExists(atPath: copy.path) {
-            let fresh = !files.fileExists(atPath: day.path)
-            try? files.createDirectory(at: day, withIntermediateDirectories: true)
-            keep(file, as: copy)
+        let dayName = todayLocked()
+        let dayPath = backupsFolderPath + "/" + dayName
+        let copyPath = dayPath + "/" + name
+        if access(copyPath, F_OK) != 0 {
+            let fresh = access(dayPath, F_OK) != 0
+            try? FileManager.default.createDirectory(atPath: dayPath, withIntermediateDirectories: true)
+            keep(file, as: URL(fileURLWithPath: copyPath))
             if fresh { prune() }
         }
         if old > 1024, size * 4 < old {
             let shrunk = folder.appendingPathComponent("shrunk", isDirectory: true)
-            try? files.createDirectory(at: shrunk, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: shrunk, withIntermediateDirectories: true)
             keep(file, as: shrunk.appendingPathComponent("\(stem(name)).\(stamp()).json"))
             trim(shrunk)
         }
     }
 
-    /// `file` was just written with `data`: the same bytes kept in
-    /// Backups/latest, what a file that stops reading goes back to first.
-    /// A file written once (pins.json, as a rule, the day the pins came)
-    /// otherwise has no copy of what it holds anywhere but itself.
     static func wrote(_ file: URL, _ data: Data) {
         let name = file.lastPathComponent
-        guard keeps(name), file.deletingLastPathComponent().standardizedFileURL == Store.folder.standardizedFileURL else { return }
-        let latest = folder.appendingPathComponent("latest", isDirectory: true)
-        lock.lock()
-        defer { lock.unlock() }
-        try? FileManager.default.createDirectory(at: latest, withIntermediateDirectories: true)
-        try? data.write(to: latest.appendingPathComponent(name), options: .atomic)
+        guard keeps(name), inStoreFolder(file) else { return }
+        latestLock.lock()
+        seqCounter += 1
+        let seq = seqCounter
+        latestSeq[name] = seq
+        latestLock.unlock()
+        queue.async {
+            latestLock.lock()
+            let current = latestSeq[name] == seq
+            latestLock.unlock()
+            guard current else { return }
+            let latestPath = backupsFolderPath + "/latest"
+            let targetPath = latestPath + "/" + name
+            let tempPath = latestPath + "/." + name + ".\(seq).tmp"
+            lock.lock()
+            defer { lock.unlock() }
+            if access(latestPath, F_OK) != 0 {
+                try? FileManager.default.createDirectory(atPath: latestPath, withIntermediateDirectories: true)
+            }
+            if Disk.writeAll(data, toPath: tempPath) {
+                if rename(tempPath, targetPath) != 0 { unlink(tempPath) }
+            }
+        }
     }
 
     /// A space's session file, its space deleted: moved here, or for good.
@@ -371,6 +428,7 @@ enum Backups {
     /// Everything kept, gone: history cleared, or signed out of everything.
     /// What is being written as this runs lands in the folder made again.
     static func wipe() {
+        drain()
         lock.lock()
         defer { lock.unlock() }
         try? FileManager.default.removeItem(at: folder)
@@ -386,6 +444,7 @@ enum Backups {
     /// cutoff's day onward, and latest/ and shrunk/, which may hold rows of
     /// any time since. Older days stay, with what they held before.
     static func wipe(since cutoff: Date, calendar: Calendar = .current) {
+        drain()
         lock.lock()
         defer { lock.unlock() }
         let files = FileManager.default
@@ -448,6 +507,7 @@ enum Backups {
     /// the files every profile shares (they list its spaces, pins and
     /// windows), wherever they are kept.
     static func forget(spaces: [UUID]) {
+        drain()
         lock.lock()
         defer { lock.unlock() }
         let ids = spaces.map(\.uuidString)
@@ -478,6 +538,7 @@ enum Backups {
     /// Every kept copy of a file, newest first: the ones kept before it
     /// shrank, then by day.
     static func copies(of name: String) -> [URL] {
+        drain()
         let files = FileManager.default
         let shrunk = (try? files.contentsOfDirectory(at: folder.appendingPathComponent("shrunk"), includingPropertiesForKeys: nil)) ?? []
         let prefix = stem(name) + "."
@@ -544,6 +605,18 @@ enum Backups {
     /// Milliseconds: two copies of one file in a second each keep a name.
     private static func stamp() -> String { String(Int(Date().timeIntervalSince1970 * 1000)) }
 
+    private static func todayLocked() -> String {
+        let now = Date().timeIntervalSinceReferenceDate
+        if let cached = cachedDay, now >= cached.start, now < cached.end { return cached.string }
+        let date = Date(timeIntervalSinceReferenceDate: now)
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: date)
+        let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
+        let formatted = day(of: date, calendar: calendar)
+        cachedDay = (formatted, start.timeIntervalSinceReferenceDate, end.timeIntervalSinceReferenceDate)
+        return formatted
+    }
+
     private static func today() -> String { day(of: Date()) }
 
     /// A day folder's name: 2026-11-30.
@@ -592,70 +665,155 @@ extension Store {
 /// one serial queue, and a write that a newer one of the same file has
 /// overtaken is dropped, including when the newer one was written at once
 /// on the way out.
+struct FileStamp: Equatable, Sendable {
+    let dev: dev_t
+    let ino: ino_t
+    let size: off_t
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let ctimeSec: Int
+    let ctimeNsec: Int
+
+    static func of(_ path: String) -> FileStamp? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return FileStamp(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            ctimeSec: st.st_ctimespec.tv_sec,
+            ctimeNsec: st.st_ctimespec.tv_nsec
+        )
+    }
+}
+
 enum Disk {
-    private static let queue = DispatchQueue(label: "search.disk", qos: .utility)
-    private static let lock = NSLock()
-    /// The newest write asked for, by file.
-    nonisolated(unsafe) private static var newest: [URL: Int] = [:]
+    private final class Lane: @unchecked Sendable {
+        let queue: DispatchQueue
+        let lock = NSLock()
+        init(label: String) {
+            self.queue = DispatchQueue(label: label, qos: .utility)
+        }
+    }
+
+    private static let stateLock = NSLock()
+    private static let group = DispatchGroup()
+    nonisolated(unsafe) private static var lanes: [String: Lane] = [:]
+    nonisolated(unsafe) private static var newest: [String: Int] = [:]
     nonisolated(unsafe) private static var count = 0
 
-    /// `encode` runs where the write does. `now` writes on the calling
-    /// thread: quitting doesn't wait for a queue.
+    private static func key(for file: URL) -> String {
+        let path = file.path
+        if !path.isEmpty, !path.contains("/."), !path.hasSuffix("/") { return path }
+        return file.standardizedFileURL.path
+    }
+
+    private static func lane(for fileKey: String, name: String) -> Lane {
+        if let existing = lanes[fileKey] { return existing }
+        let created = Lane(label: "search.disk.\(name)")
+        lanes[fileKey] = created
+        return created
+    }
+
+    static func writeAll(_ data: Data, toPath path: String) -> Bool {
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var remaining = raw.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written <= 0 {
+                    if written < 0, errno == EINTR { continue }
+                    return false
+                }
+                offset += written
+                remaining -= written
+            }
+            return true
+        }
+    }
+
     static func write(_ file: URL, now: Bool = false, _ encode: @escaping @Sendable () -> Data?) {
-        lock.lock()
+        let fileKey = key(for: file)
+        let name = file.lastPathComponent
+        stateLock.lock()
         count += 1
         let turn = count
-        newest[file] = turn
-        lock.unlock()
-        // Overtaken: something newer of this file was asked for since.
+        newest[fileKey] = turn
+        let lane = lane(for: fileKey, name: name)
+        stateLock.unlock()
         let current: @Sendable () -> Bool = {
-            lock.lock()
-            defer { lock.unlock() }
-            return newest[file] == turn
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return newest[fileKey] == turn
         }
         let put: @Sendable () -> Void = {
             guard current(), let data = encode() else { return }
-            // Written beside it with no lock held, and only put in its place
-            // under the lock: held for the whole write, a write at once on the
-            // main thread waited for whatever was being written in the
-            // background — the whole history, say.
-            let folder = file.deletingLastPathComponent()
-            let aside = folder.appendingPathComponent(".\(file.lastPathComponent).\(turn).writing")
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            guard (try? data.write(to: aside)) != nil else { return }
-            // What it replaces, kept first (idea 1458).
+            let folderPath = (fileKey as NSString).deletingLastPathComponent
+            let asidePath = folderPath + "/." + name + ".\(turn).writing"
+            if access(folderPath, F_OK) != 0 {
+                try? FileManager.default.createDirectory(atPath: folderPath, withIntermediateDirectories: true)
+            }
+            if !writeAll(data, toPath: asidePath) {
+                try? FileManager.default.createDirectory(atPath: folderPath, withIntermediateDirectories: true)
+                guard writeAll(data, toPath: asidePath) else { return }
+            }
             Backups.before(replacing: file, with: data.count)
-            lock.lock()
-            defer { lock.unlock() }
-            if newest[file] == turn, rename(aside.path, file.path) == 0 {
-                // Under the lock, so the latest copy is the newest write's;
-                // only the few small files Backups keeps.
+            lane.lock.lock()
+            let isNewest: Bool = {
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                return newest[fileKey] == turn
+            }()
+            if isNewest, rename(asidePath, fileKey) == 0 {
                 Backups.wrote(file, data)
+                lane.lock.unlock()
                 return
             }
-            try? FileManager.default.removeItem(at: aside)
+            lane.lock.unlock()
+            unlink(asidePath)
         }
-        if now { put() } else { queue.async(execute: put) }
+        if now {
+            put()
+        } else {
+            group.enter()
+            lane.queue.async {
+                put()
+                group.leave()
+            }
+        }
     }
 
-    /// The file gone, after any write of it already asked for — and none
-    /// asked for before this lands it again.
     static func remove(_ file: URL) {
-        lock.lock()
+        let fileKey = key(for: file)
+        let name = file.lastPathComponent
+        stateLock.lock()
         count += 1
         let turn = count
-        newest[file] = turn
-        lock.unlock()
-        queue.async {
-            lock.lock()
-            defer { lock.unlock() }
-            guard newest[file] == turn else { return }
-            try? FileManager.default.removeItem(at: file)
+        newest[fileKey] = turn
+        let lane = lane(for: fileKey, name: name)
+        stateLock.unlock()
+        group.enter()
+        lane.queue.async {
+            lane.lock.lock()
+            let isNewest: Bool = {
+                stateLock.lock()
+                defer { stateLock.unlock() }
+                return newest[fileKey] == turn
+            }()
+            if isNewest { unlink(fileKey) }
+            lane.lock.unlock()
+            group.leave()
         }
     }
 
-    /// Everything asked for so far, written — for the way out.
     static func drain() {
-        queue.sync {}
+        group.wait()
+        Backups.drain()
     }
 }

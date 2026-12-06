@@ -107,6 +107,36 @@ final class Dusk: ObservableObject {
         return seen[host] != false
     }
 
+    struct ArmState: Hashable {
+        let host: String
+        let mode: String
+        let filter: Bool
+        let choice: Bool?
+        let known: Bool?
+    }
+
+    private var scriptCache: [ArmState: WKUserScript] = [:]
+    private var scriptCacheOrder: [ArmState] = []
+
+    func armState(for host: String?) -> ArmState? {
+        guard let host, wanted(host) else { return nil }
+        let mode = Store.settings.string(forKey: "dusk.mode") ?? "colours"
+        return ArmState(host: host, mode: mode, filter: Dusk.filters(host), choice: sites[host], known: seen[host])
+    }
+
+    func userScript(for state: ArmState) -> WKUserScript {
+        if let cached = scriptCache[state] { return cached }
+        let source = Dusk.page(config(for: state.host, mode: state.mode, choice: state.choice, known: state.known))
+        let script = WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+        if scriptCacheOrder.count >= 64 {
+            let evicted = scriptCacheOrder.removeFirst()
+            scriptCache.removeValue(forKey: evicted)
+        }
+        scriptCache[state] = script
+        scriptCacheOrder.append(state)
+        return script
+    }
+
     /// For each new document on `host`, or nil. `light`: what the page up
     /// now was just seen to be, for a private tab, which keeps nothing.
     func script(for host: String?, light: Bool = false) -> String? {
@@ -126,17 +156,17 @@ final class Dusk: ObservableObject {
         on ? Dusk.page(config(for: host, chosen: true)) : "window.__officeDusk && window.__officeDusk.force(false)"
     }
 
-    /// Only the one site's answers, never the list of every site switched
-    /// or measured: a page is told what it needs about itself.
     private func config(for host: String, light: Bool = false, chosen: Bool? = nil) -> String {
-        // "filter" keeps a page to the filter even where the browser can do
-        // colours: for comparing the two, set by hand.
         let mode = Store.settings.string(forKey: "dusk.mode") ?? "colours"
         let known: Bool? = light ? false : seen[host]
+        return config(for: host, mode: mode, choice: chosen ?? sites[host], known: known)
+    }
+
+    private func config(for host: String, mode: String, choice: Bool?, known: Bool?) -> String {
         let config: [String: Any] = ["on": true, "host": host, "mode": mode, "filter": Dusk.filters(host),
-                                     "choice": (chosen ?? sites[host]).map { $0 as Any } ?? NSNull(),
+                                     "choice": choice.map { $0 as Any } ?? NSNull(),
                                      "known": known.map { $0 as Any } ?? NSNull()]
-        guard let data = try? JSONSerialization.data(withJSONObject: config),
+        guard let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else { return "{\"on\":false}" }
         return json
     }
@@ -155,6 +185,11 @@ final class Dusk: ObservableObject {
     /// page to find out, so a dark page, or one already dark by itself, gets
     /// no script, observer or sheet at all. Nil when there is no picture to
     /// be had.
+    nonisolated private static let srgbLinear: [Double] = (0...255).map { c in
+        let v = Double(c) / 255
+        return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+    }
+
     static func look(at web: WKWebView, _ answer: @escaping (Bool?) -> Void) {
         let config = WKSnapshotConfiguration()
         config.snapshotWidth = 48
@@ -171,13 +206,10 @@ final class Dusk: ObservableObject {
                 return true
             }
             guard drawn, w * h > 0 else { return answer(nil) }
-            func linear(_ c: UInt8) -> Double {
-                let v = Double(c) / 255
-                return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
-            }
+            let lut = Self.srgbLinear
             var lit = 0
             for i in stride(from: 0, to: pixels.count, by: 4)
-            where 0.2126 * linear(pixels[i]) + 0.7152 * linear(pixels[i + 1]) + 0.0722 * linear(pixels[i + 2]) > 0.35 {
+            where 0.2126 * lut[Int(pixels[i])] + 0.7152 * lut[Int(pixels[i + 1])] + 0.0722 * lut[Int(pixels[i + 2])] > 0.35 {
                 lit += 1
             }
             answer(lit * 2 < w * h)
@@ -387,13 +419,17 @@ final class Dusk: ObservableObject {
       };
       var measureOwn = function () {
         var dark = sample();
-        if (fellThrough || !filtering) {
+        if (filtering && fellThrough) {
           sheet.disabled = true;
           dark = sample();
           var top = getComputedStyle(root).backgroundColor;
           var body = doc.body ? getComputedStyle(doc.body).backgroundColor : '';
           ground = opaque(top) ? top : (body && opaque(body) ? body : '#fff');
           sheet.disabled = false;
+        } else if (!filtering) {
+          var top = getComputedStyle(root).backgroundColor;
+          var body = doc.body ? getComputedStyle(doc.body).backgroundColor : '';
+          ground = opaque(top) ? top : (body && opaque(body) ? body : '#fff');
         }
         native = dark;
       };

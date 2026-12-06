@@ -15,15 +15,16 @@ enum DeveloperPerformanceGrouping: String, CaseIterable, Identifiable {
     /// Chrome's name for what has no URL or frame.
     static let unattributed = "[unattributed]"
 
+    private static let genericSLDs: Set<String> = ["co", "com", "org", "net", "gov", "ac", "edu", "ne", "or"]
+
     /// The site a host belongs to: "example.com" for "cdn.example.com",
     /// "example.co.uk" for "www.example.co.uk"; an address or a one-label
     /// host as it is.
     static func domain(of host: String) -> String {
-        let labels = host.split(separator: ".").map(String.init)
+        let labels = host.split(separator: ".")
         guard labels.count > 2, !labels.allSatisfy({ Int($0) != nil }) else { return host }
-        let second = labels[labels.count - 2]
-        let generic: Set<String> = ["co", "com", "org", "net", "gov", "ac", "edu", "ne", "or"]
-        let keep = labels[labels.count - 1].count == 2 && generic.contains(second) ? 3 : 2
+        let second = String(labels[labels.count - 2])
+        let keep = labels[labels.count - 1].count == 2 && genericSLDs.contains(second) ? 3 : 2
         return labels.suffix(keep).joined(separator: ".")
     }
 }
@@ -120,25 +121,32 @@ extension DeveloperPerformanceProfile {
         case .category:
             return events.map(\.category.rawValue)
         case .frame:
-            var inherited = Array(repeating: String?.none, count: events.count)
             for event in events {
-                let own = event.data["frame"].flatMap { $0.isEmpty ? nil : $0 }
-                let above = event.parent.flatMap { inherited[$0] }
-                inherited[event.id] = own ?? above
-                if let value = inherited[event.id] { keys[event.id] = value }
+                if let own = event.data["frame"], !own.isEmpty {
+                    keys[event.id] = own
+                } else if let parent = event.parent, keys.indices.contains(parent) {
+                    keys[event.id] = keys[parent]
+                }
             }
             return keys
         case .domain, .subdomain, .url:
-            var inherited = Array(repeating: String?.none, count: events.count)
+            var cache: [String: String] = [:]
             for event in events {
-                let above = event.parent.flatMap { inherited[$0] }
-                inherited[event.id] = Self.address(of: event) ?? above
-                guard let address = inherited[event.id] else { continue }
-                let host = URL(string: address)?.host
-                switch grouping {
-                case .url: keys[event.id] = address
-                case .subdomain: keys[event.id] = host ?? address
-                default: keys[event.id] = host.map(DeveloperPerformanceGrouping.domain(of:)) ?? address
+                if let address = Self.address(of: event) {
+                    if let cached = cache[address] {
+                        keys[event.id] = cached
+                    } else {
+                        let value: String
+                        switch grouping {
+                        case .url: value = address
+                        case .subdomain: value = URL(string: address)?.host ?? address
+                        default: value = URL(string: address)?.host.map(DeveloperPerformanceGrouping.domain(of:)) ?? address
+                        }
+                        cache[address] = value
+                        keys[event.id] = value
+                    }
+                } else if let parent = event.parent, keys.indices.contains(parent) {
+                    keys[event.id] = keys[parent]
                 }
             }
             return keys

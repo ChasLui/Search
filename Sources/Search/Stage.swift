@@ -1494,6 +1494,27 @@ enum PageUnder {
     /// hit test through the band ends at SwiftUI's own view, which answers
     /// for everything drawn in it rather than for a page lying lower.
     @MainActor static func web(in window: NSWindow, at point: NSPoint) -> WKWebView? {
+        if let browser = Browsers.browser(for: window),
+           !browser.peekInFront, !browser.sidePanelShown, browser.assisting == nil {
+            func isVisible(_ view: WKWebView) -> Bool {
+                guard view.window === window, view.convert(view.bounds, to: nil).contains(point) else { return false }
+                var cur: NSView? = view
+                while let v = cur {
+                    if v.isHidden || v.alphaValue <= 0.01 { return false }
+                    cur = v.superview
+                }
+                return true
+            }
+            if let pair = browser.activeSplit {
+                var found: WKWebView?
+                for id in pair.tabs {
+                    if let web = browser.tab(for: id)?.built, isVisible(web) { found = web }
+                }
+                return found
+            }
+            if let web = browser.active?.built, isVisible(web) { return web }
+            return nil
+        }
         guard let root = window.contentView?.superview ?? window.contentView else { return nil }
         var found: WKWebView?
         func walk(_ view: NSView) {

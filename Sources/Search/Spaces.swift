@@ -118,89 +118,122 @@ enum Spaces {
     ]
 
     private static var file: URL { Store.file("spaces.json") }
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var savedCache: (path: String, stamp: FileStamp, value: [Space])?
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
 
-    /// Every space of every profile, in the order the user arranged them —
-    /// made on the spot if there is no list yet. The first space is the
-    /// profile's home, not necessarily the leftmost one: it can be moved.
-    static func read() -> [Space] {
-        let saved = saved()
-        guard !saved.isEmpty else { return [Space.first()] }
+    private static func normalized(_ saved: [Space], profiles: [Profile]) -> (spaces: [Space], keepsOrder: Bool) {
+        guard !saved.isEmpty else { return ([Space.first()], false) }
         var foundHome = false
-        var spaces = saved.compactMap { space -> Space? in
-            var space = space
+        var spaces: [Space] = []
+        spaces.reserveCapacity(saved.count)
+        for var space in saved {
             if space.isFirst {
-                // Keep the old reader's repair of a damaged list, without
-                // moving the first home entry away from its chosen place.
-                guard !foundHome else { return nil }
+                guard !foundHome else { continue }
                 foundHome = true
                 space.profile = nil
             }
-            return space
+            spaces.append(space)
         }
-        // The first space is the store and session there were before
-        // spaces. A file without it still has to leave that home reachable,
-        // once the profile's other spaces are restored — unless it was
-        // deleted, and Personal's home is another space of the list now.
-        let home = home(of: Profile.personalID)
-        if !spaces.contains(where: \.isFirst), home == Space.firstID || !spaces.contains(where: { $0.id == home }) {
+        var homeMap: [UUID: UUID] = [:]
+        homeMap.reserveCapacity(profiles.count)
+        for profile in profiles {
+            if homeMap[profile.id] == nil { homeMap[profile.id] = profile.home }
+        }
+        let personalHome = homeMap[Profile.personalID] ?? Space.firstID
+        if !foundHome, personalHome == Space.firstID || !spaces.contains(where: { $0.id == personalHome }) {
             spaces.insert(Space.first(), at: 0)
         }
-        if keepsOrder(in: saved) { return spaces }
-        return spaces.filter(\.isFirst) + spaces.filter { !$0.isFirst }
+        let keeps = keepsOrder(in: saved, homeMap: homeMap)
+        if keeps { return (spaces, true) }
+        return (spaces.filter(\.isFirst) + spaces.filter { !$0.isFirst }, false)
     }
 
-    /// One profile's spaces in their saved order: what a window of that
-    /// profile shows, and all it shows.
+    static func read() -> [Space] {
+        let saved = saved()
+        guard !saved.isEmpty else { return [Space.first()] }
+        return normalized(saved, profiles: Profiles.read()).spaces
+    }
+
     static func read(profile: UUID) -> [Space] {
         let saved = saved()
-        let mine = read().filter { $0.profileID == profile }
-        guard !keepsOrder(in: saved) else { return mine }
-        let home = home(of: profile, or: mine.first?.id)
+        let profiles = Profiles.read()
+        let (all, keeps) = normalized(saved, profiles: profiles)
+        let mine = all.filter { $0.profileID == profile }
+        guard !keeps else { return mine }
+        let home = profiles.first { $0.id == profile }?.home
+            ?? (profile == Profile.personalID ? Space.firstID : mine.first?.id ?? Space.firstID)
         return mine.filter { $0.id == home } + mine.filter { $0.id != home }
     }
 
-    /// spaces.json as it is. One that is there but doesn't read is not no
-    /// spaces (idea 1458): read as none, every space but the first was gone
-    /// from every window, the next write of the list made that so for
-    /// good, and sync carried it to every device. It is set aside and the
-    /// newest copy kept that reads (Backups) put back in its place.
     private static func saved() -> [Space] {
-        guard let data = try? Data(contentsOf: file) else { return [] }
-        if let list = try? JSONDecoder().decode([Space].self, from: data) { return list }
-        let kept = Store.recover(file) { (try? JSONDecoder().decode([Space].self, from: $0)) != nil }
-        return kept.flatMap { try? JSONDecoder().decode([Space].self, from: $0) } ?? []
+        let url = file
+        let path = url.path
+        guard let stamp = FileStamp.of(path) else {
+            cacheLock.lock()
+            if savedCache?.path == path { savedCache = nil }
+            cacheLock.unlock()
+            return []
+        }
+        cacheLock.lock()
+        if let cached = savedCache, cached.path == path, cached.stamp == stamp {
+            let value = cached.value
+            cacheLock.unlock()
+            return value
+        }
+        cacheLock.unlock()
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let list: [Space]
+        if let decoded = try? decoder.decode([Space].self, from: data) {
+            list = decoded
+        } else {
+            let kept = Store.recover(url) { (try? decoder.decode([Space].self, from: $0)) != nil }
+            list = kept.flatMap { try? decoder.decode([Space].self, from: $0) } ?? []
+        }
+        if let currentStamp = FileStamp.of(path) {
+            cacheLock.lock()
+            savedCache = (path, currentStamp, list)
+            cacheLock.unlock()
+        }
+        return list
     }
 
-    /// Whether a spaces.json carries the user's order. A move made now marks
-    /// it. A move made by an older Search is also recognised: within each
-    /// profile's block, its home away from the front could only have been
-    /// written by that move. Older untouched files still read home first.
-    private static func keepsOrder(in spaces: [Space]) -> Bool {
+    private static func keepsOrder(in spaces: [Space], homeMap: [UUID: UUID]) -> Bool {
         if Store.settings.bool(forKey: "spaces.orderKept") { return true }
-        for profile in Set(spaces.map(\.profileID)) {
-            let block = spaces.filter { $0.profileID == profile }
-            guard let first = block.first else { continue }
-            let home = home(of: profile, or: first.id)
-            if first.id != home { return true }
+        var seenFirst = Set<UUID>()
+        for space in spaces {
+            let profile = space.profileID
+            if seenFirst.insert(profile).inserted {
+                let home = homeMap[profile] ?? (profile == Profile.personalID ? Space.firstID : space.id)
+                if space.id != home { return true }
+            }
         }
         return false
     }
 
-    /// A profile's home as profiles.json has it: for Personal the first
-    /// space, unless that was deleted (see Browser.deleteSpace).
     static func home(of profile: UUID, or other: UUID? = nil) -> UUID {
         Profiles.read().first { $0.id == profile }?.home
             ?? (profile == Profile.personalID ? Space.firstID : other ?? Space.firstID)
     }
 
-    /// The whole list, every profile's spaces.
     static func write(_ spaces: [Space]) {
-        guard let data = try? JSONEncoder().encode(spaces) else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        Backups.before(replacing: file, with: data.count)
-        if (try? data.write(to: file, options: .atomic)) != nil { Backups.wrote(file, data) }
+        guard let data = try? encoder.encode(spaces) else { return }
+        let url = file
+        let folder = url.deletingLastPathComponent()
+        if access(folder.path, F_OK) != 0 {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        Backups.before(replacing: url, with: data.count)
+        if (try? data.write(to: url, options: .atomic)) != nil {
+            if let stamp = FileStamp.of(url.path) {
+                cacheLock.lock()
+                savedCache = (url.path, stamp, spaces)
+                cacheLock.unlock()
+            }
+            Backups.wrote(url, data)
+        }
         MainActor.assumeIsolated { known = Dictionary(spaces.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) }
-        // Every window's list follows (see Browser.init).
         NotificationCenter.default.post(name: changed, object: spaces)
     }
 

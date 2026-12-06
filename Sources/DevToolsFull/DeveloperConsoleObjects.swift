@@ -610,6 +610,8 @@ struct ConsoleTable: Equatable {
     init?(_ object: ConsoleRemoteObject, columns filter: [String]? = nil) {
         guard let preview = object.preview, object.type == "object" else { return nil }
         var columns = [String]()
+        var seenColumns = Set<String>()
+        let filterSet = filter.map(Set.init)
         var hasValue = false
         var rows = [(index: String, cells: [String: ConsoleTableCell])]()
         let sources: [(String, ConsoleObjectPreview.Property?, ConsoleObjectPreview?)] = preview.entries.isEmpty
@@ -620,8 +622,8 @@ struct ConsoleTable: Equatable {
             var cells = [String: ConsoleTableCell]()
             if let nested, nested.type == "object", nested.subtype != "null", !nested.properties.isEmpty || nested.entries.isEmpty {
                 for item in nested.properties {
-                    if filter?.contains(item.name) == false { continue }
-                    if !columns.contains(item.name) { columns.append(item.name) }
+                    if let filterSet, !filterSet.contains(item.name) { continue }
+                    if seenColumns.insert(item.name).inserted { columns.append(item.name) }
                     cells[item.name] = ConsoleTableCell(item)
                 }
             } else if let property {
@@ -633,7 +635,7 @@ struct ConsoleTable: Equatable {
             }
             rows.append((index, cells))
         }
-        if let filter { columns = filter.filter { columns.contains($0) } }
+        if let filter { columns = filter.filter { seenColumns.contains($0) } }
         if hasValue { columns.append("Value") }
         self.columns = columns
         self.rows = rows

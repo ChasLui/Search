@@ -1056,25 +1056,72 @@ enum Browsers {
     }
 
     private static var file: URL { Store.file("windows.json") }
+    private nonisolated static let encoder = JSONEncoder()
+    private nonisolated static let decoder = JSONDecoder()
+    private static var readCache: (path: String, stamp: FileStamp, value: [WindowRecord])?
 
-    /// The windows that are written down, oldest first: popups never come back.
+    private nonisolated static func encodeRecords(_ records: [WindowRecord]) -> Data? {
+        var out: [UInt8] = []
+        var estimatedTabs = 0
+        for rec in records {
+            for shape in rec.rows.values { estimatedTabs += shape.tabs.count }
+        }
+        out.reserveCapacity(max(64, records.count * 128 + estimatedTabs * 128))
+        out.append(0x5B)
+        for (i, rec) in records.enumerated() {
+            if i > 0 { out.append(0x2C) }
+            out.append(0x7B)
+            SessionJSON.appendKey("id", first: true, to: &out)
+            SessionJSON.appendUUID(rec.id, to: &out)
+            if let frame = rec.frame {
+                SessionJSON.appendKey("frame", first: false, to: &out)
+                SessionJSON.appendString(frame, to: &out)
+            }
+            SessionJSON.appendKey("space", first: false, to: &out)
+            SessionJSON.appendUUID(rec.space, to: &out)
+            SessionJSON.appendKey("rows", first: false, to: &out)
+            out.append(0x7B)
+            var firstRow = true
+            for (key, shape) in rec.rows {
+                if !firstRow { out.append(0x2C) }
+                firstRow = false
+                SessionJSON.appendString(key, to: &out)
+                out.append(0x3A)
+                guard SessionJSON.appendShape(shape, to: &out) else { return try? encoder.encode(records) }
+            }
+            out.append(0x7D)
+            if let merge = rec.merge {
+                SessionJSON.appendKey("merge", first: false, to: &out)
+                SessionJSON.appendUUID(merge, to: &out)
+            }
+            if let tucked = rec.tucked {
+                SessionJSON.appendKey("tucked", first: false, to: &out)
+                SessionJSON.appendBool(tucked, to: &out)
+            }
+            if let folded = rec.folded {
+                SessionJSON.appendKey("folded", first: false, to: &out)
+                SessionJSON.appendBool(folded, to: &out)
+            }
+            if let owner = rec.sharedPinOwner {
+                SessionJSON.appendKey("sharedPinOwner", first: false, to: &out)
+                SessionJSON.appendUUID(owner, to: &out)
+            }
+            out.append(0x7D)
+        }
+        out.append(0x5D)
+        return Data(out)
+    }
+
     static var saved: [Browser] { all.filter { $0.regularWindow } }
 
-    /// windows.json: the oldest window's frame and space first, then every
-    /// other window whole.
     static func save(now: Bool = false) {
         guard let primary else { return }
         var records = [record(of: primary, rows: false)]
         records[0].rows = [:]
         for browser in saved.dropFirst() { records.append(record(of: browser, rows: true)) }
-        // Last time's other windows, while they haven't been brought back:
-        // as they were written, not dropped. They come back once the first
-        // window is on screen, and a launch for a small window can end
-        // before one ever is.
         if !restored { records = carried(records, over: read()) }
-        // Frozen before it goes to the Disk queue.
         let snapshot = records
-        Disk.write(file, now: now) { try? JSONEncoder().encode(snapshot) }
+        Disk.write(file, now: now) { Browsers.encodeRecords(snapshot) }
     }
 
     /// The windows open, then last time's that aren't among them: each
@@ -1098,23 +1145,34 @@ enum Browsers {
     private static var saving = false
 
     static func read() -> [WindowRecord] {
-        guard let data = try? Data(contentsOf: file) else { return [] }
-        if let records = try? JSONDecoder().decode([WindowRecord].self, from: data) { return records }
-        // Every other window's tabs are in this file: set aside and the
-        // newest copy that reads brought back (idea 1458), never written
-        // over with none.
-        let kept = Store.recover(file) { (try? JSONDecoder().decode([WindowRecord].self, from: $0)) != nil }
-        return kept.flatMap { try? JSONDecoder().decode([WindowRecord].self, from: $0) } ?? []
+        let url = file
+        let path = url.path
+        guard let stamp = FileStamp.of(path) else {
+            if readCache?.path == path { readCache = nil }
+            return []
+        }
+        if let cached = readCache, cached.path == path, cached.stamp == stamp {
+            return cached.value
+        }
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let records: [WindowRecord]
+        if let decoded = try? decoder.decode([WindowRecord].self, from: data) {
+            records = decoded
+        } else {
+            let kept = Store.recover(url) { (try? decoder.decode([WindowRecord].self, from: $0)) != nil }
+            records = kept.flatMap { try? decoder.decode([WindowRecord].self, from: $0) } ?? []
+        }
+        if let currentStamp = FileStamp.of(path) {
+            readCache = (path, currentStamp, records)
+        }
+        return records
     }
 
-    /// Start with a fresh window (see Session.startFresh): one window, the
-    /// first, where it was; the others' tabs don't come back, and their
-    /// pins are every window's anyway (Pins.swift).
     static func startFresh() {
         let records = read()
         guard records.count > 1 else { return }
         let first = [records[0]]
-        Disk.write(file, now: true) { try? JSONEncoder().encode(first) }
+        Disk.write(file, now: true) { Browsers.encodeRecords(first) }
     }
 
     /// At launch, once the first window is up.

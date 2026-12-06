@@ -41,18 +41,29 @@ final class ExtensionCapture: NSObject, WKScriptMessageHandlerWithReply, Observa
     static func key(_ id: String) -> String { "extensions.capture.\(id)" }
     static func allowed(_ id: String) -> Bool { Store.settings.bool(forKey: key(id)) }
 
+    private static var cachedAllowed: Set<String>?
+
+    private static func loadedAllowed() -> Set<String> {
+        if let cachedAllowed { return cachedAllowed }
+        let prefix = "extensions.capture."
+        var ids = Set<String>()
+        for key in Store.settings.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            let id = String(key.dropFirst(prefix.count))
+            if allowed(id) { ids.insert(id) }
+        }
+        cachedAllowed = ids
+        return ids
+    }
+
     /// The extensions you let record, for Settings › Extensions.
     static var allowedIDs: [String] {
-        Store.settings.dictionaryRepresentation().keys
-            .filter { $0.hasPrefix("extensions.capture.") }
-            .map { String($0.dropFirst("extensions.capture.".count)) }
-            .filter { allowed($0) }
-            .sorted()
+        loadedAllowed().sorted()
     }
 
     /// Taken back: asked again the next time it wants to record.
     static func forget(_ id: String) {
         Store.settings.removeObject(forKey: key(id))
+        if cachedAllowed != nil { cachedAllowed?.remove(id) }
         shared.refused.remove(id)
         shared.objectWillChange.send()
     }
@@ -85,6 +96,7 @@ final class ExtensionCapture: NSObject, WKScriptMessageHandlerWithReply, Observa
             return false
         }
         Store.settings.set(true, forKey: ExtensionCapture.key(id))
+        if ExtensionCapture.cachedAllowed != nil { ExtensionCapture.cachedAllowed?.insert(id) }
         objectWillChange.send()
         return true
     }
@@ -153,10 +165,12 @@ final class ExtensionCapture: NSObject, WKScriptMessageHandlerWithReply, Observa
 
     static func sender(of message: WKScriptMessage) -> (WKWebExtensionContext, WKWebView)? {
         let origin = message.frameInfo.securityOrigin
+        let host = origin.host.lowercased()
         guard message.frameInfo.isMainFrame, let web = message.webView, Browser.extensionScheme(origin.protocol),
               let url = web.url, url.scheme?.lowercased() == origin.protocol.lowercased(),
-              url.host()?.lowercased() == origin.host.lowercased(),
-              let context = Extensions.shared.contexts.values.first(where: { $0.uniqueIdentifier.lowercased() == origin.host.lowercased() }),
+              url.host()?.lowercased() == host,
+              let context = Extensions.shared.contexts[host]
+                  ?? Extensions.shared.contexts.values.first(where: { $0.uniqueIdentifier.lowercased() == host }),
               web.configuration.websiteDataStore.isPersistent
         else { return nil }
         return (context, web)
@@ -388,6 +402,7 @@ final class ExtensionCapture: NSObject, WKScriptMessageHandlerWithReply, Observa
 
     private func changed() {
         var by: [String: Recording] = [:]
+        var pagesByID: [String: [WKWebView]] = [:]
         for (key, entry) in watched {
             // A page gone: WebKit's views let their observers go with them.
             guard let web = entry.web else { watched[key] = nil; continue }
@@ -396,10 +411,12 @@ final class ExtensionCapture: NSObject, WKScriptMessageHandlerWithReply, Observa
             if entry.capturing, !now { giveBack(web) }
             entry.capturing = now
             guard now else { continue }
-            let before = by[entry.id]
+            let id = entry.id
+            pagesByID[id, default: []].append(web)
+            let before = by[id]
             let site = entry.extensionID == nil
-            by[entry.id] = Recording(
-                id: entry.id, name: site ? (web.url.map(SiteCard.site) ?? "A page") : Browser.extensionName(entry.id),
+            by[id] = Recording(
+                id: id, name: site ? (web.url.map(SiteCard.site) ?? "A page") : Browser.extensionName(id),
                 site: site,
                 screen: (before?.screen ?? false) || ExtensionCapture.screen(web),
                 camera: (before?.camera ?? false) || web.cameraCaptureState != .none,
@@ -410,7 +427,7 @@ final class ExtensionCapture: NSObject, WKScriptMessageHandlerWithReply, Observa
         recordings = now
         // The pill, and the mark on each recording tab (RecordingIndicator).
         RecordingIndicator.shared.update(now.map { RecordingLine(id: $0.id, name: $0.name, what: $0.what, dismissible: $0.site) },
-                                         pages: now.flatMap { webViews(of: $0.id) })
+                                         pages: now.flatMap { pagesByID[$0.id] ?? [] })
     }
 
     /// The pages of an extension that are capturing now: for the mark on

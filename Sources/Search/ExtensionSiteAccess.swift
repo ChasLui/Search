@@ -45,20 +45,54 @@ struct SiteAccess: Equatable {
     /// has none, and reads as every site, as before there was a choice.
     static func key(_ id: String) -> String { "extensions.sites.\(id)" }
 
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cache: [String: SiteAccess] = [:]
+
     static func of(_ id: String, in defaults: UserDefaults = Store.settings) -> SiteAccess {
-        guard let kept = defaults.dictionary(forKey: key(id)) else { return SiteAccess() }
-        let mode = (kept["mode"] as? String).flatMap(Mode.init(rawValue:)) ?? .all
-        let hosts = ((kept["hosts"] as? [Any]) ?? []).compactMap { ($0 as? String).flatMap(SiteAccess.host(from:)) }
-        return SiteAccess(mode: mode, hosts: SiteAccess.unique(hosts))
+        if defaults === Store.settings {
+            cacheLock.lock()
+            if let hit = cache[id] {
+                cacheLock.unlock()
+                return hit
+            }
+            cacheLock.unlock()
+        }
+        let result: SiteAccess
+        if let kept = defaults.dictionary(forKey: key(id)) {
+            let mode = (kept["mode"] as? String).flatMap(Mode.init(rawValue:)) ?? .all
+            let hosts = ((kept["hosts"] as? [Any]) ?? []).compactMap { ($0 as? String).flatMap(SiteAccess.host(from:)) }
+            result = SiteAccess(mode: mode, hosts: SiteAccess.unique(hosts))
+        } else {
+            result = SiteAccess()
+        }
+        if defaults === Store.settings {
+            cacheLock.lock()
+            cache[id] = result
+            cacheLock.unlock()
+        }
+        return result
     }
 
     func save(_ id: String, in defaults: UserDefaults = Store.settings) {
-        if self == SiteAccess() { defaults.removeObject(forKey: SiteAccess.key(id)); return }
-        defaults.set(["mode": mode.rawValue, "hosts": hosts], forKey: SiteAccess.key(id))
+        if self == SiteAccess() {
+            defaults.removeObject(forKey: SiteAccess.key(id))
+        } else {
+            defaults.set(["mode": mode.rawValue, "hosts": hosts], forKey: SiteAccess.key(id))
+        }
+        if defaults === Store.settings {
+            SiteAccess.cacheLock.lock()
+            SiteAccess.cache[id] = self
+            SiteAccess.cacheLock.unlock()
+        }
     }
 
     static func forget(_ id: String, in defaults: UserDefaults = Store.settings) {
         defaults.removeObject(forKey: key(id))
+        if defaults === Store.settings {
+            cacheLock.lock()
+            cache[id] = nil
+            cacheLock.unlock()
+        }
     }
 
     // MARK: hosts
@@ -73,8 +107,9 @@ struct SiteAccess: Equatable {
         if host.hasPrefix("*.") { host.removeFirst(2) }
         while host.hasSuffix(".") { host.removeLast() }
         if host.hasPrefix("www."), host.dropFirst(4).contains(".") { host.removeFirst(4) }
-        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789.-_")
-        guard !host.isEmpty, host.allSatisfy(allowed.contains), !host.hasPrefix("."), !host.contains("..") else { return nil }
+        guard !host.isEmpty,
+              host.utf8.allSatisfy({ ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) || $0 == 46 || $0 == 45 || $0 == 95 }),
+              !host.hasPrefix("."), !host.contains("..") else { return nil }
         return host
     }
 
@@ -152,11 +187,8 @@ struct SiteAccess: Equatable {
         Extensions.fewest(narrowed(asked, on: host, subdomains: subdomains))
     }
 
-    /// Every asked-for pattern narrowed to `host`, one each, overlaps and
-    /// all: what "Some sites" granted before #2066.
     @available(macOS 15.4, *)
-    static func narrowed(_ asked: Set<WKWebExtension.MatchPattern>, on host: String, subdomains: Bool) -> [WKWebExtension.MatchPattern] {
-        var texts = Set<String>()
+    static func narrowedStrings(_ asked: Set<WKWebExtension.MatchPattern>, on host: String, subdomains: Bool, into texts: inout Set<String>) {
         for pattern in asked where !Extensions.withheld(pattern) {
             let text: String?
             if pattern.matchesAllURLs {
@@ -168,6 +200,14 @@ struct SiteAccess: Equatable {
             }
             if let text { texts.insert(text) }
         }
+    }
+
+    /// Every asked-for pattern narrowed to `host`, one each, overlaps and
+    /// all: what "Some sites" granted before #2066.
+    @available(macOS 15.4, *)
+    static func narrowed(_ asked: Set<WKWebExtension.MatchPattern>, on host: String, subdomains: Bool) -> [WKWebExtension.MatchPattern] {
+        var texts = Set<String>()
+        narrowedStrings(asked, on: host, subdomains: subdomains, into: &texts)
         return texts.sorted().compactMap { try? WKWebExtension.MatchPattern(string: $0) }
     }
 
@@ -203,7 +243,12 @@ extension Extensions {
         // Across the sites too: example.com's *.example.com covers what
         // news.example.com would add.
         let asked = context.webExtension.allRequestedMatchPatterns
-        for pattern in fewest(access.hosts.flatMap { SiteAccess.narrowed(asked, on: $0, subdomains: true) }) {
+        var texts = Set<String>()
+        for host in access.hosts {
+            SiteAccess.narrowedStrings(asked, on: host, subdomains: true, into: &texts)
+        }
+        let candidates = texts.sorted().compactMap { try? WKWebExtension.MatchPattern(string: $0) }
+        for pattern in fewest(candidates) {
             grant(pattern, in: context)
         }
     }
@@ -327,6 +372,7 @@ extension Extensions {
     /// the tab is off the site it was given for — unless another tab
     /// still holds it, or "Runs on" gives it anyway.
     func leftSite(_ tabID: Tab.ID, to url: URL?) {
+        guard !clickGrants.isEmpty else { return }
         let host = SiteAccess.site(of: url)
         for (id, tabs) in clickGrants {
             guard let grant = tabs[tabID], grant.host != host else { continue }

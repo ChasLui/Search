@@ -46,36 +46,96 @@ enum DeveloperCoverageMath {
     /// No blocks means the script wasn't instrumented: no ranges at all.
     static func ranges(_ blocks: [Block], length: Int) -> [Range] {
         guard length > 0 else { return [] }
-        let spans: [(start: Int, end: Int, executed: Bool)] = blocks.compactMap { block in
+        var spans: [(start: Int, end: Int, executed: Bool)] = []
+        spans.reserveCapacity(blocks.count)
+        for block in blocks {
             let start = max(0, block.start), end = min(length, block.end + 1)
-            return start < end ? (start, end, block.executed) : nil
+            if start < end { spans.append((start, end, block.executed)) }
         }
         guard !spans.isEmpty else { return [] }
-        var cuts = Set([0, length])
+        var edges: [Int] = []
+        edges.reserveCapacity(spans.count * 2 + 2)
+        edges.append(0)
+        edges.append(length)
         for span in spans {
-            cuts.insert(span.start)
-            cuts.insert(span.end)
+            edges.append(span.start)
+            edges.append(span.end)
         }
-        let edges = cuts.sorted()
-        let index = Dictionary(uniqueKeysWithValues: edges.enumerated().map { ($1, $0) })
-        var used = Array(repeating: true, count: edges.count - 1)
-        // Outermost first, so a block inside another paints over it; of two
-        // blocks over the same text, the executed one goes last and wins.
-        let ordered = spans.sorted {
-            let left = $0.end - $0.start, right = $1.end - $1.start
-            return left != right ? left > right : (!$0.executed && $1.executed)
+        edges.sort()
+        var uniqueCount = 1
+        for i in 1..<edges.count where edges[i] != edges[uniqueCount - 1] {
+            edges[uniqueCount] = edges[i]
+            uniqueCount += 1
         }
-        for span in ordered {
-            guard let from = index[span.start], let to = index[span.end] else { continue }
-            for segment in from..<to { used[segment] = span.executed }
+        edges.removeLast(edges.count - uniqueCount)
+        spans.sort { $0.start < $1.start }
+
+        struct Active {
+            var end: Int
+            var length: Int
+            var executed: Bool
         }
+        @inline(__always)
+        func better(_ a: Active, _ b: Active) -> Bool {
+            a.length != b.length ? a.length < b.length : (a.executed && !b.executed)
+        }
+        var heap: [Active] = []
+        heap.reserveCapacity(min(spans.count, 256))
+        func push(_ item: Active) {
+            var child = heap.count
+            heap.append(item)
+            while child > 0 {
+                let parent = (child - 1) >> 1
+                if better(heap[child], heap[parent]) {
+                    heap.swapAt(child, parent)
+                    child = parent
+                } else {
+                    break
+                }
+            }
+        }
+        func pop() {
+            if heap.count <= 1 {
+                heap.removeAll(keepingCapacity: true)
+                return
+            }
+            heap[0] = heap.removeLast()
+            var parent = 0
+            let count = heap.count
+            while true {
+                let left = (parent << 1) + 1
+                if left >= count { break }
+                var best = left
+                let right = left + 1
+                if right < count, better(heap[right], heap[left]) { best = right }
+                if better(heap[best], heap[parent]) {
+                    heap.swapAt(parent, best)
+                    parent = best
+                } else {
+                    break
+                }
+            }
+        }
+
         var result: [Range] = []
-        for segment in used.indices {
+        var spanIndex = 0
+        for segment in 0..<(edges.count - 1) {
             let start = edges[segment], end = edges[segment + 1]
-            if let last = result.last, last.used == used[segment], last.end == start {
+            while spanIndex < spans.count && spans[spanIndex].start <= start {
+                let span = spans[spanIndex]
+                if span.end > start {
+                    push(Active(end: span.end, length: span.end - span.start, executed: span.executed))
+                }
+                spanIndex += 1
+            }
+            while let top = heap.first, top.end <= start {
+                pop()
+            }
+            let segmentUsed = heap.first?.executed ?? true
+            if let last = result.last, last.used == segmentUsed, last.end == start {
                 result[result.count - 1].end = end
             } else {
-                result.append(Range(start: start, end: end, used: used[segment]))
+                result.append(Range(start: start, end: end, used: segmentUsed))
             }
         }
         return result
@@ -174,9 +234,33 @@ enum DeveloperCoverageMath {
     /// functions over the outer ones.
     static func functionBlocks(_ blocks: [Block], functions: [Function], length: Int) -> [Block] {
         guard !blocks.isEmpty, length > 0 else { return [] }
-        var result = [Block(start: 0, end: length - 1, executed: true)]
+        var result: [Block] = []
+        result.reserveCapacity(functions.count + 1)
+        result.append(Block(start: 0, end: length - 1, executed: true))
+        let executed = blocks.filter(\.executed).sorted { $0.start < $1.start }
+        if executed.isEmpty {
+            for function in functions {
+                result.append(Block(start: function.start, end: function.end - 1, executed: false))
+            }
+            return result
+        }
+        var suffixMinEnd = Array(repeating: 0, count: executed.count)
+        var minEnd = Int.max
+        for i in stride(from: executed.count - 1, through: 0, by: -1) {
+            if executed[i].end < minEnd { minEnd = executed[i].end }
+            suffixMinEnd[i] = minEnd
+        }
         for function in functions {
-            let ran = blocks.contains { $0.executed && $0.start >= function.start && $0.end <= function.end }
+            var low = 0, high = executed.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if executed[mid].start < function.start {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            let ran = low < executed.count && suffixMinEnd[low] <= function.end
             result.append(Block(start: function.start, end: function.end - 1, executed: ran))
         }
         return result

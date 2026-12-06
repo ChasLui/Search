@@ -76,14 +76,35 @@ struct Veil: Codable, Identifiable, Equatable {
     /// Its rule in the site's stylesheet. One that is checked hides only
     /// what the page script marked as it (Veiling.marks), and carries what
     /// to check in a comment the script reads from the same sheet.
+    private static func jsonString(_ text: String) -> String {
+        var out = "\""
+        out.reserveCapacity(text.utf8.count + 2)
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x22: out += "\\\""
+            case 0x5C: out += "\\\\"
+            case 0x2F: out += "\\/"
+            case 0x08: out += "\\b"
+            case 0x0C: out += "\\f"
+            case 0x0A: out += "\\n"
+            case 0x0D: out += "\\r"
+            case 0x09: out += "\\t"
+            case 0x00...0x1F:
+                out += String(format: "\\u%04x", scalar.value)
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        out.append("\"")
+        return out
+    }
+
     var rule: String {
         func rule(_ selector: String) -> String {
             shape.map { Curtain.shapeRule(selector, $0) } ?? Curtain.rule(selector)
         }
         guard let print else { return rule(selector) }
-        let guarded: [String: String] = ["k": key, "s": selector, "p": print, "f": family ?? ""]
-        // JSONEncoder writes "/" as "\/", so no "*/" ends the comment early.
-        let json = (try? JSONEncoder().encode(guarded)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        let json = "{\"f\":\(Self.jsonString(family ?? "")),\"k\":\(Self.jsonString(key)),\"p\":\(Self.jsonString(print)),\"s\":\(Self.jsonString(selector))}"
         return "/*office-guard \(json)*/\n" + rule(target)
     }
 }
@@ -91,6 +112,7 @@ struct Veil: Codable, Identifiable, Equatable {
 @MainActor
 final class Curtain: ObservableObject {
     @Published private(set) var byHost: [String: [Veil]] = [:]
+    private var cssCache: [String: String] = [:]
     private var saving = false
 
     init() { load() }
@@ -110,6 +132,7 @@ final class Curtain: ObservableObject {
         guard !list.contains(where: { $0.selector == veil.selector }) else { return }
         list.append(veil)
         byHost[host] = list
+        cssCache[host] = nil
         save()
     }
 
@@ -117,6 +140,7 @@ final class Curtain: ObservableObject {
     func shape(_ veil: Veil, on host: String) {
         guard let list = Curtain.reshaped(veil, in: byHost[host] ?? []) else { return }
         byHost[host] = list
+        cssCache[host] = nil
         save()
     }
 
@@ -137,6 +161,7 @@ final class Curtain: ObservableObject {
     func restore(_ veil: Veil, on host: String) {
         byHost[host] = (byHost[host] ?? []).filter { $0.selector != veil.selector }
         if byHost[host]?.isEmpty == true { byHost[host] = nil }
+        cssCache[host] = nil
         save()
     }
 
@@ -145,22 +170,27 @@ final class Curtain: ObservableObject {
     func undo(on host: String) -> Veil? {
         guard var list = byHost[host], let last = list.popLast() else { return nil }
         byHost[host] = list.isEmpty ? nil : list
+        cssCache[host] = nil
         save()
         return last
     }
 
     func restoreAll(on host: String) {
         byHost[host] = nil
+        cssCache[host] = nil
         save()
     }
 
-    /// The stylesheet for a site. Each selector stands alone in its own rule:
-    /// one selector the browser can't parse would otherwise take the whole
-    /// list down with it.
-    /// One selector may be left out — that is how a row in the list shows you
-    /// what it is offering to bring back, without bringing it back.
     func css(on host: String?, without spared: String? = nil) -> String {
-        veils(on: host)
+        guard let host else { return "" }
+        if spared == nil {
+            if let cached = cssCache[host] { return cached }
+            guard let list = byHost[host], !list.isEmpty else { return "" }
+            let built = list.map(\.rule).joined(separator: "\n")
+            cssCache[host] = built
+            return built
+        }
+        return veils(on: host)
             .filter { $0.selector != spared }
             .map(\.rule)
             .joined(separator: "\n")
@@ -205,6 +235,7 @@ final class Curtain: ObservableObject {
               let stored = try? JSONDecoder().decode([String: [Veil]].self, from: data)
         else { return }
         byHost = stored
+        cssCache.removeAll()
     }
 
     private func save() {

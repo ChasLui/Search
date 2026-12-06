@@ -74,11 +74,25 @@ enum ExtensionPageScript {
         return false
     }
 
+    nonisolated(unsafe) private static let patternCache: NSCache<NSString, WKWebExtension.MatchPattern> = {
+        let cache = NSCache<NSString, WKWebExtension.MatchPattern>()
+        cache.countLimit = 512
+        return cache
+    }()
+
+    nonisolated private static func cachedPattern(_ string: String) -> WKWebExtension.MatchPattern? {
+        let key = string as NSString
+        if let hit = patternCache.object(forKey: key) { return hit }
+        guard let compiled = try? WKWebExtension.MatchPattern(string: string) else { return nil }
+        patternCache.setObject(compiled, forKey: key)
+        return compiled
+    }
+
     /// Whether any of these match patterns takes the page.
     nonisolated static func patterns(_ list: Any?, cover page: URL) -> Bool {
         for string in list as? [String] ?? [] {
             if string == "<all_urls>", ["http", "https"].contains(page.scheme?.lowercased() ?? "") { return true }
-            if let pattern = try? WKWebExtension.MatchPattern(string: string), pattern.matches(page) { return true }
+            if let pattern = cachedPattern(string), pattern.matches(page) { return true }
         }
         return false
     }
@@ -95,10 +109,19 @@ enum ExtensionPageScript {
 
     /// Chrome's resource glob: `*` stands for anything, `/` included.
     nonisolated static func globMatches(_ glob: String, _ path: String) -> Bool {
-        let trimmed = glob.hasPrefix("/") ? String(glob.dropFirst()) : glob
-        let pattern = "^" + trimmed.split(separator: "*", omittingEmptySubsequences: false)
-            .map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: ".*") + "$"
-        return path.range(of: pattern, options: .regularExpression) != nil
+        let trimmed = glob.hasPrefix("/") ? glob.dropFirst() : Substring(glob)
+        let parts = trimmed.split(separator: "*", omittingEmptySubsequences: false)
+        guard parts.count > 1 else { return path == trimmed }
+        let prefix = parts[0], suffix = parts[parts.count - 1]
+        guard path.hasPrefix(prefix) else { return false }
+        let afterPrefix = path.dropFirst(prefix.count)
+        guard afterPrefix.hasSuffix(suffix) else { return false }
+        var between = afterPrefix.dropLast(suffix.count)
+        for piece in parts.dropFirst().dropLast() where !piece.isEmpty {
+            guard let found = between.range(of: piece, options: .literal) else { return false }
+            between = between[found.upperBound...]
+        }
+        return true
     }
 
     /// The file a normalized path names inside the extension's folder,
@@ -138,10 +161,50 @@ enum ExtensionPageScript {
         return parts?.url?.absoluteString ?? url.absoluteString
     }
 
+    private nonisolated static func startsStrict(_ source: String) -> Bool {
+        let scalars = source.unicodeScalars
+        var i = scalars.startIndex
+        let end = scalars.endIndex
+        while i < end {
+            while i < end && CharacterSet.whitespacesAndNewlines.contains(scalars[i]) {
+                scalars.formIndex(after: &i)
+            }
+            guard i < end else { return false }
+            let next = scalars.index(after: i)
+            if scalars[i] == "/", next < end {
+                if scalars[next] == "/" {
+                    i = scalars.index(after: next)
+                    while i < end && scalars[i] != "\n" { scalars.formIndex(after: &i) }
+                    guard i < end else { return false }
+                    scalars.formIndex(after: &i)
+                    continue
+                }
+                if scalars[next] == "*" {
+                    i = scalars.index(after: next)
+                    var closed = false
+                    while i < end {
+                        let after = scalars.index(after: i)
+                        if scalars[i] == "*", after < end, scalars[after] == "/" {
+                            i = scalars.index(after: after)
+                            closed = true
+                            break
+                        }
+                        i = after
+                    }
+                    guard closed else { return false }
+                    continue
+                }
+            }
+            break
+        }
+        let rest = source[i...]
+        return rest.hasPrefix("\"use strict\"") || rest.hasPrefix("'use strict'")
+    }
+
     /// What is evaluated: the check, the element, then the file. A source
     /// that starts in strict mode keeps it: its "use strict" goes first.
     nonisolated static func evaluation(source: String, expected: String, token: String) -> String {
-        let strict = source.range(of: #"^\s*(?:(?://[^\n]*\n|/\*[\s\S]*?\*/)\s*)*(["'])use strict\1"#, options: .regularExpression) != nil
+        let strict = startsStrict(source)
         let quoted = (try? JSONSerialization.data(withJSONObject: [expected], options: [.withoutEscapingSlashes]))
             .flatMap { String(data: $0, encoding: .utf8) }.map { String($0.dropFirst().dropLast()) } ?? "\"\""
         let name = "search-page-script-" + token
@@ -176,10 +239,7 @@ enum ExtensionPageScript {
     /// "search-extension-address"). Anything else reads as before. Nil while
     /// no loaded extension makes a file web-accessible: nothing to answer.
     static var unmask: String? {
-        guard Extensions.shared.contexts.values.contains(where: {
-            !($0.webExtension.manifest["web_accessible_resources"] as? [Any] ?? []).isEmpty
-        }) else { return nil }
-        return unmaskSource
+        Extensions.shared.hasWebAccessibleResources ? unmaskSource : nil
     }
 
     nonisolated static let unmaskSource = """
@@ -267,7 +327,8 @@ enum ExtensionPageScript {
         guard let shown = web.url, withoutFragment(shown) == withoutFragment(page) else {
             throw Refused(why: web.isLoading ? "the tab is on its way to another page" : "the frame isn't the page the tab shows")
         }
-        guard token.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else { throw Refused(why: "malformed request") }
+        guard token.utf8.count == 32,
+              token.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else { throw Refused(why: "malformed request") }
         let key = id + ":" + token
         guard !ran.contains(key) else { return true }
         let status = context.permissionStatus(for: page)

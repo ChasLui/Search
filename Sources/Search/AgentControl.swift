@@ -227,36 +227,50 @@ enum AgentRules {
     nonisolated static let selectorAttributes: Set<String> = [
         "name", "type", "role", "aria-label", "placeholder", "id", "for", "data-testid", "data-test", "data-qa", "data-cy",
     ]
+    nonisolated private static let selectorAllowedRegex = try! NSRegularExpression(pattern: #"^[A-Za-z0-9_\-#. >+~,*:()\[\]="']+$"#)
+    nonisolated private static let selectorBracketsRegex = try! NSRegularExpression(pattern: #"\[\s*([A-Za-z_-][A-Za-z0-9_-]*)\s*(?:(=)\s*("[^"\[\]]*"|'[^'\[\]]*'|[A-Za-z0-9_-]+)\s*(?:[is]\s*)?)?\]"#)
+    nonisolated private static let selectorPseudoRegex = try! NSRegularExpression(pattern: #":([A-Za-z-]*)(\()?"#)
+    nonisolated private static let selectorNthRegex = try! NSRegularExpression(pattern: #":nth-(?:child|of-type)\(([^)]*)\)"#, options: .caseInsensitive)
+    nonisolated private static let selectorNthArgRegex = try! NSRegularExpression(pattern: #"^[0-9n+\- ]+$"#)
+    nonisolated private static let secretParamRegex = try! NSRegularExpression(
+        pattern: #"pass|pwd|^pw\d*$|^p$|^pwd?\d*$|mdp|kennwort|contrase|senha|parol|wachtwoord|losen|salasana|haslo|otp|code|token|secret|auth|key|session|sig|cvc|cvv|card|pin$"#,
+        options: .caseInsensitive
+    )
+    nonisolated private static let urlInTextRegex = try! NSRegularExpression(pattern: #"[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+"#)
+
     nonisolated static func selector(_ text: String) -> Bool {
         guard !text.isEmpty, text.count <= 300,
-              text.range(of: #"^[A-Za-z0-9_\-#. >+~,*:()\[\]="']+$"#, options: .regularExpression) != nil else { return false }
-        // Each attribute: [name], [name=value], [name^="value" i]…, on an
-        // allowed name; nothing bracketed, quoted or equated outside one.
-        guard let brackets = try? NSRegularExpression(pattern: #"\[\s*([A-Za-z_-][A-Za-z0-9_-]*)\s*(?:(=)\s*("[^"\[\]]*"|'[^'\[\]]*'|[A-Za-z0-9_-]+)\s*(?:[is]\s*)?)?\]"#) else { return false }
+              selectorAllowedRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { return false }
         var rest = text
-        for match in brackets.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
-            guard let name = Range(match.range(at: 1), in: text), let whole = Range(match.range, in: rest) else { return false }
-            guard selectorAttributes.contains(text[name].lowercased()) else { return false }
-            rest.replaceSubrange(whole, with: "")
+        if text.contains("[") {
+            for match in selectorBracketsRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+                guard let name = Range(match.range(at: 1), in: text), let whole = Range(match.range, in: rest) else { return false }
+                guard selectorAttributes.contains(text[name].lowercased()) else { return false }
+                rest.replaceSubrange(whole, with: "")
+            }
         }
         guard !rest.contains(where: { "[]=\"'".contains($0) }) else { return false }
         // Each pseudo-class, an allowed one; never a pseudo-element.
-        guard !rest.contains("::"), let pseudo = try? NSRegularExpression(pattern: #":([A-Za-z-]*)(\()?"#) else { return false }
+        guard !rest.contains("::") else { return false }
         var opened = 0
-        for match in pseudo.matches(in: rest, range: NSRange(rest.startIndex..., in: rest)) {
-            guard let name = Range(match.range(at: 1), in: rest), selectorPseudo.contains(rest[name].lowercased()) else { return false }
-            let call = match.range(at: 2).location != NSNotFound
-            let takes = rest[name].lowercased().hasPrefix("nth") || rest[name].lowercased() == "not"
-            guard call == takes else { return false }
-            if call { opened += 1 }
+        if rest.contains(":") {
+            for match in selectorPseudoRegex.matches(in: rest, range: NSRange(rest.startIndex..., in: rest)) {
+                guard let name = Range(match.range(at: 1), in: rest), selectorPseudo.contains(rest[name].lowercased()) else { return false }
+                let call = match.range(at: 2).location != NSNotFound
+                let lower = rest[name].lowercased()
+                let takes = lower.hasPrefix("nth") || lower == "not"
+                guard call == takes else { return false }
+                if call { opened += 1 }
+            }
         }
         // Every parenthesis is one of theirs; an nth's is a number like 2n+1.
         guard rest.filter({ $0 == "(" }).count == opened, rest.filter({ $0 == ")" }).count == opened else { return false }
-        if let nth = try? NSRegularExpression(pattern: #":nth-(?:child|of-type)\(([^)]*)\)"#, options: .caseInsensitive) {
-            for match in nth.matches(in: rest, range: NSRange(rest.startIndex..., in: rest)) {
+        if opened > 0 {
+            for match in selectorNthRegex.matches(in: rest, range: NSRange(rest.startIndex..., in: rest)) {
                 guard let arg = Range(match.range(at: 1), in: rest) else { return false }
                 let said = rest[arg].trimmingCharacters(in: .whitespaces).lowercased()
-                guard said == "odd" || said == "even" || said.range(of: #"^[0-9n+\- ]+$"#, options: .regularExpression) != nil else { return false }
+                guard said == "odd" || said == "even"
+                        || selectorNthArgRegex.firstMatch(in: said, range: NSRange(said.startIndex..., in: said)) != nil else { return false }
             }
         }
         return true
@@ -291,12 +305,12 @@ enum AgentRules {
     /// query or fragment named like a password, a code or a token taken out.
     /// A sign-in sent by GET, or a link back from one, carries them there.
     nonisolated static func url(_ text: String) -> String {
+        guard text.contains("?") || text.contains("#") else { return text }
         guard var parts = URLComponents(string: text) else { return text }
-        let named = #"pass|pwd|^pw\d*$|^p$|^pwd?\d*$|mdp|kennwort|contrase|senha|parol|wachtwoord|losen|salasana|haslo|otp|code|token|secret|auth|key|session|sig|cvc|cvv|card|pin$"#
         func hidden(_ items: [URLQueryItem]) -> [URLQueryItem] {
             items.map { item in
                 guard item.value?.isEmpty == false,
-                      item.name.range(of: named, options: [.regularExpression, .caseInsensitive]) != nil else { return item }
+                      secretParamRegex.firstMatch(in: item.name, range: NSRange(item.name.startIndex..., in: item.name)) != nil else { return item }
                 return URLQueryItem(name: item.name, value: "redacted")
             }
         }
@@ -346,9 +360,9 @@ enum AgentRules {
     /// Secret-looking values taken out of every address in a piece of text,
     /// as a page's failure says where it failed.
     nonisolated static func scrubbed(_ text: String) -> String {
-        guard let found = try? NSRegularExpression(pattern: #"[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+"#) else { return text }
+        guard text.contains("://") else { return text }
         var out = text
-        for match in found.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+        for match in urlInTextRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
             guard var range = Range(match.range, in: out) else { continue }
             // Not the sentence's own full stop or colon after it.
             while range.lowerBound < range.upperBound, ".,;:!?)".contains(out[out.index(before: range.upperBound)]) {
@@ -1718,12 +1732,14 @@ final class AgentControl: ObservableObject {
         }
     }
 
+    nonisolated private static let arrowLinkRegex = try! NSRegularExpression(pattern: "→ (\\S+)")
+
     /// Where the outline's links go, written short ("→ /done?pw=…"), with the
     /// secrets of each taken out as an address's are.
     nonisolated static func scrubbedLinks(_ text: String) -> String {
-        guard let arrows = try? NSRegularExpression(pattern: "→ (\\S+)") else { return text }
+        guard text.contains("→ ") else { return text }
         var out = text
-        for match in arrows.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+        for match in arrowLinkRegex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
             guard let range = Range(match.range(at: 1), in: out) else { continue }
             var link = String(out[range])
             // Cut short with an ellipsis, which no address parses with.

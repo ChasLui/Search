@@ -1,5 +1,6 @@
 import Combine
 import ImageIO
+import os
 import SwiftUI
 import WebKit
 
@@ -152,11 +153,14 @@ enum Web {
     /// Every live page view, for preferences that apply across windows and for the bench.
     @MainActor static let pages = NSHashTable<PageView>.weakObjects()
 
-    /// Closes a view's page now, as freeing the view would. The name is
-    /// outside the public framework, so it is asked first.
+    private static let closeSelector = NSSelectorFromString("_close")
+    private static let webProcessIdentifierKey = "_webProcessIdentifier"
+    private static let webProcessIdentifierSelector = NSSelectorFromString("_webProcessIdentifier")
+    private static let developerExtrasSelector = NSSelectorFromString("_setDeveloperExtrasEnabled:")
+    private static let backspaceNavSelector = NSSelectorFromString("_setBackspaceKeyNavigationEnabled:")
+
     @MainActor static func close(_ web: WKWebView) {
-        let close = NSSelectorFromString("_close")
-        if web.responds(to: close) { web.perform(close) }
+        if web.responds(to: closeSelector) { web.perform(closeSelector) }
     }
 
     /// How long a view a tab let go of may stay in memory before its page
@@ -176,44 +180,29 @@ enum Web {
         }
     }
 
-    /// Whether a view's page has been closed: it has no process any more.
-    /// For the bench (Tests/closed_process.py).
     @MainActor static func closed(_ web: WKWebView) -> Bool {
-        let key = "_webProcessIdentifier"
-        guard web.responds(to: NSSelectorFromString(key)) else { return false }
-        return (web.value(forKey: key) as? Int ?? 0) <= 0
+        guard web.responds(to: webProcessIdentifierSelector) else { return false }
+        return (web.value(forKey: webProcessIdentifierKey) as? Int ?? 0) <= 0
     }
 
-    /// WebKit's "developer extras": Inspect Element in a page's right-click
-    /// menu, and the Web Inspector the View menu opens (see Inspector.swift).
-    /// isInspectable alone only lets Safari's Develop menu reach the page.
-    /// The name is outside the public framework, so it is asked first.
-    /// A page the Web Inspector reaches, as every tab's is: Safari's Develop
-    /// menu and Inspect Element both. The side panel's website follows the
-    /// same rule through this.
     @MainActor static func inspectable(_ web: WKWebView) {
         if #available(macOS 13.3, *) { web.isInspectable = true }
         inspector(web.configuration.preferences)
     }
 
     static func inspector(_ preferences: WKPreferences, on: Bool = true) {
-        let set = NSSelectorFromString("_setDeveloperExtrasEnabled:")
+        let set = developerExtrasSelector
         guard preferences.responds(to: set) else { return }
         typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
         unsafeBitCast(preferences.method(for: set), to: Setter.self)(preferences, set, on)
     }
 
-    /// WebKit's ⌫ as Back and ⇧⌫ as Forward, off as in Safari (#1161).
-    /// Back is ⌘[, or what Settings gives it. Settings › Keyboard & Mouse ›
-    /// Backspace goes back turns it on (idea 1120): WebKit then goes back
-    /// only for a ⌫ nothing in the page took — not in a field or editable
-    /// text, not one the page stopped — with no ⌘, ⌥ or ⌃ held.
     static func backspaceStays(_ preferences: WKPreferences) {
         backspace(preferences, goesBack: Store.settings.bool(forKey: Preferences.backspaceKey))
     }
 
     static func backspace(_ preferences: WKPreferences, goesBack: Bool) {
-        let set = NSSelectorFromString("_setBackspaceKeyNavigationEnabled:")
+        let set = backspaceNavSelector
         guard preferences.responds(to: set) else { return }
         typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
         unsafeBitCast(preferences.method(for: set), to: Setter.self)(preferences, set, goesBack)
@@ -248,12 +237,12 @@ enum Web {
 /// for first, the way `inspector(_:on:)` above asks, and a WebKit without
 /// them leaves the tab heard rather than falling over.
 enum Muter {
-    /// `_mediaMutedState` is a bitmask. Its low bit is the page's own
-    /// sound, the only one a tab's speaker should touch: the others are the
-    /// camera and the microphone, someone else's to turn off.
+    private static let getSelector = NSSelectorFromString("_mediaMutedState")
+    private static let setSelector = NSSelectorFromString("_setPageMuted:")
+
     static func set(_ muted: Bool, on web: WKWebView) {
-        let get = NSSelectorFromString("_mediaMutedState")
-        let set = NSSelectorFromString("_setPageMuted:")
+        let get = getSelector
+        let set = setSelector
         guard web.responds(to: get), web.responds(to: set) else { return }
         typealias Read = @convention(c) (AnyObject, Selector) -> UInt
         typealias Write = @convention(c) (AnyObject, Selector, UInt) -> Void
@@ -298,6 +287,8 @@ enum Autoplay {
     /// copy of its configuration — kept the old answer until it slept: with
     /// the switch off again, its videos still waited for a click. The page's
     /// own policy says what the switch says instead, from its next load.
+    private static let autoplayPolicySelector = NSSelectorFromString("_setAutoplayPolicy:")
+
     static func apply(to preferences: WKWebpagePreferences, for url: URL, shy: Bool,
                       made: WKAudiovisualMediaTypes) {
         let waits = Store.settings.bool(forKey: Preferences.waitsKey)
@@ -311,7 +302,7 @@ enum Autoplay {
         } else {
             return
         }
-        let set = NSSelectorFromString("_setAutoplayPolicy:")
+        let set = autoplayPolicySelector
         guard preferences.responds(to: set) else { return }
         typealias Setter = @convention(c) (AnyObject, Selector, Int) -> Void
         unsafeBitCast(preferences.method(for: set), to: Setter.self)(preferences, set, policy)
@@ -371,7 +362,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// The web view if there is one yet, for the callers that must not be
     /// the reason there is.
     private(set) var built: PageView? {
-        didSet { contentController = built?.configuration.userContentController }
+        didSet { contentController = built?.storedController }
     }
     /// The page's scripts and rules, kept from when it was built: a web
     /// view's `configuration` is a copy made afresh at every reading, which
@@ -429,9 +420,16 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     private var veils = ""
 
     @Published private(set) var title = "" {
-        didSet { if title != oldValue { TidyTitles.saw(self) } }
+        didSet {
+            if title != oldValue {
+                TidyTitles.saw(self)
+                sessionStamp &+= 1
+            }
+        }
     }
-    @Published private(set) var address: URL?
+    @Published private(set) var address: URL? {
+        didSet { if address != oldValue { sessionStamp &+= 1 } }
+    }
     /// The address of the page that is actually on screen. `address` moves
     /// to where the tab is going as soon as a load starts, while the page
     /// and its certificate are still the old one's: what is said about the
@@ -525,7 +523,9 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// a move, so the observer below lets it pass. The page is WebKit's own
     /// current item, not `committed`, which a same-site load in progress has
     /// already moved on.
-    private(set) var held: URL?
+    private(set) var held: URL? {
+        didSet { if held != oldValue { sessionStamp &+= 1 } }
+    }
     private var heldOver: URL?
 
     func hold(_ url: URL) {
@@ -873,7 +873,9 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     @Published var stilled = false
     /// WebKit's media suspension, put on by the player's pause for what a
     /// script can't reach, and lifted by its play or `handPause` (Player.swift).
-    private var suspended = false
+    private var suspended = false {
+        didSet { if suspended != oldValue { Tab.livePageVersion &+= 1 } }
+    }
     /// Darkened by Search, as its page last said (see Dusk.swift).
     @Published var dusked = false
     /// What the page measured: true, dark by itself; nil, not yet measured.
@@ -886,7 +888,9 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// is not heard. WebKit keeps the mute on the view from one page to the
     /// next, so it is set on a view built new before that view begins loading
     /// the tab's page (see build()).
-    @Published var muted = false
+    @Published var muted = false {
+        didSet { if muted != oldValue { sessionStamp &+= 1 } }
+    }
     /// An extension is recording from this tab's page (see RecordingIndicator).
     @Published var recording = false
     /// A coding agent is working in this tab now (AgentControl): a dot on
@@ -1065,6 +1069,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         didSet {
             if pin == nil, oldValue != nil { letGo = Date() }
             if (pin == nil) != (oldValue == nil) { Tab.membership &+= 1 }
+            if pin != oldValue { sessionStamp &+= 1 }
         }
     }
     /// Pinned by an extension (chrome.tabs.create or tabs.update with
@@ -1079,6 +1084,64 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// what the row worked out by group stays good until it moves
     /// (Browser.grouped).
     static var membership: UInt64 = 0
+    static var livePageVersion: UInt64 = 0
+    private var sessionStamp: UInt64 = 0
+    private var cachedSessionBase: (stamp: UInt64, mirrorsTabs: Bool, entry: Session.Entry?)?
+
+    func sessionBaseEntry(mirrorsTabs: Bool) -> Session.Entry? {
+        if let cached = cachedSessionBase, cached.stamp == sessionStamp, cached.mirrorsTabs == mirrorsTabs {
+            return cached.entry
+        }
+        if shy || bench || held != nil {
+            cachedSessionBase = (sessionStamp, mirrorsTabs, nil)
+            return nil
+        }
+        let baseURL = pending ?? address
+        let isKeptURL: Bool
+        if let baseURL {
+            if baseURL.isFileURL {
+                isKeptURL = true
+            } else if let scheme = baseURL.scheme {
+                isKeptURL = scheme.hasPrefix("http")
+            } else {
+                isKeptURL = false
+            }
+        } else {
+            isKeptURL = false
+        }
+        let pageURL = isKeptURL ? nil : page?.url
+        guard isKeptURL || pageURL != nil, let url = baseURL ?? pageURL else {
+            if isKeptURL {
+                cachedSessionBase = (sessionStamp, mirrorsTabs, nil)
+            } else {
+                cachedSessionBase = nil
+            }
+            return nil
+        }
+        let entry = Session.Entry(
+            url: url.absoluteString,
+            title: title,
+            pin: pin,
+            name: name,
+            home: pin == nil ? nil : home?.absoluteString,
+            groupID: groupID,
+            pinID: pin == nil ? nil : pinID,
+            touched: touched,
+            letGo: pin == nil ? letGo : nil,
+            listed: pin != nil && listed ? true : nil,
+            muted: muted,
+            keepsake: nil,
+            twinID: mirrorsTabs && pin == nil && page == nil && isKeptURL ? twinID : nil,
+            lifted: nil,
+            unseen: pin != nil && !looked ? true : nil
+        )
+        if isKeptURL {
+            cachedSessionBase = (sessionStamp, mirrorsTabs, entry)
+        } else {
+            cachedSessionBase = nil
+        }
+        return entry
+    }
     /// For a pin, the page it was pinned at: a double-click on it goes back
     /// there (Browser.goHome). Said when it moves, and only then: a pinned
     /// row draws itself by it (PinIconHome), and Replace Pinned Page with
@@ -1086,9 +1149,12 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// row watches.
     var home: URL? {
         willSet { if newValue != home { objectWillChange.send() } }
+        didSet { if home != oldValue { sessionStamp &+= 1 } }
     }
     /// For a pin, which of the pins it is, in every window (see Pins.swift).
-    var pinID: UUID?
+    var pinID: UUID? {
+        didSet { if pinID != oldValue { sessionStamp &+= 1 } }
+    }
     /// For a pin, the title it is kept with in pins.json (PinDef.title), and
     /// what its row says at rest on its pinned page: the page's title when
     /// it was pinned, or the name a pin renamed in Arc or Zen was brought in
@@ -1109,7 +1175,14 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// way: put down by ⌘W, the same in every window, never in a group.
     /// Drawn as a square while Settings › Tabs › Pinned rows is off, or
     /// with the tabs across the top.
-    @Published var listed = false
+    @Published var listed = false {
+        didSet {
+            if listed != oldValue {
+                Tab.livePageVersion &+= 1
+                sessionStamp &+= 1
+            }
+        }
+    }
     /// For a pinned row, the folder among the rows that holds it (see
     /// PinFolders.swift). Set when the row is built, from pins.json.
     var pinFolder: UUID?
@@ -1117,13 +1190,18 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// For an open tab that isn't a pin, which of the open tabs it is, in
     /// every window, while Settings › Tabs › Same tabs in every window is on
     /// (see Twins.swift). Each window holds its own tab for it, as for a pin.
-    var twinID: UUID?
+    var twinID: UUID? {
+        didSet { if twinID != oldValue { sessionStamp &+= 1 } }
+    }
 
     /// The group that holds this ordinary tab in the sidebar.
     @Published var groupID: UUID? {
         didSet {
             if groupID == nil, oldValue != nil { letGo = Date() }
-            if groupID != oldValue { Tab.membership &+= 1 }
+            if groupID != oldValue {
+                Tab.membership &+= 1
+                sessionStamp &+= 1
+            }
         }
     }
 
@@ -1137,6 +1215,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// last left.
     @Published var name: String? {
         didSet {
+            if name != oldValue { sessionStamp &+= 1 }
             guard name == nil, oldValue != nil else { return }
             letGo = Date()
             TidyTitles.saw(self)
@@ -1162,18 +1241,29 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// When you last looked at it. The summon lists pages by this, because
     /// what you were just reading is what you are most likely to want back.
     /// Written into the session, so a tab's time away counts across quits.
-    private(set) var touched = Date()
+    private(set) var touched = Date() {
+        didSet {
+            if touched != oldValue {
+                Tab.livePageVersion &+= 1
+                sessionStamp &+= 1
+            }
+        }
+    }
     /// What the window it is in listens to in it (Browser.prepare): it goes
     /// with the tab.
     var subscriptions = Set<AnyCancellable>()
     /// Whether `touched` says a look at all: a tab made this run and never
     /// looked at has only the time it was made there (see FolderPeek).
-    private(set) var looked = false
+    private(set) var looked = false {
+        didSet { if looked != oldValue { sessionStamp &+= 1 } }
+    }
     /// When it was last let go of: unpinned, taken out of its group, its
     /// name taken away. Kept apart from `touched`, which says when you last
     /// looked, for ⌃Tab and for where ⌘W on a pin lands; letting go of a
     /// tab isn't looking at it. In the session too (see Closing.swift).
-    var letGo: Date?
+    var letGo: Date? {
+        didSet { if letGo != oldValue { sessionStamp &+= 1 } }
+    }
     /// Since when a tab that closes itself counts as left: the later of the
     /// last look and the last letting go.
     var leftSince: Date { max(touched, letGo ?? .distantPast) }
@@ -1192,6 +1282,8 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
             if pending == nil, oldValue != nil { TidyTitles.saw(self) }
             if pending == nil { restored = false }
             if pending == nil, sleepConfirmation != nil { sleepConfirmation = nil }
+            if (pending == nil) != (oldValue == nil) { Tab.livePageVersion &+= 1 }
+            if pending != oldValue { sessionStamp &+= 1 }
         }
     }
 
@@ -1245,7 +1337,12 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
 
     /// Settings, History and the rest, shown in this tab in place of a web
     /// page. Never with a web view behind it.
-    @Published private(set) var page: InternalPage?
+    @Published private(set) var page: InternalPage? {
+        didSet {
+            if (page == nil) != (oldValue == nil) { Tab.livePageVersion &+= 1 }
+            sessionStamp &+= 1
+        }
+    }
     /// The pages Back and Forward go to, between Search's own pages.
     private var trail: [InternalPage] = []
     private var ahead: [InternalPage] = []
@@ -1416,9 +1513,11 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         // prefers-color-scheme goes dark with the frame, and not otherwise.
         // Safari's Develop menu can reach it, and so can the page's own
         // Inspect Element — a configuration handed over by an opener included.
-        Web.inspectable(web)
+        if #available(macOS 13.3, *) { web.isInspectable = true }
+        let webPreferences = web.configuration.preferences
+        Web.inspector(webPreferences)
         Web.pages.add(web)
-        NativePiP.allow(web.configuration.preferences)
+        NativePiP.allow(webPreferences)
         web.navigationDelegate = delegate
         web.uiDelegate = uiDelegate(delegate)
         if #available(macOS 15.4, *) { ExtensionCapture.shared.watchScreen(web) }
@@ -1433,11 +1532,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         }
         if !shy { PageNotifications.provide(web) }
 
-        // Each name is cleared before being claimed — registering one twice is
-        // a hard crash rather than an error. A tab opened by a link gets a
-        // controller of its own (Browser's createWebViewWith), never its
-        // opener's.
-        let controller = web.configuration.userContentController
+        let controller = web.storedController
         Web.release(controller)
         controller.add(relay, contentWorld: Web.world, name: ScrollRelay.name)
         controller.add(veils_, contentWorld: Web.world, name: VeilRelay.name)
@@ -1580,9 +1675,10 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// maximum zoom), which its bar's − and + stop at.
     static let pdfZooms: ClosedRange<CGFloat> = 0.2...6
 
-    /// Whether the page is a PDF that WebKit draws itself, its bar over it.
+    private static let isDisplayingPDFSelector = NSSelectorFromString("_isDisplayingPDF")
+
     var showsPDF: Bool {
-        guard let web = built, web.responds(to: NSSelectorFromString("_isDisplayingPDF")) else { return false }
+        guard let web = built, web.responds(to: Self.isDisplayingPDFSelector) else { return false }
         return (web.value(forKey: "_isDisplayingPDF") as? Bool) == true
     }
 
@@ -1607,179 +1703,349 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// `to`: where the next document comes from, when that isn't the page up
     /// now (a navigation just decided). Dark pages hand that one site's
     /// answer over, and nothing at all to a page that isn't to be darkened.
+    private struct ArmFast {
+        let controllerID: ObjectIdentifier
+        let css: String
+        let url: URL?
+        let agent: Bool
+        let shy: Bool
+        let settingsEpoch: UInt64
+        let shieldRev: UInt64
+        let siteStylesRev: UInt64
+        let userScriptsRev: UInt64
+        let extHasCtx: Bool
+        let extHasUnmask: Bool
+        let extCount: Int
+        let externalScript: String?
+        let contactsOrCards: Bool
+        let cards: Bool
+        let autoScroll: Bool
+        let videoKeys: Bool
+        let hoveredLink: Bool
+        let meetPiPOn: Bool
+        let passkeysOffered: Bool
+        let securityKeys: Bool
+        let translatorEnabled: Bool
+    }
+
+    private struct ArmKey: Equatable {
+        let settingsVersion: UInt64
+        let contactsOrCards: Bool
+        let cards: Bool
+        let autoScroll: Bool
+        let videoKeys: Bool
+        let keepMenu: Bool
+        let hoveredLink: Bool
+        let meetPiP: Bool
+        let externalScript: String?
+        let unmask: Bool
+        let passkeysOffered: Bool
+        let securityKeys: Bool
+        let translatorEnabled: Bool
+        let duskState: Dusk.ArmState?
+        let shieldActive: Bool
+        let host: String?
+        let css: String
+        let siteStyle: String?
+        let agent: Bool
+        let shy: Bool
+        let userScriptsRevision: UInt64
+        let userScriptsURL: URL?
+    }
+
+    private var lastArmFast: ArmFast?
+    private var lastArmKey: ArmKey?
+    private weak var lastArmController: WKUserContentController?
+    private var lastArmScripts: [WKUserScript] = []
+
     func arm(hiding css: String, to url: URL? = nil) {
         veils = css
         guard let controller = contentController else { return }
-        var scripts: [WKUserScript] = []
-        func add(_ source: String, _ time: WKUserScriptInjectionTime, mainFrameOnly: Bool, in world: WKContentWorld,
-                 line: UInt = #line) {
-            scripts.append(Armed.script(source, time, mainFrameOnly: mainFrameOnly, in: world, line: line))
-        }
-        add(PopupGestureRelay.script, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        add(ScrollRelay.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        // At the start, so its pageshow runs ahead of the page's own
-        // (see KeptScroll.swift).
-        add(KeptScroll.script, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        add(Veiling.picker, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        add(PageDrafts.script, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame: one that loaded while hidden takes the page's zoom
-        // once shown (see FrameZoom.swift).
-        add(FrameZoom.script, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame: the Return that picks a composed word (Chinese,
-        // Japanese input) isn't a page's "send" (CompositionReturn.swift).
-        add(CompositionReturn.script, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame: one of the page's own origin offers its sign-in's
-        // boxes the page's accounts; any other returns at once (see the
-        // script's first lines).
-        add(FormRelay.script, .atDocumentEnd, mainFrameOnly: false, in: Web.world)
-        // The form script looks at boxes for your card only with Fill in
-        // your contact details on.
-        if FormRelay.contacts || FormRelay.cards {
-            add(FormRelay.contactsOn, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        }
-        // Cards and addresses saved in Search: the form script looks at
-        // boxes for a card, and a payment frame of another origin runs its
-        // own small script (CardRelay). Nothing of it with that off.
-        if FormRelay.cards {
-            add(CardRelay.cardsOn, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-            add(CardRelay.frameScript, .atDocumentEnd, mainFrameOnly: false, in: Web.world)
-        }
-        add(IconRelay.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        if AutoScroll.on {
-            add(AutoScroll.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        }
-        // Every frame: an embedded video takes its keys in its own document.
-        if VideoKeys.on {
-            add(VideoKeys.script, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        }
-        // Every frame: a swipe over an embedded map is the map's, and only the
-        // map's own document can say so.
-        add(Swipe.watch, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        if #available(macOS 15.4, *),
-           Extensions.shared.contexts.values.contains(where: { $0.hasPermission(.contextMenus) }) {
-            add(ImageRelay.keepMenu, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        }
-        add(ImageRelay.watch, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame: Go to a selected address needs the selection as the
-        // menu opens, not as its item is chosen (GoToSelection.swift).
-        add(SelectionRelay.watch, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame, in Search's world: a paused video gives the media keys
-        // back (see MediaKeys.swift).
-        add(MediaKeys.watch, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // The main frame, where the float looks: a video WebKit paused as
-        // the page went out of sight still floats (see Isolate.watch).
-        add(Isolate.watch, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        // The store's "Add to Search" only where Search can add extensions.
-        // Before macOS 15.4 it was drawn all the same, and pressing it did
-        // nothing at all; Settings › Extensions says what they need instead.
+        let targetURL = url ?? pageAddress
+        let settingsEpoch = SettingsEpoch.current
+        let shieldRev = Shield.shared.revision
+        let duskActive = Dusk.shared.active
+        let siteStylesRev = SiteStyles.shared.revision
+        let userScripts = UserScripts.shared
+        let userScriptsRev = userScripts.revision
+        let devToolsIdle = DevToolsPackages.idle
+        let contactsOrCards = FormRelay.contacts || FormRelay.cards
+        let cards = FormRelay.cards
+        let autoScroll = AutoScroll.on
+        let videoKeys = VideoKeys.on
+        let hoveredLink = HoveredLink.on
+        let meetPiPOn = MeetPiP.on
+        let passkeysOffered = FormRelay.passkeysOffered
+        let securityKeys = !passkeysOffered && Passkeys.securityKeysPossible
+        let translatorEnabled = PageTranslator.enabled
+        let keepMenu: Bool
+        let hasUnmask: Bool
+        let extCount: Int
+        let sharedController: Bool
         if #available(macOS 15.4, *) {
-            add(StoreRelay.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        }
-        // Only while Settings says so: off, pages get nothing at all.
-        if HoveredLink.on {
-            add(HoveredLink.script, .atDocumentStart, mainFrameOnly: false, in: .defaultClient)
-        }
-        // The main frame only: a middle-click on a link inside an ad iframe is
-        // that frame's own business, and its link is not this tab's to open.
-        add(MiddleRelay.watch, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        // Every frame, in the page's own world and ahead of its scripts: a
-        // live player's speed nudges go through it (see LiveRate.swift).
-        add(LiveRate.script, .atDocumentStart, mainFrameOnly: false, in: .page)
-        // Only on Meet, with Settings › Videos › Google Meet's own mini
-        // window on: Chrome's little window for a call (see MeetPiP.swift).
-        if MeetPiP.applies(url ?? pageAddress) {
-            add(MeetPiP.page, .atDocumentStart, mainFrameOnly: true, in: .page)
-            add(MeetPiP.bridge, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        }
-        // Every frame, in the page's own world: a page an extension lists
-        // reaches it as chrome.runtime (see ExtensionExternal.swift).
-        if let external = ExtensionExternal.script {
-            add(external, .atDocumentStart, mainFrameOnly: false, in: .page)
-        }
-        // Every frame, in the page's own world: an extension's script there
-        // reads its own address as in Chrome, not masked (see
-        // ExtensionPageScript.unmask). Only with an extension that makes a
-        // file web-accessible.
-        if #available(macOS 15.4, *), let unmask = ExtensionPageScript.unmask {
-            add(unmask, .atDocumentStart, mainFrameOnly: false, in: .page)
-        }
-        // Passkeys stand in the page's own world — they replace the page's
-        // functions — and reach Search through a bridge in Search's, off or on:
-        // an extension's page script can carry the patch either way (see
-        // Passkeys.swift and ExtensionShims.passkeys).
-        if !FormRelay.passkeysOffered {
-            // A security key still works with passkeys off: Search's handling
-            // goes first, and the off patch hands it only what a key answers.
-            if Passkeys.securityKeysPossible {
-                add(PasskeyRelay.keysOnly, .atDocumentStart, mainFrameOnly: false, in: .page)
-            }
-            add(FormRelay.withoutPasskeys, .atDocumentStart, mainFrameOnly: false, in: .page)
+            sharedController = controller === Extensions.pages
+            let ext = Extensions.shared
+            keepMenu = ext.hasContextMenus
+            hasUnmask = ext.hasWebAccessibleResources
+            extCount = ext.contexts.count
         } else {
-            add(PasskeyRelay.page, .atDocumentStart, mainFrameOnly: false, in: .page)
+            sharedController = false
+            keepMenu = false
+            hasUnmask = false
+            extCount = 0
         }
-        add(PasskeyRelay.bridge, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame but the top, only while Translate Page is switched on:
-        // a frame of another site says it's there, to be translated too.
-        if PageTranslator.enabled {
-            add(PageTranslator.announce, .atDocumentEnd, mainFrameOnly: false, in: Web.world)
+        let external: String? = extCount == 0 ? nil : ExtensionExternal.script
+        let keptSession = KeptSession.script(for: self)
+        let keptPlace = KeptPlace.script(for: self)
+        let canCache = !sharedController && devToolsIdle && keptSession == nil && keptPlace == nil
+
+        if canCache, !duskActive, let fast = lastArmFast,
+           fast.controllerID == ObjectIdentifier(controller),
+           controller === lastArmController,
+           fast.settingsEpoch == settingsEpoch,
+           fast.shieldRev == shieldRev,
+           fast.siteStylesRev == siteStylesRev,
+           fast.userScriptsRev == userScriptsRev,
+           fast.agent == agent,
+           fast.shy == shy,
+           fast.css == css,
+           fast.url == targetURL,
+           fast.extHasCtx == keepMenu,
+           fast.extHasUnmask == hasUnmask,
+           fast.extCount == extCount,
+           fast.externalScript == external,
+           fast.contactsOrCards == contactsOrCards,
+           fast.cards == cards,
+           fast.autoScroll == autoScroll,
+           fast.videoKeys == videoKeys,
+           fast.hoveredLink == hoveredLink,
+           fast.meetPiPOn == meetPiPOn,
+           fast.passkeysOffered == passkeysOffered,
+           fast.securityKeys == securityKeys,
+           fast.translatorEnabled == translatorEnabled {
+            return
         }
-        // Only while it is on and not paused: otherwise pages get nothing
-        // (see Dusk.swift). Before the document, so a site known to be light
-        // is never seen white. Every frame: a frame darkens its own document,
-        // led by its page.
-        if let dusk = Dusk.shared.script(for: Dusk.host(of: url ?? pageAddress)) {
-            add(dusk, .atDocumentStart, mainFrameOnly: false, in: Web.world)
+
+        let host = Dusk.host(of: targetURL)
+        let meetPiP = meetPiPOn && MeetPiP.applies(targetURL)
+        let duskState = duskActive ? Dusk.shared.armState(for: host) : nil
+        let shieldActive = Shield.shared.enabled && !Shield.shared.isPaused(on: host)
+        let siteStyle = SiteStyles.shared.css(on: host)
+        let userScriptsActive = !agent && !shy && userScripts.on && !userScripts.loaded.isEmpty
+        let key = ArmKey(
+            settingsVersion: settingsEpoch,
+            contactsOrCards: contactsOrCards,
+            cards: cards,
+            autoScroll: autoScroll,
+            videoKeys: videoKeys,
+            keepMenu: keepMenu,
+            hoveredLink: hoveredLink,
+            meetPiP: meetPiP,
+            externalScript: external,
+            unmask: hasUnmask,
+            passkeysOffered: passkeysOffered,
+            securityKeys: securityKeys,
+            translatorEnabled: translatorEnabled,
+            duskState: duskState,
+            shieldActive: shieldActive,
+            host: host,
+            css: css,
+            siteStyle: siteStyle,
+            agent: agent,
+            shy: shy,
+            userScriptsRevision: userScriptsRev,
+            userScriptsURL: userScriptsActive ? targetURL : nil
+        )
+        if canCache, controller === lastArmController, lastArmKey == key {
+            if !duskActive {
+                lastArmFast = ArmFast(
+                    controllerID: ObjectIdentifier(controller),
+                    css: css,
+                    url: targetURL,
+                    agent: agent,
+                    shy: shy,
+                    settingsEpoch: settingsEpoch,
+                    shieldRev: shieldRev,
+                    siteStylesRev: siteStylesRev,
+                    userScriptsRev: userScriptsRev,
+                    extHasCtx: keepMenu,
+                    extHasUnmask: hasUnmask,
+                    extCount: extCount,
+                    externalScript: external,
+                    contactsOrCards: contactsOrCards,
+                    cards: cards,
+                    autoScroll: autoScroll,
+                    videoKeys: videoKeys,
+                    hoveredLink: hoveredLink,
+                    meetPiPOn: meetPiPOn,
+                    passkeysOffered: passkeysOffered,
+                    securityKeys: securityKeys,
+                    translatorEnabled: translatorEnabled
+                )
+            }
+            return
         }
-        // A picture opened on its own sits on grey, not white (ImageBackdrop.swift).
-        add(ImageBackdrop.script, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        // An XML file or a feed drawn as a tree, and JSON set out (DataPages.swift).
-        add(DataPages.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        // YouTube's ads, while Shield is on for the site this tab is on
-        // (see YouTubeAds.swift). Every frame; each script does nothing in a
-        // frame that isn't YouTube's.
-        scripts += YouTubeAds.scripts(for: Dusk.host(of: url ?? pageAddress))
-        // YouTube's settings menu stops at its end instead of scrolling the
-        // page on (YouTubeMenus, idea 1492). Shield on or off; every frame,
-        // for players embedded elsewhere; nothing in a frame not YouTube's.
-        add(YouTubeMenus.script, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Shorts use the Ambient mode choice from regular videos when they
-        // have none of their own (YouTubeAmbient). Shield on or off. The
-        // cookie is site-wide, so only the main frame asks for it.
-        add(YouTubeAmbient.script, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        // The few sites whose ad-blocker test Shield answers (AdWalls.swift).
-        scripts += AdWalls.scripts(for: Dusk.host(of: url ?? pageAddress))
+
+        var scripts: [WKUserScript] = []
+        scripts.reserveCapacity(36)
+        scripts.append(StaticArmScripts.popupGesture)
+        scripts.append(StaticArmScripts.scrollRelay)
+        scripts.append(StaticArmScripts.keptScroll)
+        scripts.append(StaticArmScripts.veilingPicker)
+        scripts.append(StaticArmScripts.pageDrafts)
+        scripts.append(StaticArmScripts.frameZoom)
+        scripts.append(StaticArmScripts.compositionReturn)
+        scripts.append(StaticArmScripts.formRelay)
+        if contactsOrCards {
+            scripts.append(StaticArmScripts.formContactsOn)
+        }
+        if cards {
+            scripts.append(StaticArmScripts.cardCardsOn)
+            scripts.append(StaticArmScripts.cardFrameScript)
+        }
+        scripts.append(StaticArmScripts.iconRelay)
+        if autoScroll {
+            scripts.append(StaticArmScripts.autoScroll)
+        }
+        if videoKeys {
+            scripts.append(StaticArmScripts.videoKeys)
+        }
+        scripts.append(StaticArmScripts.swipeWatch)
+        if keepMenu {
+            scripts.append(StaticArmScripts.imageKeepMenu)
+        }
+        scripts.append(StaticArmScripts.imageWatch)
+        scripts.append(StaticArmScripts.selectionWatch)
+        scripts.append(StaticArmScripts.mediaKeysWatch)
+        scripts.append(StaticArmScripts.isolateWatch)
+        if #available(macOS 15.4, *) {
+            scripts.append(StaticArmScripts.storeRelay)
+        }
+        if hoveredLink {
+            scripts.append(StaticArmScripts.hoveredLink)
+        }
+        scripts.append(StaticArmScripts.middleWatch)
+        scripts.append(StaticArmScripts.liveRate)
+        if meetPiP {
+            scripts.append(MeetPiP.pageScript)
+            scripts.append(MeetPiP.bridgeScript)
+        }
+        if let external {
+            scripts.append(Armed.script(external, .atDocumentStart, mainFrameOnly: false, in: .page))
+        }
+        if #available(macOS 15.4, *), hasUnmask {
+            scripts.append(StaticArmScripts154.unmask)
+        }
+        if !passkeysOffered {
+            if securityKeys {
+                scripts.append(StaticArmScripts.passkeyKeysOnly)
+            }
+            scripts.append(StaticArmScripts.withoutPasskeys)
+        } else {
+            scripts.append(StaticArmScripts.passkeyPage)
+        }
+        scripts.append(StaticArmScripts.passkeyBridge)
+        if translatorEnabled {
+            scripts.append(StaticArmScripts.translatorAnnounce)
+        }
+        if let duskState {
+            scripts.append(Dusk.shared.userScript(for: duskState))
+        }
+        scripts.append(StaticArmScripts.imageBackdrop)
+        scripts.append(StaticArmScripts.dataPages)
+        if shieldActive {
+            scripts += YouTubeAds.scriptsWhenShielded()
+        }
+        scripts.append(YouTubeMenus.userScript())
+        scripts.append(YouTubeAmbient.userScript())
+        if shieldActive {
+            scripts += AdWalls.scriptsWhenShielded(for: host)
+        }
         if !css.isEmpty {
-            add(Veiling.style(css), .atDocumentStart, mainFrameOnly: true, in: Web.world)
+            scripts.append(Armed.script(Veiling.style(css), .atDocumentStart, mainFrameOnly: true, in: Web.world))
         }
-        // Your own style for this site, the same way and in the same place:
-        // only with the setting on, and only a site you wrote one for (see
-        // SiteStyles.swift).
-        if let style = SiteStyles.shared.css(on: SiteStyles.host(of: url ?? pageAddress)) {
-            add(SiteStyles.script(style), .atDocumentStart, mainFrameOnly: true, in: Web.world)
+        if let siteStyle {
+            scripts.append(Armed.script(SiteStyles.script(siteStyle), .atDocumentStart, mainFrameOnly: true, in: Web.world))
         }
-        // Your own page scripts from Store.folder/Scripts (UserScripts.swift):
-        // off by default, never in private tabs or an agent's tab, isolated
-        // from Web.world.
-        if !agent {
-            scripts += UserScripts.shared.scripts(for: url ?? pageAddress, shy: shy)
+        if userScriptsActive {
+            scripts += userScripts.scripts(for: targetURL, shy: shy)
         }
-        // A woken page's sessionStorage, back before its scripts (KeptSession).
-        if let kept = KeptSession.script(for: self) {
-            add(kept, .atDocumentStart, mainFrameOnly: true, in: Web.world)
+        if let keptSession {
+            scripts.append(Armed.script(keptSession, .atDocumentStart, mainFrameOnly: true, in: Web.world))
         }
-        // Its place in a part of the page that scrolls by itself (KeptPlace).
-        if let place = KeptPlace.script(for: self) {
-            add(place, .atDocumentStart, mainFrameOnly: true, in: Web.world)
+        if let keptPlace {
+            scripts.append(Armed.script(keptPlace, .atDocumentStart, mainFrameOnly: true, in: Web.world))
         }
-        // Only while a developer tools package has a tool open on this tab
-        // (DevToolsPackages.swift).
-        scripts += DevToolsPackages.scripts(for: self)
-        // The same scripts as the document before's, the usual case, are
-        // left where they are: taken out and put back, every one was sent to
-        // the page's process again on every link followed.
-        guard !controller.userScripts.elementsEqual(scripts, by: ===) else { return }
-        controller.removeAllUserScripts()
-        scripts.forEach(controller.addUserScript)
+        if !devToolsIdle {
+            scripts += DevToolsPackages.scripts(for: self)
+        }
+
+        if !sharedController, controller === lastArmController, lastArmScripts.elementsEqual(scripts, by: ===) {
+            lastArmKey = canCache ? key : nil
+            lastArmFast = canCache && !duskActive ? ArmFast(
+                controllerID: ObjectIdentifier(controller),
+                css: css,
+                url: targetURL,
+                agent: agent,
+                shy: shy,
+                settingsEpoch: settingsEpoch,
+                shieldRev: shieldRev,
+                siteStylesRev: siteStylesRev,
+                userScriptsRev: userScriptsRev,
+                extHasCtx: keepMenu,
+                extHasUnmask: hasUnmask,
+                extCount: extCount,
+                externalScript: external,
+                contactsOrCards: contactsOrCards,
+                cards: cards,
+                autoScroll: autoScroll,
+                videoKeys: videoKeys,
+                hoveredLink: hoveredLink,
+                meetPiPOn: meetPiPOn,
+                passkeysOffered: passkeysOffered,
+                securityKeys: securityKeys,
+                translatorEnabled: translatorEnabled
+            ) : nil
+            return
+        }
+        if !controller.userScripts.elementsEqual(scripts, by: ===) {
+            controller.removeAllUserScripts()
+            scripts.forEach(controller.addUserScript)
+        }
+        if canCache {
+            lastArmKey = key
+            lastArmFast = !duskActive ? ArmFast(
+                controllerID: ObjectIdentifier(controller),
+                css: css,
+                url: targetURL,
+                agent: agent,
+                shy: shy,
+                settingsEpoch: settingsEpoch,
+                shieldRev: shieldRev,
+                siteStylesRev: siteStylesRev,
+                userScriptsRev: userScriptsRev,
+                extHasCtx: keepMenu,
+                extHasUnmask: hasUnmask,
+                extCount: extCount,
+                externalScript: external,
+                contactsOrCards: contactsOrCards,
+                cards: cards,
+                autoScroll: autoScroll,
+                videoKeys: videoKeys,
+                hoveredLink: hoveredLink,
+                meetPiPOn: meetPiPOn,
+                passkeysOffered: passkeysOffered,
+                securityKeys: securityKeys,
+                translatorEnabled: translatorEnabled
+            ) : nil
+            lastArmController = controller
+            lastArmScripts = scripts
+        } else {
+            lastArmKey = nil
+            lastArmFast = nil
+            lastArmController = sharedController ? nil : controller
+            lastArmScripts = sharedController ? [] : scripts
+        }
     }
 
     /// The next document's scripts again, as they now stand.
@@ -3142,17 +3408,19 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         // did nothing. A tab that slept says it again as its history returns.
         steps()
         Passkeys.shared.forget(web)
-        let controller = web.configuration.userContentController
+        lastArmFast = nil
+        lastArmKey = nil
+        lastArmController = nil
+        lastArmScripts.removeAll(keepingCapacity: false)
+        let controller = web.storedController
         Web.release(controller)
         controller.removeAllUserScripts()
         web.draftFrames.removeAll()
-        // Other extension tabs still use this controller. Their existing
-        // listeners need the relay, and their next documents need its script.
         if #available(macOS 15.4, *), controller === Extensions.pages {
             PopupGestureRelay.install(on: controller)
-            controller.addUserScript(PopupGestureRelay.userScript)
+            controller.addUserScript(StaticArmScripts.popupGesture)
             controller.add(PageDrafts.shared, contentWorld: Web.world, name: PageDrafts.name)
-            controller.addUserScript(Armed.script(PageDrafts.script, .atDocumentStart, mainFrameOnly: false, in: Web.world))
+            controller.addUserScript(StaticArmScripts.pageDrafts)
         }
         web.onMenuClosed = nil
         web.onPull = nil
@@ -3395,8 +3663,10 @@ final class MiddleRelay: NSObject, WKScriptMessageHandler {
 
 /// A web view that reads the two-finger swipe for itself.
 final class PageView: WKWebView {
-    /// Before WebKit can load anything into its store (Store.network).
+    let storedController: WKUserContentController
+
     override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        storedController = configuration.userContentController
         Store.network()
         super.init(frame: frame, configuration: configuration)
     }
@@ -3885,8 +4155,10 @@ final class PageView: WKWebView {
         return dlsym(webkit, "WKPageSetMaintainsInactiveSelection").map { unsafeBitCast($0, to: (@convention(c) (UnsafeRawPointer, Bool) -> Void).self) }
     }()
 
+    private static let pageRefSelector = NSSelectorFromString("_pageRefForTransitionToWKWebView")
+
     private static func pageRef(of web: WKWebView) -> UnsafeRawPointer? {
-        let selector = NSSelectorFromString("_pageRefForTransitionToWKWebView")
+        let selector = pageRefSelector
         guard web.responds(to: selector), let method = class_getMethodImplementation(type(of: web), selector) else { return nil }
         return unsafeBitCast(method, to: PageRef.self)(web, selector)
     }
@@ -3960,10 +4232,14 @@ final class PageView: WKWebView {
     /// hears nothing more of it until it is back.
     private(set) var covered = false
 
-    /// The browser of the window the page is in.
+    private weak var cachedBrowser: Browser?
+
     private var browser: Browser? {
         guard let window else { return nil }
-        return Browsers.all.first { $0.window === window }
+        if let cachedBrowser, cachedBrowser.window === window { return cachedBrowser }
+        let found = Browsers.all.first { $0.window === window }
+        cachedBrowser = found
+        return found
     }
 
     /// Whether the event is under cover, and if so, the page told so. A
@@ -4048,6 +4324,7 @@ final class PageView: WKWebView {
     }
 
     override func viewDidMoveToWindow() {
+        cachedBrowser = nil
         super.viewDidMoveToWindow()
         gateTrackingAreas()
         // In the room off every screen (PageRoom), an agent's or a script's
@@ -5153,11 +5430,64 @@ enum PageEnd: Int {
     }
 }
 
-/// The scripts `Tab.arm` puts in a page, made once for each source and kept:
-/// a page's next document usually gets exactly the ones its last one did,
-/// and the same objects are what let `arm` see that and leave them be. Kept
-/// by the line that asks for them, with the source alongside: hashing every
-/// source to look it up cost as much as making the scripts again.
+@MainActor
+enum SettingsEpoch {
+    nonisolated private static let state = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private static let observer: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: UserDefaults.didChangeNotification,
+        object: nil,
+        queue: nil
+    ) { _ in
+        state.withLock { $0 &+= 1 }
+    }
+
+    static var current: UInt64 {
+        _ = observer
+        return state.withLock { $0 }
+    }
+}
+
+@MainActor
+private enum StaticArmScripts {
+    static let popupGesture = WKUserScript(source: PopupGestureRelay.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let scrollRelay = WKUserScript(source: ScrollRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+    static let keptScroll = WKUserScript(source: KeptScroll.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let veilingPicker = WKUserScript(source: Veiling.picker, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let pageDrafts = WKUserScript(source: PageDrafts.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let frameZoom = WKUserScript(source: FrameZoom.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let compositionReturn = WKUserScript(source: CompositionReturn.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let formRelay = WKUserScript(source: FormRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Web.world)
+    static let formContactsOn = WKUserScript(source: FormRelay.contactsOn, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let cardCardsOn = WKUserScript(source: CardRelay.cardsOn, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let cardFrameScript = WKUserScript(source: CardRelay.frameScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Web.world)
+    static let iconRelay = WKUserScript(source: IconRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+    static let autoScroll = WKUserScript(source: AutoScroll.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+    static let videoKeys = WKUserScript(source: VideoKeys.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let swipeWatch = WKUserScript(source: Swipe.watch, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let imageKeepMenu = WKUserScript(source: ImageRelay.keepMenu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let imageWatch = WKUserScript(source: ImageRelay.watch, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let selectionWatch = WKUserScript(source: SelectionRelay.watch, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let mediaKeysWatch = WKUserScript(source: MediaKeys.watch, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let isolateWatch = WKUserScript(source: Isolate.watch, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let storeRelay = WKUserScript(source: StoreRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+    static let hoveredLink = WKUserScript(source: HoveredLink.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .defaultClient)
+    static let middleWatch = WKUserScript(source: MiddleRelay.watch, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let liveRate = WKUserScript(source: LiveRate.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    static let passkeyKeysOnly = WKUserScript(source: PasskeyRelay.keysOnly, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    static let withoutPasskeys = WKUserScript(source: FormRelay.withoutPasskeys, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    static let passkeyPage = WKUserScript(source: PasskeyRelay.page, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    static let passkeyBridge = WKUserScript(source: PasskeyRelay.bridge, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let translatorAnnounce = WKUserScript(source: PageTranslator.announce, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Web.world)
+    static let imageBackdrop = WKUserScript(source: ImageBackdrop.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let dataPages = WKUserScript(source: DataPages.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+}
+
+@available(macOS 15.4, *)
+@MainActor
+private enum StaticArmScripts154 {
+    static let unmask = WKUserScript(source: ExtensionPageScript.unmaskSource, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+}
+
 @MainActor
 enum Armed {
     private struct Place: Hashable {
@@ -5167,15 +5497,30 @@ enum Armed {
         let mainFrameOnly: Bool
         let world: ObjectIdentifier
     }
-    private static var made: [Place: (source: String, script: WKUserScript)] = [:]
+
+    private struct Cache {
+        var bySource: [String: WKUserScript] = [:]
+        var order: [String] = []
+
+        mutating func getOrMake(_ source: String, _ time: WKUserScriptInjectionTime, mainFrameOnly: Bool, in world: WKContentWorld) -> WKUserScript {
+            if let existing = bySource[source] { return existing }
+            let script = WKUserScript(source: source, injectionTime: time, forMainFrameOnly: mainFrameOnly, in: world)
+            if order.count >= 64 {
+                let evicted = order.removeFirst()
+                bySource.removeValue(forKey: evicted)
+            }
+            bySource[source] = script
+            order.append(source)
+            return script
+        }
+    }
+
+    private static var made: [Place: Cache] = [:]
 
     static func script(_ source: String, _ time: WKUserScriptInjectionTime, mainFrameOnly: Bool, in world: WKContentWorld,
                        file: StaticString = #fileID, line: UInt = #line) -> WKUserScript {
         let place = Place(file: UInt(bitPattern: file.utf8Start), line: line, start: time == .atDocumentStart,
                           mainFrameOnly: mainFrameOnly, world: ObjectIdentifier(world))
-        if let kept = made[place], kept.source == source { return kept.script }
-        let script = WKUserScript(source: source, injectionTime: time, forMainFrameOnly: mainFrameOnly, in: world)
-        made[place] = (source, script)
-        return script
+        return made[place, default: Cache()].getOrMake(source, time, mainFrameOnly: mainFrameOnly, in: world)
     }
 }

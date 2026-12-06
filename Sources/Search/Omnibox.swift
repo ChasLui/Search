@@ -5,14 +5,37 @@ import AppKit
 /// the field and its list watch it, and nothing else has to.
 @MainActor
 final class FieldState: ObservableObject {
-    @Published var typed = ""
-    @Published var offers: [Suggestion] = []
-    @Published var ending: String?
-    @Published var picked: Int?
+    private var batching = false
+    private var notified = false
+
+    private func notify() {
+        if batching {
+            guard !notified else { return }
+            notified = true
+        }
+        objectWillChange.send()
+    }
+
+    func batch(_ body: () -> Void) {
+        if batching {
+            body()
+            return
+        }
+        batching = true
+        notified = false
+        body()
+        batching = false
+        notified = false
+    }
+
+    var typed = "" { willSet { if typed != newValue { notify() } } }
+    var offers: [Suggestion] = [] { willSet { if offers != newValue { notify() } } }
+    var ending: String? { willSet { if ending != newValue { notify() } } }
+    var picked: Int? { willSet { if picked != newValue { notify() } } }
     /// The row was picked by what was typed (Arc-style tab popup), not by
     /// the arrow keys: Return takes it, and the field keeps what was typed.
-    @Published var pickedByTyping = false
-    @Published var siteOffer: SearchSite?
+    var pickedByTyping = false { willSet { if pickedByTyping != newValue { notify() } } }
+    var siteOffer: SearchSite? { willSet { if siteOffer != newValue { notify() } } }
 }
 
 /// One field, in the middle, and the few places it thinks you mean. It takes
@@ -210,7 +233,7 @@ struct Omnibox: View {
                 withAnimation(.easeOut(duration: 0.5)) { shake = 1 }
             }
             .onChange(of: browser.typed) { _, _ in
-                withAnimation(Motion.quick) { refused = false }
+                if refused { withAnimation(Motion.quick) { refused = false } }
             }
     }
 
@@ -253,12 +276,16 @@ struct Omnibox: View {
     }
 
     /// One row of a list of places, here and under the field in the tab.
-    struct Row: View {
+    struct Row: View, Equatable {
         @ObservedObject private var language = Language.shared
         let offer: Suggestion
         /// Where the arrow keys have walked to. The pointer gets its own,
         /// quieter mark, and changes nothing but the look of the row.
         let picked: Bool
+
+        static func == (a: Row, b: Row) -> Bool {
+            a.offer == b.offer && a.picked == b.picked
+        }
 
         @State private var hovering = false
 

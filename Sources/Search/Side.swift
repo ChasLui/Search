@@ -275,13 +275,15 @@ struct SideBar: View {
 
     var body: some View {
         let _ = Bench.count("sidebar")
+        let plan = browser.makingSpace ? ColumnPlan() : columnPlan()
+        let needed = browser.makingSpace ? 0 : rowsHeight(for: plan)
         ZStack(alignment: .top) {
             // Not under the card for a new space: it isn't made of views that
             // would take the click first.
             // A right-click anywhere in the column with nothing of its own
             // there — under the tabs, between groups, the band at the top,
             // round the foot's buttons — brings up the column's menu.
-            DragStrip(reserved: 0, below: browser.makingSpace ? .greatestFiniteMagnitude : rowsEnd, onDoubleClick: { browser.newTabByHand() },
+            DragStrip(reserved: 0, below: browser.makingSpace ? .greatestFiniteMagnitude : rowsEnd(needed: needed), onDoubleClick: { browser.newTabByHand() },
                       menu: browser.makingSpace ? nil : columnMenu)
 
             // The band the lights sit in is this mode's title bar: the window
@@ -391,7 +393,7 @@ struct SideBar: View {
                 // The spaces side by side, as pages: two fingers sideways move
                 // the one on screen and the next one together, the next one
                 // coming in as this one goes, with nothing between them.
-                pages
+                pages(plan: plan, needed: needed)
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { [browser] in browser.columnRows = $0 }
 
                 Spacer(minLength: 0)
@@ -568,7 +570,7 @@ struct SideBar: View {
         .animation(Motion.quick, value: browser.players.map(\.id))
         .animation(Motion.glide, value: browser.activeID)
         .animation(Motion.glide, value: browser.editingTab)
-        .animation(Motion.settle, value: browser.tabs.map(\.id))
+        .animation(Motion.settle, value: browser.tabsOrderVersion)
         .animation(Motion.settle, value: browser.pinnedCount)
         // The last square made the first row changes nothing in the row's
         // order; only how many of each there are.
@@ -652,7 +654,7 @@ struct SideBar: View {
         browser.makingSpace ? browser.spaces.count : (browser.spaces.firstIndex { $0.id == browser.spaceID } ?? 0)
     }
 
-    private var pages: some View {
+    private func pages(plan: ColumnPlan, needed: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             // Standing still, out of sight while a swipe moves this space's
             // rows in the map in its place (others): every row of a long
@@ -660,10 +662,10 @@ struct SideBar: View {
             // again at each, and the rows lagged the fingers.
             // The card for a new space moves itself: there is none in the map.
             if browser.makingSpace {
-                page(spaceAt, pill: pill)
+                page(spaceAt, pill: pill, plan: plan, needed: needed)
                     .modifier(SwipeShift(offset: browser.spaceSwipeOffset, across: true))
             } else {
-                page(spaceAt, pill: pill)
+                page(spaceAt, pill: pill, plan: plan, needed: needed)
                     .modifier(SwipeHides(side: browser.swipeSide))
             }
             // Apart from this space's own rows: those, made again as the
@@ -677,7 +679,7 @@ struct SideBar: View {
             // it is let go, in the time the column's own rows take anyway.
             // Nor while ⌘S takes the column to icons only or back
             // (Browser.columnTurning), for the same reason (idea 927).
-            if live == nil, !browser.columnTurning { SwipeSided(side: browser.mapDrawn) { _ in others } }
+            if browser.showsSpaces, live == nil, !browser.columnTurning { SwipeSided(side: browser.mapDrawn) { _ in others } }
         }
         // The card for a new space, with its field, only while the fingers
         // bring it. Over the pages, not among them: among them, each swipe's
@@ -757,7 +759,7 @@ struct SideBar: View {
     /// One space's page: the rows on screen, another space's rows as they
     /// were left, or past the last the card for a new one.
     @ViewBuilder
-    private func page(_ index: Int, pill: Namespace.ID) -> some View {
+    private func page(_ index: Int, pill: Namespace.ID, plan: ColumnPlan, needed: CGFloat) -> some View {
         Group {
             if index == browser.spaces.count {
                 // Icons only, the column is too narrow for the card: it
@@ -803,10 +805,9 @@ struct SideBar: View {
                     // was built again on every change of layout in the one it
                     // did, every row of it each time the pointer crossed a
                     // row (Bench "hoversweep": 22 rows a crossing, not 2).
-                    let needed = rowsHeight
                     Group {
                         if fits {
-                            rows.onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                            rows(plan: plan).onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                                 room.drawn = $0
                                 refit()
                             }
@@ -816,7 +817,7 @@ struct SideBar: View {
                                 // and distraction-free, matching other vertical-tab browsers.
                                 // The wheel and the trackpad still scroll smoothly.
                                 ScrollView(.vertical, showsIndicators: false) {
-                                    rows.onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                                    rows(plan: plan).onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
                                         room.drawn = $0
                                         refit()
                                         settleArrival(proxy)
@@ -1061,8 +1062,11 @@ struct SideBar: View {
         // A split is a line for each page, or one line with its pages side
         // by side (Preferences.splitsInOneLine; see SplitTabItem).
         let oneLine = prefs.splitsInOneLine
+        let pairCounts: [Tab.ID: Int] = prefs.splitView && !oneLine
+            ? Dictionary(row.splits.lazy.map { ($0.left, $0.tabs.count) }, uniquingKeysWith: { first, _ in first })
+            : [:]
         let lines: (Tab) -> CGFloat = { tab in
-            CGFloat(self.prefs.splitView && !oneLine ? (row.splits.first { $0.left == tab.id }?.tabs.count ?? 1) : 1)
+            CGFloat(pairCounts[tab.id] ?? 1)
         }
         var out: [PreviewLine] = []
         var tints: [PreviewTint] = []
@@ -1148,10 +1152,10 @@ struct SideBar: View {
     /// Where the rows stop and the window's own drag area starts. Added up
     /// from what was drawn rather than measured: a measurement would arrive a
     /// frame late, and for one frame the whole column would drag the window.
-    private var rowsEnd: CGFloat {
+    private func rowsEnd(needed: CGFloat) -> CGFloat {
         let pins = browser.squarePins.count
         let pinBlock = pins == 0 ? 0 : (pinCells(pins).map(\.maxY).max() ?? 0) + 10
-        return top + (prefs.extensionsAtAddressShown ? extensionRows : 0) + pinBlock + marksHeight + rowsHeight
+        return top + (prefs.extensionsAtAddressShown ? extensionRows : 0) + pinBlock + marksHeight + needed
     }
 
     /// The bookmarks bar in the column (SideBookmarks), when it is there.
@@ -1176,27 +1180,11 @@ struct SideBar: View {
     /// The pinned rows, the loose tabs and the row that makes another, added
     /// up the same way, with a few points to spare: what decides whether
     /// they scroll.
-    private var rowsHeight: CGFloat {
-        let displayed = browser.displayedTabs
-        let listed = browser.listedPins.count
-        let ungrouped = browser.looseRow.count
-        let listBlock = listedHeight(listed)
-            + (showsLine(kept: keptCount, listed: listed, loose: ungrouped) ? KeepLine.height + SideBar.gap : 0)
-        let grouped = prefs.usesTabGroups ? browser.tabGroups.map { browser.visibleTabs(in: $0) } : []
-        let rows = prefs.usesTabGroups
-            ? displayed.filter { $0.pin == nil && browser.group(of: $0) == nil } + grouped.flatMap { $0 }
-            : displayed.filter { $0.pin == nil }
-        // A split is a line for each page (see SplitTabItem): the lines
-        // past the first. One line, side by side, has none.
-        let pairs = prefs.splitsInOneLine ? 0
-            : rows.reduce(0) { $0 + max(0, (browser.split(for: $1)?.tabs.count ?? 1) - 1) }
-        let heading = icons ? GroupHeading.compactHeight : GroupHeading.height
-        // A folded group showing none of its tabs still has its empty stack
-        // of them under its heading, and the gap after it.
-        let headings = CGFloat(grouped.count) * (heading + SideBar.gap)
-            + CGFloat(grouped.filter(\.isEmpty).count) * SideBar.gap
-        let loose = CGFloat(rows.count) * (rowHeight + SideBar.gap) + CGFloat(pairs) * rowHeight + headings
-        return listBlock + loose + (prefs.hidesNewTabRow ? 0 : rowHeight) + 8
+    private func rowsHeight(for plan: ColumnPlan) -> CGFloat {
+        let listBlock = listedHeight(browser.listedPins.count)
+        let bodyHeight = plan.units.isEmpty ? 0 : plan.total + SideBar.gap
+        let newTabTail: CGFloat = newTabAtFoot ? rowHeight : (plan.units.isEmpty && !prefs.hidesNewTabRow ? rowHeight : 0)
+        return listBlock + bodyHeight + newTabTail + 8
     }
 
     /// The pinned rows' height: each row, or with pin folders each line,
@@ -1225,28 +1213,57 @@ struct SideBar: View {
         close: @escaping () -> Void,
         grouped: Bool? = nil
     ) -> some View {
-        let pair = prefs.splitView ? splits.first(where: { $0.left == tab.id }) : nil
-        let pages = pair.map { pair in pair.tabs.compactMap { id in tabs.first { $0.id == id } } } ?? []
-        if icons {
-            if let pair, pages.count >= 2 {
-                IconPair(browser: browser, prefs: prefs, pages: pages,
-                         live: activeID.map { pair.contains($0) } ?? false,
-                         focusedID: activeID, interactive: interactive, pill: pill)
-            } else {
-                IconTile(browser: browser, prefs: prefs, tab: tab, nav: tab.nav, live: tab.id == activeID,
-                         pill: pill, close: close, interactive: interactive)
+        if interactive {
+            let found = browser.split(for: tab)
+            let pair = found?.left == tab.id ? found : nil
+            let pages = pair.map { pair in pair.tabs.compactMap { browser.tab(for: $0) } } ?? []
+            SelectionWatch(selection: browser.selection) {
+                if icons {
+                    if let pair, pages.count >= 2 {
+                        IconPair(browser: browser, prefs: prefs, pages: pages,
+                                 live: activeID.map { pair.contains($0) } ?? false,
+                                 focusedID: activeID, interactive: true, pill: pill)
+                    } else {
+                        IconTile(browser: browser, prefs: prefs, tab: tab, nav: tab.nav, live: tab.id == activeID,
+                                 pill: pill, close: close, interactive: true)
+                    }
+                } else if let pair, pages.count >= 2 {
+                    SplitTabItem(browser: browser, prefs: prefs, pages: pages,
+                                 width: nil, height: rowHeight,
+                                 live: activeID.map { pair.contains($0) } ?? false,
+                                 focusedID: activeID,
+                                 interactive: true, pill: pill)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    SideRow(browser: browser, prefs: prefs, tab: tab,
+                            live: tab.id == activeID, pill: pill, close: close,
+                            interactive: true, grouped: grouped)
+                }
             }
-        } else if let pair, pages.count >= 2 {
-            SplitTabItem(browser: browser, prefs: prefs, pages: pages,
-                         width: nil, height: rowHeight,
-                         live: activeID.map { pair.contains($0) } ?? false,
-                         focusedID: activeID,
-                         interactive: interactive, pill: pill)
-                .frame(maxWidth: .infinity)
         } else {
-            SideRow(browser: browser, prefs: prefs, tab: tab,
-                    live: tab.id == activeID, pill: pill, close: close,
-                    interactive: interactive, grouped: grouped)
+            let pair = prefs.splitView ? splits.first(where: { $0.left == tab.id }) : nil
+            let pages = pair.map { pair in pair.tabs.compactMap { id in tabs.first { $0.id == id } } } ?? []
+            if icons {
+                if let pair, pages.count >= 2 {
+                    IconPair(browser: browser, prefs: prefs, pages: pages,
+                             live: activeID.map { pair.contains($0) } ?? false,
+                             focusedID: activeID, interactive: false, pill: pill)
+                } else {
+                    IconTile(browser: browser, prefs: prefs, tab: tab, nav: tab.nav, live: tab.id == activeID,
+                             pill: pill, close: close, interactive: false)
+                }
+            } else if let pair, pages.count >= 2 {
+                SplitTabItem(browser: browser, prefs: prefs, pages: pages,
+                             width: nil, height: rowHeight,
+                             live: activeID.map { pair.contains($0) } ?? false,
+                             focusedID: activeID,
+                             interactive: false, pill: pill)
+                    .frame(maxWidth: .infinity)
+            } else {
+                SideRow(browser: browser, prefs: prefs, tab: tab,
+                        live: tab.id == activeID, pill: pill, close: close,
+                        interactive: false, grouped: grouped)
+            }
         }
     }
 
@@ -1364,15 +1381,17 @@ struct SideBar: View {
         // would shuttle between two cells for as long as the finger stayed.
         return VStack(spacing: 0) { PinGrid(cells: placed) {
             ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
-                PinSquare(
-                    browser: browser,
-                    prefs: prefs,
-                    tab: tab,
-                    live: tab.id == browser.activeID,
-                    pill: pill,
-                    width: cells[index].width,
-                    height: cells[index].height
-                )
+                SelectionWatch(selection: browser.selection) {
+                    PinSquare(
+                        browser: browser,
+                        prefs: prefs,
+                        tab: tab,
+                        live: tab.id == browser.activeID,
+                        pill: pill,
+                        width: cells[index].width,
+                        height: cells[index].height
+                    )
+                }
                 // The hand's travel is the square's own, as a row's is
                 // (Carried): a move redraws the one square being carried,
                 // not the column (idea 31).
@@ -1613,6 +1632,7 @@ struct SideBar: View {
         var total: CGFloat = 0
         /// The loose rows' places, as Carried counts them.
         var steps: [CGFloat] = []
+        var groupSteps: [UUID: [CGFloat]] = [:]
         /// Where the loose rows start.
         var looseTop: CGFloat = 0
     }
@@ -1623,6 +1643,12 @@ struct SideBar: View {
         // Worked out once, not by every row: each look walks the whole
         // row, and 300 rows asking made redrawing the column quadratic.
         let loose = looseTabs
+        let pairs: [Tab.ID: Int] = prefs.splitView && !prefs.splitsInOneLine
+            ? Dictionary(browser.splits.lazy.filter { $0.left != $0.right }.map { ($0.left, $0.tabs.count) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        func rowSteps(_ rows: [Tab]) -> [CGFloat] {
+            rows.map { rowHeight * CGFloat(pairs[$0.id] ?? 1) + SideBar.gap }
+        }
         var plan = ColumnPlan()
         var y: CGFloat = 0
         func add(_ id: AnyHashable, _ kind: ColumnPlan.Unit.Kind, _ height: CGFloat) {
@@ -1632,14 +1658,17 @@ struct SideBar: View {
         }
         if prefs.usesTabGroups {
             let heading = icons ? GroupHeading.compactHeight : GroupHeading.height
+            plan.groupSteps.reserveCapacity(browser.tabGroups.count)
             for group in browser.tabGroups {
                 let members = browser.visibleTabs(in: group)
                 let ghost = crossing?.target == .group(group.id) ? crossingTab : nil
-                let lines = steps(members) + (ghost != nil ? [rowHeight + SideBar.gap] : [])
+                let memberSteps = rowSteps(members)
+                plan.groupSteps[group.id] = memberSteps
+                let linesTotal = memberSteps.reduce(0, +) + (ghost != nil ? rowHeight + SideBar.gap : 0)
                 // Its heading, the gap under it and its rows, each a gap
                 // apart: an empty stack of rows still has the gap before it.
                 add(group.id, .group(group, members: members, ghost: ghost),
-                    heading + SideBar.gap + max(0, lines.reduce(0, +) - SideBar.gap))
+                    heading + SideBar.gap + max(0, linesTotal - SideBar.gap))
             }
         }
         // Under the groups: Clear keeps them, as it keeps the pins, so
@@ -1651,7 +1680,7 @@ struct SideBar: View {
         // on Top (Browser.placeForNew): under the groups and the line.
         if newTabOnTop { add("new-tab", .newTab, rowHeight) }
         let ghost: Int? = if case .loose(let at)? = crossing?.target { at } else { nil }
-        plan.steps = steps(loose)
+        plan.steps = rowSteps(loose)
         plan.looseTop = plan.units.isEmpty ? 0 : y + SideBar.gap
         for (index, tab) in loose.enumerated() {
             if ghost == index, let carried = crossingTab { add("ghost", .ghost(carried), rowHeight) }
@@ -1675,9 +1704,9 @@ struct SideBar: View {
             switch unit.kind {
             case .row(let row) where row.tab.id == id:
                 return CGRect(x: 0, y: unit.y, width: 1, height: unit.height)
-            case .group(_, let members, _):
+            case .group(let group, let members, _):
                 guard let at = members.firstIndex(where: { $0.id == id }) else { continue }
-                let places = steps(members)
+                let places = plan.groupSteps[group.id] ?? steps(members)
                 let top = unit.y + heading + SideBar.gap + places.prefix(at).reduce(0, +)
                 return CGRect(x: 0, y: top, width: 1, height: places[at] - SideBar.gap)
             default:
@@ -1698,8 +1727,7 @@ struct SideBar: View {
     /// Half a room made a dozen at once, ~140 ms at 400 tabs.
     static func windowStep(_ room: CGFloat) -> CGFloat { room / 6 }
 
-    private var loose: some View {
-        let plan = columnPlan()
+    private func loose(plan: ColumnPlan) -> some View {
         // Only what is in sight is made, and some way past it, each where
         // it lies down the whole run: every row of the space a live view,
         // each change checked and laid every one of them out again (at 400
@@ -1843,7 +1871,7 @@ struct SideBar: View {
     private func columnUnit(_ unit: ColumnPlan.Unit, plan: ColumnPlan) -> some View {
         switch unit.kind {
         case .group(let group, let members, let ghost):
-            groupBlock(group, members: members, ghost: ghost)
+            groupBlock(group, members: members, steps: plan.groupSteps[group.id] ?? steps(members), ghost: ghost)
         case .keep:
             KeepLine(clears: !plan.steps.isEmpty) { browser.clearTabs() }
         case .newTab:
@@ -1856,11 +1884,11 @@ struct SideBar: View {
     }
 
     /// A group of the column: its heading and its tabs, on its wash.
-    private func groupBlock(_ group: TabGroup, members: [Tab], ghost: Tab?) -> some View {
+    private func groupBlock(_ group: TabGroup, members: [Tab], steps memberSteps: [CGFloat], ghost: Tab?) -> some View {
         VStack(spacing: SideBar.gap) {
             // Its drop frame worked out from the plan (dropFrames), not read.
             GroupHeading(browser: browser, group: group, compact: icons)
-            groupRows(group, members: members, ghost: ghost)
+            groupRows(group, members: members, steps: memberSteps, ghost: ghost)
         }
         .background(alignment: .top) {
             groupWash(group.colour)
@@ -1931,8 +1959,7 @@ struct SideBar: View {
         }
     }
 
-    private func groupRows(_ group: TabGroup, members: [Tab], ghost: Tab?) -> some View {
-        let memberSteps = steps(members)
+    private func groupRows(_ group: TabGroup, members: [Tab], steps memberSteps: [CGFloat], ghost: Tab?) -> some View {
         let inset = groupRowInset(group)
         return VStack(spacing: SideBar.gap) {
             ForEach(Array(members.enumerated()), id: \.element.id) { index, tab in
@@ -2108,10 +2135,10 @@ struct SideBar: View {
 
     /// The pinned rows, the loose tabs and the row that makes another,
     /// which scroll as one.
-    private var rows: some View {
+    private func rows(plan: ColumnPlan) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             listed
-            loose
+            loose(plan: plan)
             if newTabAtFoot { newTab }
         }
     }
@@ -2203,6 +2230,7 @@ private struct SideFoot: View {
     @ObservedObject var browser: Browser
     @ObservedObject var prefs: Preferences
     @ObservedObject var gauge: FetchGauge
+    @ObservedObject private var downloadsDoor: DownloadsDoorState
     /// The column of icons: one above the other, centred, the pinned
     /// extensions too, above the puzzle (#2117).
     var vertical = false
@@ -2214,6 +2242,17 @@ private struct SideFoot: View {
     var live = true
     /// The column's width, as it is drawn; up, the room right of the helm.
     let width: CGFloat
+
+    init(browser: Browser, prefs: Preferences, gauge: FetchGauge, vertical: Bool = false, up: Bool = false, live: Bool = true, width: CGFloat) {
+        self.browser = browser
+        self.prefs = prefs
+        self.gauge = gauge
+        self.downloadsDoor = browser.downloadsDoor
+        self.vertical = vertical
+        self.up = up
+        self.live = live
+        self.width = width
+    }
 
     var body: some View {
         if vertical {
@@ -2311,7 +2350,7 @@ private struct SideFoot: View {
         if !prefs.hidesBookmarksDoor { doors += 1 }
         if browser.showsSpaces && prefs.showsSpreadDoor { doors += 1 }  // every space side by side
         if prefs.showsProfileDoor { doors += 1 }
-        if FetchDoor.shows(gauge, prefs, hanging: browser.downloadsHanging) { doors += 1 }
+        if FetchDoor.shows(gauge, prefs, hanging: downloadsDoor.hanging) { doors += 1 }
         return CGFloat(doors) * (26 + 2) + CGFloat(spaces) * (20 + 2) - 2 <= width - 2 * 10
     }
 
@@ -2333,7 +2372,7 @@ private struct SideFoot: View {
         if !up && browser.showsSpaces && prefs.showsSpreadDoor { kept += 1 }  // every space side by side
         if prefs.showsProfileDoor { kept += 1 }
         // Up, downloads keep their place whether running or not.
-        if up || FetchDoor.shows(gauge, prefs, hanging: browser.downloadsHanging) { kept += 1 }
+        if up || FetchDoor.shows(gauge, prefs, hanging: downloadsDoor.hanging) { kept += 1 }
         let free = (up ? width : width - 2 * 10) + 2 - CGFloat(kept) * door
         return max(0, Int((free / door).rounded(.down)))
     }
@@ -2828,7 +2867,7 @@ private struct SideRow: View, Equatable {
                             .modifier(SleepMoon(visible: interactive && tab.showsSleepMoon))
                             // A coding agent at work here: a dot on the
                             // icon's corner, the row as it was.
-                            .overlay(alignment: .bottomTrailing) { AgentMark(tab: tab) }
+                            .overlay(alignment: .bottomTrailing) { if tab.agentWorking || tab.agent { AgentMark(tab: tab) } }
                             // A pinned row away from its page: the icon takes
                             // it back (PinIconHome).
                             .modifier(PinIconHome(browser: browser, tab: tab, enabled: interactive))
@@ -2870,11 +2909,11 @@ private struct SideRow: View, Equatable {
                     }
                     // The camera and the microphone the page has, each to
                     // pause (CaptureSign.swift).
-                    CaptureSign(tab: tab, colour: colour)
+                    if CaptureSign.count(tab) > 0 { CaptureSign(tab: tab, colour: colour) }
                     // A window the page asked for was refused (BlockedPopups).
-                    PopupSign(browser: browser, tab: tab, colour: colour)
+                    if !tab.blockedPopups.isEmpty { PopupSign(browser: browser, tab: tab, colour: colour) }
                     // The page is translated (Translate.swift).
-                    TranslateSign(tab: tab, colour: colour)
+                    if tab.translation != nil { TranslateSign(tab: tab, colour: colour) }
                     TitleAtRest(label: tab.displayLabel, rest: rest, shown: atRest, hovering: hovering,
                                 size: prefs.sideTitle, colour: ink, roomy: true, dim: putAway || dim, memory: memory, tidy: tab.glint)
                 }

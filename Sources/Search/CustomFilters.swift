@@ -263,11 +263,10 @@ final class CustomFilters: ObservableObject {
 
         init(text: String, files: [URL]) throws {
             let texts = [text] + files.compactMap { try? String(contentsOf: $0, encoding: .utf8) }
-            let result = FilterRules.convert(texts.joined(separator: "\n"))
+            let result = FilterRules.convertToJSONChunks(texts)
             count = result.count
             skipped = result.skipped
-            chunks = try result.chunks.enumerated().map { index, rules in
-                let data = try JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys])
+            chunks = result.chunks.enumerated().map { index, data in
                 let identifier = CustomFilters.identifierPrefix + CustomFilters.hash(data) + "-\(index + 1)"
                 return Chunk(json: String(decoding: data, as: UTF8.self), identifier: identifier)
             }

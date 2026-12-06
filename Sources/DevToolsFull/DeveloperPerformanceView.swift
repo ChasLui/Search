@@ -3,6 +3,20 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+private final class FlamePointerState: ObservableObject {
+    @Published var location: CGPoint?
+}
+
+private struct FlamePointerReader<Content: View>: View {
+    @ObservedObject var state: FlamePointerState
+    @ViewBuilder let content: @MainActor (CGPoint?) -> Content
+
+    var body: some View {
+        content(state.location)
+    }
+}
+
 extension DeveloperPerformanceCategory {
     /// As in Chrome DevTools: blue loading, yellow scripting, purple
     /// rendering, green painting and grey system.
@@ -37,7 +51,7 @@ struct DeveloperPerformanceView: View {
     /// The custom track groups collapsed to their header.
     @State private var collapsedGroups: Set<String> = []
     @State private var hovered: Int?
-    @State private var pointer: CGPoint?
+    @State private var pointerState = FlamePointerState()
     /// How far the flame chart's rows are scrolled down.
     @State private var offset: CGFloat = 0
     @State private var flameSize = CGSize(width: 1, height: 1)
@@ -576,18 +590,35 @@ struct DeveloperPerformanceView: View {
         GeometryReader { geometry in
             Canvas { context, size in draw(in: &context, size: size) }
                 .overlay(alignment: .topLeading) { annotations }
-                .overlay(alignment: .topLeading) { tooltip(width: geometry.size.width) }
-                .overlay(alignment: .topLeading) { cpuTooltip(width: geometry.size.width) }
-                .overlay(alignment: .topLeading) { customTooltip(width: geometry.size.width) }
+                .overlay(alignment: .topLeading) {
+                    FlamePointerReader(state: pointerState) { pointer in
+                        ZStack(alignment: .topLeading) {
+                            if let linkingFrom, profile.shown.indices.contains(linkingFrom), let pointer {
+                                Canvas { context, size in
+                                    let top = lanesTop
+                                    var lanes = context
+                                    lanes.clip(to: Path(CGRect(x: 0, y: top, width: size.width, height: max(0, size.height - top))))
+                                    let start = entryRect(profile.shown[linkingFrom], width: Double(size.width), top: top)
+                                    Self.arrow(&lanes, from: CGPoint(x: start.maxX, y: start.midY), to: pointer, dashed: true)
+                                }
+                                .allowsHitTesting(false)
+                            }
+                            tooltip(width: geometry.size.width, pointer: pointer)
+                            cpuTooltip(width: geometry.size.width, pointer: pointer)
+                            customTooltip(width: geometry.size.width, pointer: pointer)
+                        }
+                    }
+                }
                 .contentShape(Rectangle())
                 .onContinuousHover { phase in
                     switch phase {
                     case .active(let location):
-                        pointer = location
-                        hovered = hit(location)?.id
+                        pointerState.location = location
+                        let next = hit(location)?.id
+                        if hovered != next { hovered = next }
                     case .ended:
-                        pointer = nil
-                        hovered = nil
+                        pointerState.location = nil
+                        if hovered != nil { hovered = nil }
                     }
                 }
                 .gesture(SpatialTapGesture().onEnded { value in
@@ -666,53 +697,138 @@ struct DeveloperPerformanceView: View {
         let insight = highlightedInsight
         let highlighted = Set(insight?.events ?? [])
         let found: Set<Int> = findShown ? findMatchSet : []
-        for event in profile.shown where !event.isHidden && event.row >= first && event.row <= last
-            && event.end >= window.lower && event.start <= window.upper {
-            let left = CGFloat(max(-1, window.x(event.start, width: width)))
-            let right = CGFloat(min(width + 1, window.x(event.end, width: width)))
-            let rect = CGRect(x: left, y: top + CGFloat(event.row) * row - offset,
-                              width: max(1, right - left), height: row - 1)
-            var color = event.category.color
-            let dim = dimThirdParties && thirdParty.contains(event.id)
-            if dim { color = Self.dimmedColor }
-            if hovered == event.id { color = color.opacity(0.75) }
-            lanes.fill(Path(rect), with: .color(color))
-            if profile.events[event.id].parent == nil, event.duration > DeveloperPerformanceProfile.longTask {
-                // A long task: what ran past 50 ms striped red, as Chrome marks it.
-                let over = CGFloat(window.x(event.start + DeveloperPerformanceProfile.longTask, width: width))
-                let from = max(rect.minX, over)
-                Self.overrun(&lanes, CGRect(x: from, y: rect.minY, width: max(0, rect.maxX - from), height: rect.height))
+        let rowStart = max(0, first)
+        let rowEnd = min(profile.shownByRow.count - 1, last)
+        var categoryPaths = Array(repeating: Path(), count: 6)
+        var hoveredRect: (CGRect, Color)?
+        var longTaskRects: [CGRect] = []
+        var highlightedPath = Path()
+        var foundFillPath = Path()
+        var foundStrokePath = Path()
+        var selectedRect: CGRect?
+        var trianglePath = Path()
+        var labels: [(event: DeveloperPerformanceEvent, rect: CGRect, dim: Bool, decorated: Bool)] = []
+        let categoryColors: [Color] = [
+            DeveloperPerformanceCategory.loading.color,
+            DeveloperPerformanceCategory.scripting.color,
+            DeveloperPerformanceCategory.rendering.color,
+            DeveloperPerformanceCategory.painting.color,
+            DeveloperPerformanceCategory.system.color,
+            Self.dimmedColor,
+        ]
+        if rowStart <= rowEnd {
+            for r in rowStart...rowEnd {
+                let ids = profile.shownByRow[r]
+                guard !ids.isEmpty else { continue }
+                let maxEnds = profile.shownRowMaxEnd[r]
+                var low = 0, high = ids.count
+                while low < high {
+                    let mid = low + (high - low) / 2
+                    if maxEnds[mid] < window.lower {
+                        low = mid + 1
+                    } else {
+                        high = mid
+                    }
+                }
+                let y = top + CGFloat(r) * row - offset
+                var lastSubpixelX = Int.min
+                var lastSubpixelBucket = -1
+                for idx in low..<ids.count {
+                    let event = profile.shown[ids[idx]]
+                    if event.start > window.upper { break }
+                    if event.end < window.lower { continue }
+                    let left = CGFloat(max(-1, window.x(event.start, width: width)))
+                    let right = CGFloat(min(width + 1, window.x(event.end, width: width)))
+                    let rectWidth = max(1, right - left)
+                    let dim = dimThirdParties && thirdParty.contains(event.id)
+                    let bucket: Int
+                    if dim {
+                        bucket = 5
+                    } else {
+                        switch event.category {
+                        case .loading: bucket = 0
+                        case .scripting: bucket = 1
+                        case .rendering: bucket = 2
+                        case .painting: bucket = 3
+                        case .system: bucket = 4
+                        }
+                    }
+                    let isHovered = hovered == event.id
+                    let isLongTask = profile.events[event.id].parent == nil && event.duration > DeveloperPerformanceProfile.longTask
+                    let isHighlighted = !highlighted.isEmpty && highlighted.contains(event.id)
+                    let isFound = !found.isEmpty && found.contains(event.id)
+                    let isSelected = selected == event.id
+                    let decorated = event.hidesChildren && rectWidth > 8
+                    if rectWidth <= 1 && !isHovered && !isLongTask && !isHighlighted && !isFound && !isSelected && !decorated {
+                        let px = Int(left)
+                        if px == lastSubpixelX && bucket == lastSubpixelBucket { continue }
+                        lastSubpixelX = px
+                        lastSubpixelBucket = bucket
+                    } else if rectWidth > 1 {
+                        lastSubpixelX = Int.min
+                    }
+                    let rect = CGRect(x: left, y: y, width: rectWidth, height: row - 1)
+                    if isHovered {
+                        hoveredRect = (rect, categoryColors[bucket].opacity(0.75))
+                    } else {
+                        categoryPaths[bucket].addRect(rect)
+                    }
+                    if isLongTask {
+                        let over = CGFloat(window.x(event.start + DeveloperPerformanceProfile.longTask, width: width))
+                        let from = max(rect.minX, over)
+                        longTaskRects.append(CGRect(x: from, y: rect.minY, width: max(0, rect.maxX - from), height: rect.height))
+                    }
+                    if isHighlighted {
+                        highlightedPath.addRect(rect.insetBy(dx: 0.5, dy: 0.5))
+                    }
+                    if isFound {
+                        foundFillPath.addRect(rect)
+                        foundStrokePath.addRect(rect.insetBy(dx: 0.5, dy: 0.5))
+                    }
+                    if isSelected {
+                        selectedRect = rect
+                    }
+                    if decorated {
+                        trianglePath.move(to: CGPoint(x: rect.maxX - 7, y: rect.minY + 3))
+                        trianglePath.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.minY + 3))
+                        trianglePath.addLine(to: CGPoint(x: rect.maxX - 4, y: rect.maxY - 3))
+                        trianglePath.closeSubpath()
+                    }
+                    if rectWidth > 28 {
+                        labels.append((event, rect, dim, decorated))
+                    }
+                }
             }
-            if highlighted.contains(event.id) {
-                lanes.stroke(Path(rect.insetBy(dx: 0.5, dy: 0.5)), with: .color(Self.insightColor), lineWidth: 2)
-            }
-            if found.contains(event.id) {
-                // A find match, outlined as Chrome marks its search results.
-                lanes.fill(Path(rect), with: .color(Self.findColor.opacity(0.35)))
-                lanes.stroke(Path(rect.insetBy(dx: 0.5, dy: 0.5)), with: .color(Self.findColor), lineWidth: 1.5)
-            }
-            if selected == event.id {
-                lanes.stroke(Path(rect.insetBy(dx: 0.75, dy: 0.75)), with: .color(DeveloperToolsStyle.tint), lineWidth: 1.5)
-            }
-            let decorated = event.hidesChildren && rect.width > 8
-            if decorated {
-                // Chrome's mark on an entry whose children are hidden: a
-                // small triangle at its right end.
-                var triangle = Path()
-                triangle.move(to: CGPoint(x: rect.maxX - 7, y: rect.minY + 3))
-                triangle.addLine(to: CGPoint(x: rect.maxX - 1, y: rect.minY + 3))
-                triangle.addLine(to: CGPoint(x: rect.maxX - 4, y: rect.maxY - 3))
-                triangle.closeSubpath()
-                lanes.fill(triangle, with: .color(.black.opacity(0.7)))
-            }
-            if rect.width > 28 {
-                var label = lanes
-                label.clip(to: Path(CGRect(x: rect.minX + 3, y: rect.minY,
-                                           width: max(0, rect.width - 6 - (decorated ? 8 : 0)), height: rect.height)))
-                label.draw(Text(event.detail.map { "\(event.title) · \($0)" } ?? event.title)
-                    .font(.system(size: 10)).foregroundColor(.black.opacity(dim ? 0.45 : 0.82)),
-                           at: CGPoint(x: rect.minX + 3, y: rect.midY), anchor: .leading)
-            }
+        }
+        for bucket in 0..<6 where !categoryPaths[bucket].isEmpty {
+            lanes.fill(categoryPaths[bucket], with: .color(categoryColors[bucket]))
+        }
+        if let hoveredRect {
+            lanes.fill(Path(hoveredRect.0), with: .color(hoveredRect.1))
+        }
+        for rect in longTaskRects {
+            Self.overrun(&lanes, rect)
+        }
+        if !highlightedPath.isEmpty {
+            lanes.stroke(highlightedPath, with: .color(Self.insightColor), lineWidth: 2)
+        }
+        if !foundFillPath.isEmpty {
+            lanes.fill(foundFillPath, with: .color(Self.findColor.opacity(0.35)))
+            lanes.stroke(foundStrokePath, with: .color(Self.findColor), lineWidth: 1.5)
+        }
+        if let selectedRect {
+            lanes.stroke(Path(selectedRect.insetBy(dx: 0.75, dy: 0.75)), with: .color(DeveloperToolsStyle.tint), lineWidth: 1.5)
+        }
+        if !trianglePath.isEmpty {
+            lanes.fill(trianglePath, with: .color(.black.opacity(0.7)))
+        }
+        for item in labels {
+            var label = lanes
+            label.clip(to: Path(CGRect(x: item.rect.minX + 3, y: item.rect.minY,
+                                       width: max(0, item.rect.width - 6 - (item.decorated ? 8 : 0)), height: item.rect.height)))
+            label.draw(Text(item.event.detail.map { "\(item.event.title) · \($0)" } ?? item.event.title)
+                .font(.system(size: 10)).foregroundColor(.black.opacity(item.dim ? 0.45 : 0.82)),
+                       at: CGPoint(x: item.rect.minX + 3, y: item.rect.midY), anchor: .leading)
         }
         drawLinks(in: &lanes, width: width, top: top)
         drawMarkerLines(in: &context, size: size)
@@ -736,10 +852,6 @@ struct DeveloperPerformanceView: View {
             let start = entryRect(from, width: width, top: top), end = entryRect(to, width: width, top: top)
             Self.arrow(&context, from: CGPoint(x: start.maxX, y: start.midY), to: CGPoint(x: end.minX, y: end.midY),
                        dashed: false)
-        }
-        if let linkingFrom, profile.shown.indices.contains(linkingFrom), let pointer {
-            let start = entryRect(profile.shown[linkingFrom], width: width, top: top)
-            Self.arrow(&context, from: CGPoint(x: start.maxX, y: start.midY), to: pointer, dashed: true)
         }
     }
 
@@ -953,8 +1065,7 @@ struct DeveloperPerformanceView: View {
             if right - left > 30 {
                 var named = context
                 named.clip(to: Path(CGRect(x: left + 2, y: barY, width: right - left - 4, height: 7)))
-                let file = URL(string: bar.url)?.lastPathComponent ?? bar.url
-                named.draw(Text(file).font(.system(size: 7)).foregroundColor(.black.opacity(0.8)),
+                named.draw(Text(bar.fileName).font(.system(size: 7)).foregroundColor(.black.opacity(0.8)),
                            at: CGPoint(x: left + 2, y: barY + 3.5), anchor: .leading)
             }
         }
@@ -1196,7 +1307,7 @@ struct DeveloperPerformanceView: View {
     }
 
     /// The CPU track's reading under the pointer, broken down by thread.
-    @ViewBuilder private func cpuTooltip(width: CGFloat) -> some View {
+    @ViewBuilder private func cpuTooltip(width: CGFloat, pointer: CGPoint?) -> some View {
         if let pointer, flameDrag == nil, track(at: pointer.y)?.track == .cpu,
            let sample = DeveloperPerformanceCPU.sample(
                at: window.time(atX: Double(pointer.x), width: Double(max(flameSize.width, 1))), in: profile.cpu) {
@@ -1249,7 +1360,7 @@ struct DeveloperPerformanceView: View {
         }
     }
 
-    @ViewBuilder private func tooltip(width: CGFloat) -> some View {
+    @ViewBuilder private func tooltip(width: CGFloat, pointer: CGPoint?) -> some View {
         if let pointer, let hovered, profile.shown.indices.contains(hovered), flameDrag == nil {
             let event = profile.shown[hovered]
             VStack(alignment: .leading, spacing: 2) {
@@ -1346,7 +1457,7 @@ struct DeveloperPerformanceView: View {
 
     /// An extension entry's or marker's name, length and tooltipText
     /// under the pointer, as Chrome shows them on hover.
-    @ViewBuilder private func customTooltip(width: CGFloat) -> some View {
+    @ViewBuilder private func customTooltip(width: CGFloat, pointer: CGPoint?) -> some View {
         if let pointer, flameDrag == nil, let hit = customHit(pointer), let item = profile.customSummary(hit) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -1382,7 +1493,7 @@ struct DeveloperPerformanceView: View {
 
     /// The time under the pointer, or the window's middle.
     private var anchor: Double {
-        guard let pointer else { return (window.lower + window.upper) / 2 }
+        guard let pointer = pointerState.location else { return (window.lower + window.upper) / 2 }
         return window.time(atX: Double(pointer.x), width: Double(max(flameSize.width, 1)))
     }
 
@@ -1400,7 +1511,7 @@ struct DeveloperPerformanceView: View {
     /// Pinch zooms around the pointer; a scroll zooms, pans or moves the
     /// rows as Settings' flame chart navigation (Modern or Classic) says.
     private func scrolled(_ event: NSEvent) -> Bool {
-        guard pointer != nil, !profile.isEmpty, !session.recordingTimeline else { return false }
+        guard pointerState.location != nil, !profile.isEmpty, !session.recordingTimeline else { return false }
         if event.type == .magnify {
             window = window.zoomed(by: 1 + Double(event.magnification), around: anchor, in: profile.bounds)
             return true
@@ -1820,6 +1931,7 @@ private struct DeveloperPerformanceDetails: View, Equatable {
     @State private var nodes: [DeveloperPerformanceNode] = []
     /// Bottom-up's rows before the filter, for the heaviest stack.
     @State private var unfiltered: [DeveloperPerformanceNode] = []
+    @State private var unfilteredKey: TreeKey?
     @State private var log: [DeveloperPerformanceEvent] = []
     @State private var grouping = DeveloperPerformanceGrouping.none
     @State private var groupings: [DeveloperPerformanceGrouping] = [.none]
@@ -1840,6 +1952,13 @@ private struct DeveloperPerformanceDetails: View, Equatable {
         let color: Color
         let value: Double
         var id: String { name }
+    }
+
+    private struct TreeKey: Equatable {
+        let profile: DeveloperPerformanceProfile
+        let range: ClosedRange<Double>
+        let tab: Tab
+        let grouping: DeveloperPerformanceGrouping
     }
 
     private struct Work: Equatable {
@@ -1925,10 +2044,18 @@ private struct DeveloperPerformanceDetails: View, Equatable {
             switch tab {
             case .summary: summary = profile.summary(in: range)
             case .bottomUp:
-                unfiltered = profile.bottomUp(in: range, groupedBy: grouping)
+                let key = TreeKey(profile: profile, range: range, tab: tab, grouping: grouping)
+                if unfilteredKey != key {
+                    unfiltered = profile.bottomUp(in: range, groupedBy: grouping)
+                    unfilteredKey = key
+                }
                 nodes = textFilter.apply(to: unfiltered)
             case .callTree:
-                unfiltered = profile.callTree(in: range, groupedBy: grouping)
+                let key = TreeKey(profile: profile, range: range, tab: tab, grouping: grouping)
+                if unfilteredKey != key {
+                    unfiltered = profile.callTree(in: range, groupedBy: grouping)
+                    unfilteredKey = key
+                }
                 nodes = textFilter.apply(to: unfiltered)
             case .eventLog: log = profile.log(in: range, filter: filter, minimum: minimum)
             }

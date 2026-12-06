@@ -22,10 +22,16 @@ final class SiteStyles: ObservableObject {
 
     /// Settings › Browsing › Pages. Off, pages get nothing at all.
     var on = false {
-        didSet { if on != oldValue { changed.send(nil) } }
+        didSet {
+            if on != oldValue {
+                revision &+= 1
+                changed.send(nil)
+            }
+        }
     }
 
     @Published private(set) var byHost: [String: String] = [:]
+    private(set) var revision: UInt64 = 0
 
     /// A site whose style changed, for every window to pass on to its open
     /// pages of that site; nil for all of them, when the switch moved.
@@ -59,6 +65,7 @@ final class SiteStyles: ObservableObject {
         let kept = css.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : css
         guard byHost[host] != kept else { return }
         byHost[host] = kept
+        revision &+= 1
         save()
         changed.send(host)
     }

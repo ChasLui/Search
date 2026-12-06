@@ -39,10 +39,19 @@ enum DeveloperPerformanceThirdParties {
         let events = profile.events
         var classed = [Bool?](repeating: nil, count: events.count)
         var result = Set<Int>()
+        var urlCache: [String: Bool?] = [:]
         // Records are in the order they began, so a parent is classed first.
         for event in events {
             var third: Bool?
-            if let url = scriptURL(event) { third = isThirdParty(url, firstParty: site) }
+            if let url = scriptURL(event) {
+                if let cached = urlCache[url] {
+                    third = cached
+                } else {
+                    let value = isThirdParty(url, firstParty: site)
+                    urlCache[url] = value
+                    third = value
+                }
+            }
             if third == nil, let parent = event.parent, classed.indices.contains(parent) { third = classed[parent] }
             classed[event.id] = third
             if third == true { result.insert(event.id) }
