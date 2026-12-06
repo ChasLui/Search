@@ -133,14 +133,19 @@ extension DeveloperPerformanceInsights {
               let root = profile.network.firstIndex(where: { $0.url == document.url && $0.start == document.start })
         else { return [] }
         let limit = profile.markers.last(where: { $0.kind == "LCP" })?.start ?? profile.duration
+        var criticalByURL: [String: [Int]] = [:]
+        for (index, bar) in profile.network.enumerated() where index == root || isCritical(bar, before: limit) {
+            criticalByURL[stripped(bar.url), default: []].append(index)
+        }
         var children: [Int: [Int]] = [:]
         for (index, bar) in profile.network.enumerated() where index != root && isCritical(bar, before: limit) {
-            guard let initiator = bar.initiator.map(stripped) else { continue }
-            // The latest critical request for the initiator's address begun before this one.
-            let parent = profile.network.indices.last { other in
-                other != index && stripped(profile.network[other].url) == initiator
-                    && profile.network[other].start <= bar.start
-                    && (other == root || isCritical(profile.network[other], before: limit))
+            guard let initiator = bar.initiator.map(stripped), let candidates = criticalByURL[initiator] else { continue }
+            var parent: Int?
+            for other in candidates.reversed() {
+                if other != index && profile.network[other].start <= bar.start {
+                    parent = other
+                    break
+                }
             }
             if let parent { children[parent, default: []].append(index) }
         }
@@ -166,12 +171,19 @@ extension DeveloperPerformanceInsights {
         let longest = nodes.max { profile.network[$0.request].end < profile.network[$1.request].end }
         var path: Set<Int> = []
         if let longest {
+            var parentOf: [Int: Int] = [:]
+            parentOf.reserveCapacity(nodes.count)
+            for node in nodes {
+                for child in node.children where parentOf[child] == nil {
+                    parentOf[child] = node.request
+                }
+            }
             var target = longest.request
             path.insert(target)
             var steps = 0
-            while steps < nodes.count, let parent = nodes.first(where: { $0.children.contains(target) }) {
-                path.insert(parent.request)
-                target = parent.request
+            while steps < nodes.count, let parent = parentOf[target] {
+                path.insert(parent)
+                target = parent
                 steps += 1
             }
         }
@@ -222,6 +234,18 @@ extension DeveloperPerformanceInsights {
     static func imageFindings(_ profile: Profile) -> [ImageFinding] {
         let images = Page.images(profile.pageInfo) ?? []
         let ratio = Page.devicePixelRatio(profile.pageInfo)
+        var largestImage: [String: Page.Image] = [:]
+        largestImage.reserveCapacity(images.count)
+        for image in images {
+            let key = stripped(image.src)
+            if let existing = largestImage[key] {
+                if image.displayedWidth * image.displayedHeight > existing.displayedWidth * existing.displayedHeight {
+                    largestImage[key] = image
+                }
+            } else {
+                largestImage[key] = image
+            }
+        }
         var found: [ImageFinding] = []
         var seen: Set<String> = []
         for bar in profile.network where !bar.isRedirect && isImage(bar) && !bar.url.hasPrefix("data:") {
@@ -229,9 +253,7 @@ extension DeveloperPerformanceInsights {
             guard seen.insert(key).inserted, let bytes = imageSize(of: bar) else { continue }
             let mime = (bar.mimeType ?? "").lowercased()
             if mime.contains("svg") || key.lowercased().hasSuffix(".svg") { continue }
-            // Where the page shows it largest.
-            let shown = images.filter { stripped($0.src) == key }
-                .max { $0.displayedWidth * $0.displayedHeight < $1.displayedWidth * $1.displayedHeight }
+            let shown = largestImage[key]
             var finding = ImageFinding(url: bar.url, bytes: bytes, wasted: 0, reasons: [])
             func add(_ wasted: Double, _ reason: String) {
                 finding.reasons.append(reason)
@@ -279,9 +301,15 @@ extension DeveloperPerformanceInsights {
         let requests = profile.network.filter { !$0.isRedirect && isImage($0) && !$0.url.hasPrefix("data:") }
         guard !requests.isEmpty, Page.images(profile.pageInfo) != nil || hasRequestDetails(profile) else { return nil }
         let findings = imageFindings(profile)
+        var firstRequestByURL: [String: Profile.NetworkBar] = [:]
+        firstRequestByURL.reserveCapacity(profile.network.count)
+        for bar in profile.network where !bar.isRedirect {
+            let key = stripped(bar.url)
+            if firstRequestByURL[key] == nil { firstRequestByURL[key] = bar }
+        }
         let total = findings.reduce(0) { $0 + $1.wasted }
         let rows = findings.prefix(20).enumerated().map { index, finding in
-            let bar = request(for: finding.url, in: profile)
+            let bar = firstRequestByURL[stripped(finding.url)]
             return Row(id: index, label: file(finding.url),
                        value: "\(DeveloperFormat.bytes(finding.bytes)) · Est savings "
                            + DeveloperFormat.bytes(finding.wasted),
@@ -293,7 +321,7 @@ extension DeveloperPerformanceInsights {
                        headline: findings.isEmpty ? "No images to improve"
                            : "Est savings \(DeveloperFormat.bytes(total))",
                        rows: Array(rows), ranges: findings.prefix(200).compactMap { finding in
-                           request(for: finding.url, in: profile).map { $0.start...$0.end }
+                           firstRequestByURL[stripped(finding.url)].map { $0.start...$0.end }
                        })
     }
 
@@ -314,11 +342,18 @@ extension DeveloperPerformanceInsights {
         let fonts = profile.network.filter {
             !$0.isRedirect && ($0.resourceType == "Font" || ($0.mimeType ?? "").lowercased().contains("font"))
         }
+        var faceByURL: [String: Page.FontFace] = [:]
+        for face in faces {
+            for url in face.urls {
+                let key = stripped(url)
+                if faceByURL[key] == nil { faceByURL[key] = face }
+            }
+        }
         var items: [(bar: Profile.NetworkBar, face: Page.FontFace, wasted: Double)] = []
         var seen: Set<String> = []
-        for bar in fonts where seen.insert(stripped(bar.url)).inserted {
+        for bar in fonts {
             let key = stripped(bar.url)
-            guard let face = faces.first(where: { $0.urls.contains { stripped($0) == key } }),
+            guard seen.insert(key).inserted, let face = faceByURL[key],
                   let period = blockPeriod(face.display) else { continue }
             items.append((bar, face, min(bar.duration, period)))
         }
@@ -380,9 +415,15 @@ extension DeveloperPerformanceInsights {
     static func cacheLifetimes(_ profile: Profile, now: Date = Date()) -> Insight? {
         guard hasRequestDetails(profile) else { return nil }
         let findings = cacheFindings(profile, now: now)
+        var firstRequestByURL: [String: Profile.NetworkBar] = [:]
+        firstRequestByURL.reserveCapacity(profile.network.count)
+        for bar in profile.network where !bar.isRedirect {
+            let key = stripped(bar.url)
+            if firstRequestByURL[key] == nil { firstRequestByURL[key] = bar }
+        }
         let wasted = findings.reduce(0) { $0 + $1.wasted }
         let rows = findings.prefix(20).enumerated().map { index, finding in
-            let bar = request(for: finding.url, in: profile)
+            let bar = firstRequestByURL[stripped(finding.url)]
             return Row(id: index, label: file(finding.url),
                        value: "\(lifetime(finding.lifetime)) · \(DeveloperFormat.bytes(finding.bytes))",
                        detail: finding.url, range: bar.map { $0.start...$0.end }, failing: true)
@@ -393,7 +434,7 @@ extension DeveloperPerformanceInsights {
                        headline: findings.isEmpty ? "No static resources with short cache lifetimes"
                            : "Est savings \(DeveloperFormat.bytes(wasted))",
                        rows: Array(rows), ranges: findings.prefix(200).compactMap { finding in
-                           request(for: finding.url, in: profile).map { $0.start...$0.end }
+                           firstRequestByURL[stripped(finding.url)].map { $0.start...$0.end }
                        })
     }
 

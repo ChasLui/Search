@@ -415,13 +415,20 @@ enum DeveloperPerformanceInsights {
         let address = profile.pageInfo["url"] ?? page?.absoluteString ?? mainDocument(profile)?.url
         guard let address, let own = site(of: address) else { return [] }
         var parties: [String: ThirdParty] = [:]
+        var siteCache: [String: String?] = [:]
+        func cachedSite(_ url: String) -> String? {
+            if let hit = siteCache[url] { return hit }
+            let computed = site(of: url)
+            siteCache[url] = computed
+            return computed
+        }
         for bar in profile.network where !bar.isRedirect {
-            guard let name = site(of: bar.url), name != own else { continue }
+            guard let name = cachedSite(bar.url), name != own else { continue }
             parties[name, default: ThirdParty(site: name)].requests += 1
             parties[name, default: ThirdParty(site: name)].transferSize += bar.transferSize ?? 0
         }
         for event in profile.events where event.selfTime > 0 {
-            guard let url = event.data["url"] ?? event.data["scriptName"], let name = site(of: url), name != own else { continue }
+            guard let url = event.data["url"] ?? event.data["scriptName"], let name = cachedSite(url), name != own else { continue }
             parties[name, default: ThirdParty(site: name)].mainThreadTime += event.selfTime
         }
         return parties.values.sorted {
@@ -440,13 +447,28 @@ enum DeveloperPerformanceInsights {
                 detail: party.requests == 1 ? "1 request" : "\(party.requests) requests")
         }
         let sites = Set(parties.prefix(10).map(\.site))
-        let ranges = profile.network.filter { !$0.isRedirect && site(of: $0.url).map { sites.contains($0) } == true }
-            .prefix(200).map { $0.start...$0.end }
+        var siteCache: [String: String?] = [:]
+        var ranges: [ClosedRange<Double>] = []
+        if !sites.isEmpty {
+            for bar in profile.network where !bar.isRedirect {
+                let name: String?
+                if let hit = siteCache[bar.url] {
+                    name = hit
+                } else {
+                    name = site(of: bar.url)
+                    siteCache[bar.url] = name
+                }
+                if let name, sites.contains(name) {
+                    ranges.append(bar.start...bar.end)
+                    if ranges.count >= 200 { break }
+                }
+            }
+        }
         return Insight(kind: .thirdParties, title: "3rd parties", verdict: parties.isEmpty ? .pass : .info,
                        explanation: "3rd party code can significantly impact load performance. Reduce and defer "
                            + "loading of 3rd party code to prioritize your page's content.",
                        headline: parties.isEmpty ? "No 3rd parties" : "Transfer size · main thread time",
-                       rows: Array(rows), ranges: Array(ranges))
+                       rows: Array(rows), ranges: ranges)
     }
 
     // MARK: DOM size

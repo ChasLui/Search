@@ -190,20 +190,49 @@ struct ConsoleSidebarFilter: Equatable {
 
     /// Counts for each group, and per source file within it.
     static func tally(_ lines: [DeveloperToolsSession.ConsoleLine]) -> [ConsoleSidebarGroup: (count: Int, files: [(url: String, count: Int)])] {
-        var output = [ConsoleSidebarGroup: (count: Int, files: [(url: String, count: Int)])]()
-        for group in ConsoleSidebarGroup.allCases {
+        struct Bucket {
+            var count = 0
             var files = [String: Int]()
             var order = [String]()
-            var count = 0
-            for line in lines where group.contains(line) {
-                count += line.repeatCount
-                let url = source(line)
+
+            mutating func add(_ url: String, _ repeatCount: Int) {
+                count += repeatCount
                 if files[url] == nil { order.append(url) }
-                files[url, default: 0] += line.repeatCount
+                files[url, default: 0] += repeatCount
             }
-            output[group] = (count, order.map { ($0, files[$0] ?? 0) })
+
+            func finish() -> (count: Int, files: [(url: String, count: Int)]) {
+                (count, order.map { ($0, files[$0] ?? 0) })
+            }
         }
-        return output
+        var messages = Bucket()
+        var user = Bucket()
+        var errors = Bucket()
+        var warnings = Bucket()
+        var info = Bucket()
+        var verbose = Bucket()
+        for line in lines where counted(line) {
+            let url = source(line)
+            let count = line.repeatCount
+            messages.add(url, count)
+            if line.details?.source == "console-api" {
+                user.add(url, count)
+            }
+            switch ConsoleLevel(line.level) {
+            case .errors: errors.add(url, count)
+            case .warnings: warnings.add(url, count)
+            case .info: info.add(url, count)
+            case .verbose: verbose.add(url, count)
+            }
+        }
+        return [
+            .messages: messages.finish(),
+            .user: user.finish(),
+            .errors: errors.finish(),
+            .warnings: warnings.finish(),
+            .info: info.finish(),
+            .verbose: verbose.finish(),
+        ]
     }
 }
 

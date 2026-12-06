@@ -259,7 +259,8 @@ enum WebKitBrowser {
     static let appleEpoch: TimeInterval = 978_307_200
 
     static func orionPlaces(_ file: URL, limit: Int) -> [Chromium.Place] {
-        rows(in: file, sql: "SELECT URL, TITLE, VISIT_COUNT, LAST_VISIT_TIME FROM history_items ORDER BY ID DESC LIMIT \(max(limit, 1) * 4)") { statement in
+        let parser = DateParser()
+        return rows(in: file, sql: "SELECT URL, TITLE, VISIT_COUNT, LAST_VISIT_TIME FROM history_items ORDER BY ID DESC LIMIT \(max(limit, 1) * 4)") { statement in
             guard let raw = sqlite3_column_text(statement, 0), let url = Arc.page(String(cString: raw)) else { return nil }
             let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
             let count = Int(sqlite3_column_int(statement, 2))
@@ -269,7 +270,7 @@ enum WebKitBrowser {
                 let seconds = sqlite3_column_double(statement, 3)
                 if seconds > 0 { last = Date(timeIntervalSince1970: seconds + appleEpoch) }
             case SQLITE_TEXT:
-                last = sqlite3_column_text(statement, 3).flatMap { written(String(cString: $0)) }
+                last = sqlite3_column_text(statement, 3).flatMap { parser.parse(String(cString: $0)) }
             default: break
             }
             return Chromium.Place(url: url, title: title, count: max(1, count), last: last ?? .distantPast)
@@ -291,17 +292,37 @@ enum WebKitBrowser {
         }
     }
 
+    private final class DateParser: @unchecked Sendable {
+        let iso = ISO8601DateFormatter()
+        let formats: [DateFormatter] = [
+            "yyyy-MM-dd HH:mm:ss.SSS",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm:ss",
+        ].map { pattern in
+            let format = DateFormatter()
+            format.locale = Locale(identifier: "en_US_POSIX")
+            format.dateFormat = pattern
+            return format
+        }
+
+        func parse(_ text: String) -> Date? {
+            if let date = iso.date(from: text) { return date }
+            for format in formats {
+                if let date = format.date(from: text) { return date }
+            }
+            if let seconds = Double(text), seconds > 0 { return Date(timeIntervalSince1970: seconds + WebKitBrowser.appleEpoch) }
+            return nil
+        }
+    }
+
+    private static let sharedDateParser = DateParser()
+    private static let dateParserLock = NSLock()
+
     /// A date Orion wrote out: ISO 8601, or "yyyy-MM-dd HH:mm:ss".
     static func written(_ text: String) -> Date? {
-        if let date = ISO8601DateFormatter().date(from: text) { return date }
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        for pattern in ["yyyy-MM-dd HH:mm:ss.SSS", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss"] {
-            format.dateFormat = pattern
-            if let date = format.date(from: text) { return date }
-        }
-        if let seconds = Double(text), seconds > 0 { return Date(timeIntervalSince1970: seconds + appleEpoch) }
-        return nil
+        dateParserLock.lock()
+        defer { dateParserLock.unlock() }
+        return sharedDateParser.parse(text)
     }
 
     /// Every row a query gives on a copy of `file`, made into something by

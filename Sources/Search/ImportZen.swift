@@ -71,10 +71,11 @@ enum Zen {
     static func sidebar(in source: Mozilla.Source, profile: String?) -> ArcSidebar? {
         var spaces: [ArcSidebar.Space] = []
         var essentials: [ArcSidebar.Item] = []
+        var essentialURLs: Set<URL> = []
         for folder in folders(of: source, profile: profile) {
             guard let found = sidebar(inProfile: folder) else { continue }
             spaces += found.spaces
-            for item in found.favorites where !essentials.contains(where: { $0.url == item.url }) {
+            for item in found.favorites where essentialURLs.insert(item.url).inserted {
                 essentials.append(item)
             }
         }
@@ -165,8 +166,10 @@ enum Zen {
                                  split: raw["splitViewGroup"] as? Bool == true, live: raw["isLiveFolder"] as? Bool == true)
         }
 
+        let folderNames = folders.mapValues(\.name)
         var tree = Tree()
         var essentials: [ArcSidebar.Item] = []
+        var essentialURLs: Set<URL> = []
         for case let tab as [String: Any] in (top["tabs"] as? [Any]) ?? [] {
             let essential = truthy(tab["zenEssential"])
             guard tab["pinned"] as? Bool == true || essential,
@@ -175,7 +178,7 @@ enum Zen {
                   let item = pinnedItem(tab)
             else { continue }
             if essential {
-                if !essentials.contains(where: { $0.url == item.url }) && tree.count < 5000 {
+                if tree.count < 5000 && essentialURLs.insert(item.url).inserted {
                     essentials.append(item)
                     tree.count += 1
                 }
@@ -197,7 +200,7 @@ enum Zen {
                 at = folder.parent
             }
             guard !live else { continue }
-            tree.place(.item(item), in: chain, space: space, names: folders.mapValues { $0.name })
+            tree.place(.item(item), in: chain, space: space, names: folderNames)
         }
         return ArcSidebar(favorites: essentials, favoritesByProfile: ["Default": essentials],
                           spaces: order.compactMap { id in
@@ -401,11 +404,12 @@ enum Zen {
         }
         var tree = Tree()
         var essentials: [ArcSidebar.Item] = []
+        var essentialURLs: Set<URL> = []
         for pin in pins where (pin["is_group"] as? Int ?? 0) == 0 {
             guard let url = Arc.page(pin["url"] as? String) else { continue }
             let item = ArcSidebar.Item(title: Arc.named(pin["title"] as? String) ?? url.host() ?? url.absoluteString, url: url)
             if (pin["is_essential"] as? Int ?? 0) != 0 {
-                if !essentials.contains(where: { $0.url == url }) && tree.count < 5000 {
+                if tree.count < 5000 && essentialURLs.insert(url).inserted {
                     essentials.append(item)
                     tree.count += 1
                 }
@@ -413,8 +417,9 @@ enum Zen {
             }
             let space = (pin["workspace_uuid"] as? String).flatMap { spaces[$0] != nil ? $0 : nil } ?? first
             var chain: [String] = []
+            var seenChain: Set<String> = []
             var at = pin["folder_parent_uuid"] as? String
-            while let id = at, names[id] != nil, chain.count < 64, !chain.contains(id) {
+            while let id = at, names[id] != nil, chain.count < 64, seenChain.insert(id).inserted {
                 chain.append(id)
                 at = parents[id]
             }

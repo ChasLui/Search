@@ -42,6 +42,7 @@ struct DeveloperPerformanceEvent: Identifiable, Equatable {
     /// What the record was about: a script and line, an event's target, a
     /// timestamp's message.
     let detail: String?
+    let activity: String
     let category: DeveloperPerformanceCategory
     let start: Double
     let end: Double
@@ -60,10 +61,30 @@ struct DeveloperPerformanceEvent: Identifiable, Equatable {
     /// `stack` with full addresses, which the Summary links through source maps.
     var frames: [ConsoleCallFrame] = []
 
-    var duration: Double { end - start }
+    init(id: Int, type: String, title: String, detail: String?, category: DeveloperPerformanceCategory,
+         start: Double, end: Double, row: Int, parent: Int?, children: [Int] = [], selfTime: Double = 0,
+         data: [String: String], stack: [String], isHidden: Bool = false, hidesChildren: Bool = false,
+         frames: [ConsoleCallFrame] = [], activity: String? = nil) {
+        self.id = id
+        self.type = type
+        self.title = title
+        self.detail = detail
+        self.activity = activity ?? detail.map { "\(title) — \($0)" } ?? title
+        self.category = category
+        self.start = start
+        self.end = end
+        self.row = row
+        self.parent = parent
+        self.children = children
+        self.selfTime = selfTime
+        self.data = data
+        self.stack = stack
+        self.isHidden = isHidden
+        self.hidesChildren = hidesChildren
+        self.frames = frames
+    }
 
-    /// What Bottom-up and Call tree group by, as Chrome groups by activity.
-    var activity: String { detail.map { "\(title) — \($0)" } ?? title }
+    var duration: Double { end - start }
 
     /// Chrome's names for WebKit's record types.
     static func title(_ type: String, data: [String: String]) -> String {
@@ -150,6 +171,7 @@ struct DeveloperPerformanceNode: Identifiable, Equatable {
 struct DeveloperPerformanceProfile: Equatable {
     struct NetworkBar {
         let url: String
+        var fileName = ""
         let start: Double
         let end: Double
         /// WebKit's resource type: "Document", "Stylesheet", "Script"…
@@ -394,6 +416,8 @@ struct DeveloperPerformanceProfile: Equatable {
     private(set) var shown: [DeveloperPerformanceEvent] = []
     /// How many flame chart rows `shown` needs.
     private(set) var shownRows = 0
+    private(set) var shownByRow: [[Int]] = []
+    private(set) var shownRowMaxEnd: [[Double]] = []
     /// Compared in place of the events, which can number thousands.
     private let revision = UUID()
 
@@ -407,7 +431,18 @@ struct DeveloperPerformanceProfile: Equatable {
 
     /// The last screenshot taken at or before `time`, as Chrome shows on hover.
     func screenshot(at time: Double) -> DeveloperPerformanceScreenshot? {
-        screenshots.last { $0.time <= time } ?? (screenshots.first.flatMap { $0.time - time < 1 ? $0 : nil })
+        guard !screenshots.isEmpty else { return nil }
+        var low = 0, high = screenshots.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if screenshots[mid].time <= time {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        if low > 0 { return screenshots[low - 1] }
+        return screenshots[0].time - time < 1 ? screenshots[0] : nil
     }
 
     init() {}
@@ -504,6 +539,7 @@ struct DeveloperPerformanceProfile: Equatable {
         rows = (built.map(\.row).max() ?? -1) + 1
         shown = built
         shownRows = rows
+        rebuildShownIndex()
         var laidOut = pageTimings
         let used = Self.stack(&laidOut, start: \.start, end: \.end, row: \.row, most: 4)
         pageTimings = laidOut
@@ -553,7 +589,7 @@ struct DeveloperPerformanceProfile: Equatable {
             guard let value = data[key].flatMap({ Double($0) }), value.isFinite, value >= 0 else { return nil }
             return value
         }
-        var bar = NetworkBar(url: url, start: start, end: max(start, end))
+        var bar = NetworkBar(url: url, fileName: URL(string: url)?.lastPathComponent ?? url, start: start, end: max(start, end))
         bar.resourceType = data["resourceType"] ?? "Other"
         bar.responseStart = number("responseOffset").map { min(bar.end, start + $0) }
         bar.status = data["status"].flatMap { Int($0) }
@@ -600,7 +636,16 @@ struct DeveloperPerformanceProfile: Equatable {
         let after = dispatch.end - 0.000_5
         var frame: Double?
         // Records are in the order they began.
-        let first = events.firstIndex { $0.start >= after } ?? events.count
+        var low = 0, high = events.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if events[mid].start < after {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let first = low
         for index in first..<events.count {
             let event = events[index]
             if event.start > dispatch.end + 1_000 { break }
@@ -695,6 +740,25 @@ struct DeveloperPerformanceProfile: Equatable {
     private mutating func applyHides() {
         shown = hides.apply(to: events)
         shownRows = (shown.lazy.filter { !$0.isHidden }.map(\.row).max() ?? -1) + 1
+        rebuildShownIndex()
+    }
+
+    private mutating func rebuildShownIndex() {
+        guard shownRows > 0 else {
+            shownByRow = []
+            shownRowMaxEnd = []
+            return
+        }
+        var byRow = Array(repeating: [Int](), count: shownRows)
+        var maxEnds = Array(repeating: [Double](), count: shownRows)
+        for event in shown where !event.isHidden && event.row >= 0 && event.row < shownRows {
+            let r = event.row
+            byRow[r].append(event.id)
+            let prev = maxEnds[r].last ?? -Double.infinity
+            maxEnds[r].append(max(prev, event.end))
+        }
+        shownByRow = byRow
+        shownRowMaxEnd = maxEnds
     }
 
     // MARK: Time within a range
@@ -705,6 +769,9 @@ struct DeveloperPerformanceProfile: Equatable {
 
     /// The record's self time that falls inside `range`.
     func selfTime(_ event: DeveloperPerformanceEvent, in range: ClosedRange<Double>) -> Double {
+        if event.start >= range.lowerBound && event.end <= range.upperBound {
+            return event.selfTime
+        }
         let own = overlap(event, range)
         guard own > 0 else { return 0 }
         let lower = max(range.lowerBound, event.start)
@@ -806,8 +873,25 @@ struct DeveloperPerformanceProfile: Equatable {
     /// The record on flame chart `row` at `time`, or within `tolerance`
     /// of it for one too narrow to aim at.
     func event(at time: Double, row: Int, tolerance: Double = 0) -> DeveloperPerformanceEvent? {
+        guard row >= 0, row < shownByRow.count else { return nil }
+        let ids = shownByRow[row]
+        guard !ids.isEmpty else { return nil }
+        let maxEnds = shownRowMaxEnd[row]
+        let lowerLimit = time - tolerance
+        let upperLimit = time + tolerance
+        var low = 0, high = ids.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if maxEnds[mid] < lowerLimit {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
         var best: (event: DeveloperPerformanceEvent, distance: Double)?
-        for event in shown where event.row == row && !event.isHidden {
+        for idx in low..<ids.count {
+            let event = shown[ids[idx]]
+            if event.start > upperLimit { break }
             let distance = time < event.start ? event.start - time : time > event.end ? time - event.end : 0
             guard distance <= tolerance else { continue }
             if best == nil || distance < best!.distance || (distance == best!.distance && event.duration < best!.event.duration) {
@@ -817,22 +901,80 @@ struct DeveloperPerformanceProfile: Equatable {
         return best?.event
     }
 
+    private static let orderedCategories: [DeveloperPerformanceCategory] = [
+        .loading, .scripting, .rendering, .painting, .system,
+    ]
+
+    private static func categoryIndex(_ category: DeveloperPerformanceCategory) -> Int {
+        switch category {
+        case .loading: 0
+        case .scripting: 1
+        case .rendering: 2
+        case .painting: 3
+        case .system: 4
+        }
+    }
+
     /// The overview strip's activity chart: for each of `buckets` slices of
     /// the recording, how busy each category kept the page, from 0 to 1.
     func activity(buckets: Int) -> [[DeveloperPerformanceCategory: Double]] {
         guard buckets > 0, duration > 0 else { return [] }
-        var result = Array(repeating: [DeveloperPerformanceCategory: Double](), count: buckets)
         let width = duration / Double(buckets)
-        for event in events where event.selfTime > 0 && event.duration > 0 {
-            let first = max(0, min(buckets - 1, Int(event.start / width)))
-            let last = max(first, min(buckets - 1, Int(event.end / width)))
+        var grid = Array(repeating: 0.0, count: buckets * 5)
+
+        func addInterval(_ a: Double, _ b: Double, category: Int) {
+            guard b > a else { return }
+            let first = max(0, min(buckets - 1, Int(a / width)))
+            let last = max(first, min(buckets - 1, Int(b / width)))
             for bucket in first...last {
-                let slice = Double(bucket) * width...Double(bucket + 1) * width
-                let share = selfTime(event, in: slice) / width
-                if share > 0 { result[bucket][event.category, default: 0] += share }
+                let bStart = Double(bucket) * width
+                let bEnd = Double(bucket + 1) * width
+                let ov = min(b, bEnd) - max(a, bStart)
+                if ov > 0 {
+                    grid[bucket * 5 + category] += ov / width
+                }
             }
         }
-        return result.map { slice in slice.mapValues { min(1, $0) } }
+
+        for event in events where event.selfTime > 0 && event.duration > 0 {
+            let cat = Self.categoryIndex(event.category)
+            if event.children.isEmpty {
+                addInterval(event.start, event.end, category: cat)
+            } else {
+                var cursor = event.start
+                for childID in event.children {
+                    let child = events[childID]
+                    let cs = max(event.start, child.start)
+                    let ce = min(event.end, child.end)
+                    guard ce > cs else { continue }
+                    if cs > cursor {
+                        addInterval(cursor, cs, category: cat)
+                    }
+                    if ce > cursor {
+                        cursor = ce
+                    }
+                }
+                if event.end > cursor {
+                    addInterval(cursor, event.end, category: cat)
+                }
+            }
+        }
+
+        let categories = Self.orderedCategories
+        var result: [[DeveloperPerformanceCategory: Double]] = []
+        result.reserveCapacity(buckets)
+        for bucket in 0..<buckets {
+            var slice: [DeveloperPerformanceCategory: Double] = [:]
+            let base = bucket * 5
+            for c in 0..<5 {
+                let value = grid[base + c]
+                if value > 0 {
+                    slice[categories[c]] = min(1, value)
+                }
+            }
+            result.append(slice)
+        }
+        return result
     }
 }
 

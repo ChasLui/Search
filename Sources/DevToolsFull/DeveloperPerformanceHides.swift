@@ -25,28 +25,30 @@ struct DeveloperFlameHides: Equatable {
     func apply(to events: [DeveloperPerformanceEvent]) -> [DeveloperPerformanceEvent] {
         guard !isEmpty else { return events }
         var hidden = Array(repeating: false, count: events.count)
-        /// Under an entry whose children are hidden.
         var collapsed = Array(repeating: false, count: events.count)
-        /// The functions of entries above that hide their repeating children.
-        var repeats = Array(repeating: Set<String>(), count: events.count)
+        var repeats = repeating.isEmpty ? [] : Array(repeating: Set<String>(), count: events.count)
         var parents = Array(repeating: Int?.none, count: events.count)
         var rows = Array(repeating: -1, count: events.count)
         var hasHidden = Array(repeating: false, count: events.count)
+        var nearestShown = Array(repeating: Int?.none, count: events.count)
         for event in events {
             let id = event.id
             if let parent = event.parent, events.indices.contains(parent) {
                 collapsed[id] = collapsed[parent] || children.contains(parent)
-                repeats[id] = repeats[parent]
-                if repeating.contains(parent) { repeats[id].insert(events[parent].activity) }
+                if !repeating.isEmpty {
+                    repeats[id] = repeats[parent]
+                    if repeating.contains(parent) { repeats[id].insert(events[parent].activity) }
+                }
             }
-            hidden[id] = collapsed[id] || repeats[id].contains(event.activity)
-                || (functions.contains(event.activity) && !revealed.contains(id))
-            // The nearest ancestor shown.
-            var parent = event.parent
-            while let index = parent, events.indices.contains(index), hidden[index] { parent = events[index].parent }
+            hidden[id] = collapsed[id]
+                || (!repeating.isEmpty && repeats[id].contains(event.activity))
+                || (!functions.isEmpty && functions.contains(event.activity) && !revealed.contains(id))
+            let parent = event.parent.flatMap { events.indices.contains($0) ? nearestShown[$0] : $0 }
             if hidden[id] {
+                nearestShown[id] = parent
                 if let parent { hasHidden[parent] = true }
             } else {
+                nearestShown[id] = id
                 parents[id] = parent
                 rows[id] = parent.map { rows[$0] + 1 } ?? 0
             }
@@ -56,7 +58,8 @@ struct DeveloperFlameHides: Equatable {
                 id: event.id, type: event.type, title: event.title, detail: event.detail, category: event.category,
                 start: event.start, end: event.end, row: rows[event.id], parent: parents[event.id],
                 children: [], selfTime: 0, data: event.data, stack: event.stack,
-                isHidden: hidden[event.id], hidesChildren: hasHidden[event.id], frames: event.frames)
+                isHidden: hidden[event.id], hidesChildren: hasHidden[event.id], frames: event.frames,
+                activity: event.activity)
         }
         for event in laidOut where !event.isHidden {
             if let parent = event.parent { laidOut[parent].children.append(event.id) }

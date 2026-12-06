@@ -62,6 +62,7 @@ struct DeveloperSourceMap: Equatable {
     private(set) var mappings: [Mapping] = []
     /// Indices into `mappings`, ordered by source, original line and column.
     private var reverse: [Int] = []
+    private var sourceLookup: [String: Int] = [:]
 
     /// `mapURL` is where the map was read from (nil for a data: URL), which
     /// its relative `sources` resolve against; else the compiled file's.
@@ -80,11 +81,23 @@ struct DeveloperSourceMap: Equatable {
 
     init(json: [String: Any], base: String?) throws {
         try add(json, base: base, line: 0, column: 0, depth: 0)
-        // Stable: segments out of order on a line keep their order among equals.
-        mappings = mappings.enumerated().sorted {
-            ($0.element.generatedLine, $0.element.generatedColumn, $0.offset)
-                < ($1.element.generatedLine, $1.element.generatedColumn, $1.offset)
-        }.map(\.element)
+        var isSorted = true
+        if mappings.count > 1 {
+            for i in 1..<mappings.count {
+                let prev = mappings[i - 1], curr = mappings[i]
+                if (prev.generatedLine, prev.generatedColumn) > (curr.generatedLine, curr.generatedColumn) {
+                    isSorted = false
+                    break
+                }
+            }
+        }
+        if !isSorted {
+            // Stable: segments out of order on a line keep their order among equals.
+            mappings = mappings.enumerated().sorted {
+                ($0.element.generatedLine, $0.element.generatedColumn, $0.offset)
+                    < ($1.element.generatedLine, $1.element.generatedColumn, $1.offset)
+            }.map(\.element)
+        }
         let all = mappings
         reverse = all.indices.filter { all[$0].source != nil }.sorted {
             let left = all[$0], right = all[$1]
@@ -115,14 +128,17 @@ struct DeveloperSourceMap: Equatable {
         let content = json["sourcesContent"] as? [Any] ?? []
         // Sources already named by an earlier section keep their index.
         var indices: [Int] = []
+        indices.reserveCapacity(listed.count)
         for (index, item) in listed.enumerated() {
             let url = DeveloperSourceMapURL.source(item as? String ?? "", root: root, base: base)
             let text = content.indices.contains(index) ? content[index] as? String : nil
-            if let existing = sources.firstIndex(of: url) {
+            if let existing = sourceLookup[url] {
                 if sourcesContent[existing] == nil { sourcesContent[existing] = text }
                 indices.append(existing)
             } else {
-                indices.append(sources.count)
+                let nextIndex = sources.count
+                sourceLookup[url] = nextIndex
+                indices.append(nextIndex)
                 sources.append(url)
                 sourcesContent.append(text)
             }
@@ -138,6 +154,7 @@ struct DeveloperSourceMap: Equatable {
         names += (json["names"] as? [Any] ?? []).map { $0 as? String ?? "" }
         guard let text = json["mappings"] as? String else { return }
         guard let decoded = Self.decodeMappings(text) else { throw ParseError.badMappings }
+        mappings.reserveCapacity(mappings.count + decoded.count)
         for var mapping in decoded {
             if let source = mapping.source {
                 guard indices.indices.contains(source) else { continue }
@@ -272,7 +289,7 @@ struct DeveloperSourceMap: Equatable {
     /// line with no code moves on to the next one that has some, as
     /// Chrome's breakpoints do. A `column` keeps segments at or after it.
     func generated(source url: String, line: Int, column: Int? = nil) -> [Generated] {
-        guard let source = sources.firstIndex(of: url) else { return [] }
+        guard let source = sourceLookup[url] else { return [] }
         // The first segment of this source at or after the line.
         var low = 0, high = reverse.count
         while low < high {
@@ -299,7 +316,7 @@ struct DeveloperSourceMap: Equatable {
 
     /// The authored file's text, when the map carries it.
     func content(of url: String) -> String? {
-        sources.firstIndex(of: url).flatMap { sourcesContent[$0] }
+        sourceLookup[url].flatMap { sourcesContent[$0] }
     }
 
     /// The addresses of the map's ignore list.

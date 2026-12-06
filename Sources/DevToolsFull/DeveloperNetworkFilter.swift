@@ -16,6 +16,9 @@ struct DeveloperNetworkFilter {
         var text: String
         var regex: NSRegularExpression?
         var negative: Bool
+        var domainRegex: NSRegularExpression? = nil
+        var hasScheme = false
+        var sizeThreshold: Double? = nil
     }
 
     let clauses: [Clause]
@@ -57,11 +60,26 @@ struct DeveloperNetworkFilter {
                 let key = String(token[..<colon])
                 let value = String(token[token.index(after: colon)...])
                 if keys.contains(key) {
-                    clauses.append(Clause(key: key, text: value, negative: negative))
+                    var domainRegex: NSRegularExpression?
+                    var sizeThreshold: Double?
+                    if key == "domain" {
+                        let pattern = "^" + value.components(separatedBy: "*").map(NSRegularExpression.escapedPattern).joined(separator: ".*") + "$"
+                        domainRegex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+                    } else if key == "larger-than" {
+                        var text = value.lowercased()
+                        var multiplier = 1.0
+                        if text.hasSuffix("k") { multiplier = 1_000; text.removeLast() }
+                        else if text.hasSuffix("m") { multiplier = 1_000_000; text.removeLast() }
+                        if let quantity = Double(text) { sizeThreshold = quantity * multiplier }
+                    }
+                    clauses.append(Clause(key: key, text: value, negative: negative,
+                                          domainRegex: domainRegex, sizeThreshold: sizeThreshold))
                     continue
                 }
             }
-            clauses.append(Clause(text: String(token), negative: negative))
+            let text = String(token)
+            let hasScheme = text.contains(":") && URL(string: text)?.scheme != nil
+            clauses.append(Clause(text: text, negative: negative, hasScheme: hasScheme))
         }
         return clauses
     }
@@ -129,11 +147,15 @@ struct DeveloperNetworkFilter {
         }
         switch clause.key {
         case nil:
-            if URL(string: value)?.scheme != nil, value.contains(":") { return contains(request.url, value) }
+            if clause.hasScheme { return contains(request.url, value) }
             return contains(withoutScheme(request.url), value)
         case "domain":
+            let host = domain(request.url)
+            if let compiled = clause.domainRegex {
+                return compiled.firstMatch(in: host, range: NSRange(host.startIndex..., in: host)) != nil
+            }
             let pattern = "^" + value.components(separatedBy: "*").map(NSRegularExpression.escapedPattern).joined(separator: ".*") + "$"
-            return domain(request.url).range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+            return host.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
         case "has-response-header": return extra.responseHeaders.contains(value.lowercased())
         case "has-request-header": return extra.requestHeaders.contains(value.lowercased())
         case "is":
@@ -144,12 +166,10 @@ struct DeveloperNetworkFilter {
             default: return contains(withoutScheme(request.url), "is:" + value)
             }
         case "larger-than":
-            var text = value.lowercased()
-            var multiplier = 1.0
-            if text.hasSuffix("k") { multiplier = 1_000; text.removeLast() }
-            else if text.hasSuffix("m") { multiplier = 1_000_000; text.removeLast() }
-            guard let quantity = Double(text) else { return contains(withoutScheme(request.url), "larger-than:" + value) }
-            return Double(request.bytes ?? 0) >= quantity * multiplier
+            if let threshold = clause.sizeThreshold {
+                return Double(request.bytes ?? 0) >= threshold
+            }
+            return contains(withoutScheme(request.url), "larger-than:" + value)
         case "method": return request.method == value
         case "mime-type": return request.mimeType == value
         case "priority": return extra.priority?.caseInsensitiveCompare(value) == .orderedSame
@@ -285,14 +305,21 @@ enum DeveloperNetworkColumn: String, CaseIterable, Identifiable, Codable {
             }
         }
         if column.numeric || column == .waterfall {
-            return stableSort(rows, ascending: ascending) { left, right in
-                let a = number(left), b = number(right)
-                return a == b ? .orderedSame : (a < b ? .orderedAscending : .orderedDescending)
+            let keys = rows.map(number)
+            let order = rows.indices.sorted { left, right in
+                let a = keys[left], b = keys[right]
+                if a == b { return left < right }
+                return ascending ? a < b : a > b
             }
+            return order.map { rows[$0] }
         }
-        return stableSort(rows, ascending: ascending) { left, right in
-            value(column, left, extras[left.id]).localizedStandardCompare(value(column, right, extras[right.id]))
+        let keys = rows.map { value(column, $0, extras[$0.id]) }
+        let order = rows.indices.sorted { left, right in
+            let cmp = keys[left].localizedStandardCompare(keys[right])
+            if cmp == .orderedSame { return left < right }
+            return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
         }
+        return order.map { rows[$0] }
     }
 
     /// Ties keep the order the requests were made in, either way round.
@@ -425,9 +452,13 @@ enum DeveloperNetworkListColumn: Hashable, Identifiable {
         case .standard(let standard):
             return DeveloperNetworkColumn.sort(rows, by: standard, ascending: ascending, extras: extras, waterfall: waterfall)
         case .header, .requestHeader:
-            return DeveloperNetworkColumn.stableSort(rows, ascending: ascending) { left, right in
-                value(column, left, extras[left.id]).localizedStandardCompare(value(column, right, extras[right.id]))
+            let keys = rows.map { value(column, $0, extras[$0.id]) }
+            let order = rows.indices.sorted { left, right in
+                let cmp = keys[left].localizedStandardCompare(keys[right])
+                if cmp == .orderedSame { return left < right }
+                return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
             }
+            return order.map { rows[$0] }
         }
     }
 
