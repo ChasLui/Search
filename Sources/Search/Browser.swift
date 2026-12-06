@@ -816,6 +816,14 @@ final class Browser: NSObject, ObservableObject {
                 guess()
             }
             warmBlank()
+            if !Store.testing {
+                if newValue.isEmpty {
+                    DNSPrefetch.cancel()
+                } else if !privateWindow, active?.shy != true, ending != nil,
+                          let top = offers.first, top.kind == .visited || top.kind == .bookmark {
+                    DNSPrefetch.schedule(url: top.url, isPrivate: false)
+                }
+            }
         }
     }
     let typing = FieldState()
@@ -2678,6 +2686,7 @@ final class Browser: NSObject, ObservableObject {
         // (ProxyNetwork.session: extensions from the Web Store, update
         // checks), kept in ~/Library/Caches beside WebKit's (idea 1438).
         URLCache.shared.removeAllCachedResponses()
+        ProxyNetwork.clearCache()
         cleared.notify(queue: .main, execute: done)
         announce("Cache cleared")
     }
@@ -2703,23 +2712,17 @@ final class Browser: NSObject, ObservableObject {
             archive.clear(since: cutoff)
         }
         if let cutoff {
-            // A partial clear: where files came from in the range, and the
-            // copies Backups kept of the rows of tabs from that day on.
             Shared.forgetDownloadAddresses(of: profileID, since: cutoff)
             Backups.wipe(since: cutoff, calendar: calendar)
+            ProxyNetwork.clearCache(since: cutoff)
         } else {
-            // Where links went is a list of where you have been, too.
             let choices = LinkChooser.cleared(prefs.linkChoices, spaces: Set(forgotten))
             if choices != prefs.linkChoices { prefs.linkChoices = choices }
-            // The sites' icons are a list of where you have been, too, and so
-            // are the searches learned from sites visited (SiteSearch.swift).
-            // Every space shares them, so they go whichever history does.
             Favicons.shared.forgetAll()
             SiteSearch.forget()
             Shared.forgetDownloadAddresses(of: profileID)
-            // The copies Backups keeps of every row of tabs are where you have
-            // been too: all of them go, whichever history was cleared.
             Backups.wipe()
+            ProxyNetwork.clearCache()
         }
         switch span {
         case .lastHour: announce("Cleared the last hour", localizedKey: "announcement.history_cleared_last_hour")
@@ -4067,6 +4070,13 @@ final class Browser: NSObject, ObservableObject {
     /// `record`: another window's, from windows.json or ⇧⌘T, or a new
     /// window's, empty.
     init(record: WindowRecord?, websitePopup: Bool = false, privateWindow: Bool = false) {
+        let first = !Browser.booted
+        Browser.booted = true
+        if first {
+            Shield.shared.enabled = Shared.prefs.shielded
+            Shield.shared.compile()
+            CustomFilters.shared.start()
+        }
         self.privateWindow = privateWindow
         self.websitePopup = websitePopup
         // The profile of the space the window shows: the one it was in, or
@@ -4085,18 +4095,13 @@ final class Browser: NSObject, ObservableObject {
             : { let home = Profiles.shared.profile(profile).home
                 return loaded.contains { $0.id == home } ? home : loaded.first?.id ?? home }()
         super.init()
-        let first = !Browser.booted
-        Browser.booted = true
         // The session files of a profile are its oldest window's: the first
         // window's, and a window of a profile no open window is in.
         // A pop-up window never holds a profile's session files.
         usesFiles = regularWindow && (record == nil || !Browsers.all.contains { $0.profileID == profile && $0.usesFiles && !$0.isPopup })
         if first {
             Spaces.seedHistories()
-            Shield.shared.enabled = prefs.shielded
-            Shield.shared.compile()
             CaptivePortal.shared.setEnabled(prefs.detectsCaptivePortals)
-            CustomFilters.shared.start()
             if #available(macOS 15.4, *) { Extensions.shared.start(for: self) }
             if prefs.bench {
                 Bench.shared.start(for: self)
@@ -8794,7 +8799,7 @@ final class Browser: NSObject, ObservableObject {
         } else if mayWait, !foreground, prefs.lazyTabs, page == nil {
             tab.restore(url: url, title: "")
         } else {
-            tab.go(to: url)
+            tab.go(to: url, immediate: foreground)
         }
         if foreground {
             leaving()

@@ -260,6 +260,13 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
     /// Failed writes in a row, and the one try waiting for each store.
     private var retries = CookieWriteRetries()
     private var retrying: [String: Task<Void, Never>] = [:]
+    private var inFlightSaves: Set<String> = []
+    private var pendingResave: Set<String> = []
+
+    private nonisolated static let ioQueue = DispatchQueue(label: "Search.SessionCookies.io", qos: .utility)
+    private nonisolated static let ioLock = NSLock()
+    nonisolated(unsafe) private static var ioGeneration: [String: Int] = [:]
+    nonisolated(unsafe) private static var cleanedLeftoversOnce = false
 
     private static func key(_ store: WKWebsiteDataStore) -> String {
         store.identifier?.uuidString.lowercased() ?? "default"
@@ -339,31 +346,55 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
         let key = Self.key(store)
         guard watched[key] == nil else { return }
         watched[key] = store
-        Self.clearLeftovers(key)
-        if Self.startsFresh { Self.remove(key) }
-        let saved = Self.startsFresh ? nil : Self.read(key)
-        if let saved { written[key] = saved }
-        let back = saved?.fresh() ?? []
-        if !back.isEmpty {
-            // Before the page that wants them loads: a tab's first load waits
-            // for this (beforeLoad), and no save is made meanwhile. Only
-            // those the store has nothing of that would go out with them: a
-            // cookie of the same name already there (one with an expiry,
-            // kept by WebKit itself) is newer than the file. Until #1953 the
-            // jar was read and the cookies set a round trip later, while a
-            // tab brought back at launch was already loading: a session
-            // cookie its response had just set could be set back over with
-            // the file's older one.
+        Self.clearAllLeftoversOnce()
+        if Self.startsFresh {
+            Self.ioQueue.async { Self.remove(key) }
+        } else if access(Self.file(key).path, F_OK) == 0 {
             let asked = generation[key, default: 0]
             beginRestore(key)
-            Task { @MainActor [weak self] in await self?.bringBack(key, back, asked: asked) }
-        } else if saved != nil {
-            // Too old to bring back: not kept either.
-            Self.remove(key)
-            written[key] = nil
+            Task { @MainActor [weak self] in await self?.loadAndBringBack(key, asked: asked) }
         }
         store.httpCookieStore.add(self)
         watchInput()
+    }
+
+    private func loadAndBringBack(_ key: String, asked: Int) async {
+        defer { endRestore(key) }
+        guard let store = watched[key] else { return }
+        let jar = store.httpCookieStore
+        let still = { [unowned self] in self.generation[key, default: 0] == asked && self.watched[key] === store }
+        guard still() else { return }
+        async let savedTask: SavedCookies? = Self.readOffMain(key)
+        async let jarTask: [HTTPCookie] = jar.allCookies()
+        let (saved, initialCookies) = await (savedTask, jarTask)
+        guard still() else { return }
+        guard let saved else { return }
+        let back = saved.fresh()
+        guard !back.isEmpty else {
+            Self.ioQueue.async {
+                let current = Self.ioLock.withLock { Self.ioGeneration[key] ?? 0 }
+                if current == asked { Self.remove(key) }
+            }
+            written[key] = nil
+            return
+        }
+        written[key] = saved
+        var all = initialCookies
+        if pagesLetGo(key) {
+            all = await jar.allCookies()
+            guard still() else { return }
+        }
+        let missing = SavedCookies.missing(back, from: all)
+        await withTaskGroup(of: Void.self) { group in
+            for cookie in missing {
+                group.addTask { @MainActor in
+                    guard still() else { return }
+                    await jar.setCookie(cookie)
+                }
+            }
+        }
+        let now = Self.networkProcess(of: store)
+        if now != 0 { networkSeen[key] = now }
     }
 
     private func watchInput() {
@@ -375,15 +406,38 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
         }
     }
 
-    /// A click or a key: every store watched is read for a minute. Only a
-    /// date is changed here, on every key; the reading is the timer's.
+    private func activeStoreKeys() -> Set<String> {
+        var keys = Set<String>()
+        for browser in Browsers.all {
+            let visible = browser.visibleTabIDs
+            for tab in browser.tabs where visible.contains(tab.id) && tab.store.isPersistent {
+                let key = Self.key(tab.store)
+                if watched[key] != nil { keys.insert(key) }
+            }
+            if let peek = browser.peekTab, browser.peekInFront, peek.store.isPersistent {
+                let key = Self.key(peek.store)
+                if watched[key] != nil { keys.insert(key) }
+            }
+        }
+        for little in LittleWindow.all where little.tab.store.isPersistent {
+            let key = Self.key(little.tab.store)
+            if watched[key] != nil { keys.insert(key) }
+        }
+        return keys
+    }
+
     private func acted(scroll: Bool = false) {
         let now = Date()
         if scroll {
             guard CookiePolls.scrollArms(last: scrolled, now: now) else { return }
             scrolled = now
         }
-        for key in watched.keys { polls.arm(key, at: now) }
+        let targets = activeStoreKeys()
+        if targets.isEmpty {
+            for key in watched.keys { polls.arm(key, at: now) }
+        } else {
+            for key in targets { polls.arm(key, at: now) }
+        }
         poll()
     }
 
@@ -393,7 +447,6 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
         poll()
     }
 
-    /// One loop for every store, while any is armed; gone when none is.
     private func poll() {
         guard polling == nil, !polls.idle else { return }
         polling = Task { @MainActor [weak self] in
@@ -402,7 +455,15 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
                 if Task.isCancelled { return }
                 let due = self.polls.due()
                 if due.isEmpty { self.polling = nil; return }
-                for key in due { await self.save(key) }
+                for key in due {
+                    self.waiting[key]?.cancel()
+                    self.waiting[key] = nil
+                }
+                await withTaskGroup(of: Void.self) { group in
+                    for key in due {
+                        group.addTask { @MainActor in await self.save(key) }
+                    }
+                }
             }
         }
     }
@@ -427,7 +488,7 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
         let jars = keys.compactMap { watched[$0]?.httpCookieStore }
         Task { @MainActor [weak self] in
             await withTaskGroup(of: Void.self) { group in
-                for key in keys { group.addTask { @MainActor in await self?.save(key) } }
+                for key in keys { group.addTask { @MainActor in await self?.save(key, force: true) } }
                 // The store's own cookies, those with an expiry, on disk
                 // before the network process goes: a sign-in a site rotated
                 // a moment ago (Google's __Secure-1PSIDTS, SIDCC) isn't
@@ -452,8 +513,11 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
         retries.succeeded(key)
         written[key] = nil
         polls.disarm(key)
-        generation[key, default: 0] += 1
-        Self.remove(key)
+        let nextGen = generation[key, default: 0] + 1
+        generation[key] = nextGen
+        Self.ioLock.withLock { Self.ioGeneration[key] = nextGen }
+        pendingResave.remove(key)
+        Self.ioQueue.async { Self.remove(key) }
     }
 
     nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
@@ -473,45 +537,73 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
         }
     }
 
-    private func save(_ key: String) async {
+    private func save(_ key: String, force: Bool = false) async {
+        guard watched[key] != nil else { return }
+        if inFlightSaves.contains(key) {
+            pendingResave.insert(key)
+            if !force { return }
+            while inFlightSaves.contains(key) && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            guard !Task.isCancelled else { return }
+        }
+        inFlightSaves.insert(key)
+        defer {
+            inFlightSaves.remove(key)
+            if pendingResave.remove(key) != nil, !quitSave, watched[key] != nil {
+                changed(key)
+            }
+        }
+        await performSave(key)
+    }
+
+    private func performSave(_ key: String) async {
         guard let store = watched[key] else { return }
         let asked = generation[key, default: 0]
         let all = await store.httpCookieStore.allCookies()
-        // Forgotten meanwhile: what was read is what was being cleared.
         guard !Task.isCancelled, generation[key, default: 0] == asked else { return }
-        // Being filled again from the file: what was read may be the jar
-        // before that, and isn't written over it.
         if restores.busy(key) { return }
-        // Read from a network process started since the last look: its jar
-        // lost every session cookie with the old one. Not written over the
-        // file; what the file holds is put back instead.
         if restarted(key) {
             if let back = written[key]?.fresh(), !back.isEmpty {
                 beginRestore(key)
-                // The jar read again, not `all`: a page may have set one of
-                // them since (#1953).
                 await bringBack(key, back, asked: asked)
             }
             return
         }
         if Self.startsFresh {
             written[key] = nil
-            Self.remove(key)
+            Self.ioQueue.async {
+                let current = Self.ioLock.withLock { Self.ioGeneration[key] ?? 0 }
+                if current == asked { Self.remove(key) }
+            }
             return
         }
-        let now = SavedCookies.keeping(all)
-        if let before = written[key], before.same(as: now) { return }
-        if now.cookies.isEmpty {
-            Self.remove(key)
-            written[key] = now
-            return
+        let previous = written[key]
+        let result: (saved: SavedCookies, changed: Bool, ok: Bool) = await withCheckedContinuation { continuation in
+            Self.ioQueue.async {
+                let now = SavedCookies.keeping(all)
+                if let previous, previous.same(as: now) {
+                    continuation.resume(returning: (now, false, true))
+                    return
+                }
+                let current = Self.ioLock.withLock { Self.ioGeneration[key] ?? 0 }
+                guard current == asked else {
+                    continuation.resume(returning: (now, false, false))
+                    return
+                }
+                if now.cookies.isEmpty {
+                    Self.remove(key)
+                    continuation.resume(returning: (now, true, true))
+                    return
+                }
+                let ok = Self.write(now, key)
+                continuation.resume(returning: (now, true, ok))
+            }
         }
-        // Only what reached the disk counts as written: a write that failed
-        // (a full disk) is tried again, rather than taken as done until the
-        // jar changes again; later and later while it keeps failing
-        // (CookieWriteRetries, idea 1518).
-        if Self.write(now, key) {
-            written[key] = now
+        guard !Task.isCancelled, generation[key, default: 0] == asked else { return }
+        guard result.changed else { return }
+        if result.ok {
+            written[key] = result.saved
             retries.succeeded(key)
             retrying[key]?.cancel()
             retrying[key] = nil
@@ -656,6 +748,30 @@ final class SessionCookies: NSObject, WKHTTPCookieStoreObserver {
     nonisolated private static func read(_ key: String) -> SavedCookies? {
         guard let data = try? Data(contentsOf: file(key)) else { return nil }
         return try? JSONDecoder().decode(SavedCookies.self, from: data)
+    }
+
+    nonisolated private static func readOffMain(_ key: String) async -> SavedCookies? {
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                continuation.resume(returning: read(key))
+            }
+        }
+    }
+
+    nonisolated private static func clearAllLeftoversOnce() {
+        let shouldRun = ioLock.withLock { () -> Bool in
+            guard !cleanedLeftoversOnce else { return false }
+            cleanedLeftoversOnce = true
+            return true
+        }
+        guard shouldRun else { return }
+        ioQueue.async {
+            let folder = Store.folder
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return }
+            for name in names where name.hasPrefix(".session-cookies-") && name.hasSuffix(".writing") {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+            }
+        }
     }
 
     nonisolated private static func remove(_ key: String) {

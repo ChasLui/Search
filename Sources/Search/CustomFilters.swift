@@ -7,8 +7,27 @@ final class CustomFilters: ObservableObject {
     static let shared = CustomFilters()
     nonisolated static let identifierPrefix = "office-shield-custom-"
     private static let manifestKey = "shield.customLists"
+    private static let validatorsKey = "shield.listValidators"
     private static let day: TimeInterval = 24 * 60 * 60
+    private static let maxConcurrentDownloads = 4
     private nonisolated static let sizeLimit = 50_000_000
+
+    struct Validator: Codable, Equatable, Sendable {
+        var etag: String?
+        var lastModified: String?
+        var sha256: String?
+    }
+
+    enum FetchOutcome: Sendable {
+        case notModified(etag: String?, lastModified: String?)
+        case updated(Data, etag: String?, lastModified: String?)
+    }
+
+    private struct DownloadWriteResult: Sendable {
+        let wrote: Bool
+        let validator: Validator
+        let modified: Date?
+    }
 
     @Published private(set) var enabled: Bool
     @Published private(set) var myFilters: String
@@ -26,8 +45,9 @@ final class CustomFilters: ObservableObject {
     private let store: WKContentRuleListStore?
     private let shield: Shield
     private let onPrepare: () -> Void
-    private let fetch: (URL) async throws -> Data
+    private let conditionalFetch: (URL, Validator?) async throws -> FetchOutcome
     private var attempts: [String: Double]
+    private var validators: [String: Validator]
     private var compilation: Task<Void, Never>?
     private var startupManifest: Manifest?
     private var installed: [String: WKContentRuleList] = [:]
@@ -40,21 +60,37 @@ final class CustomFilters: ObservableObject {
                   store: WKContentRuleListStore.default(), shield: .shared)
     }
 
-    init(settings: UserDefaults, cache: URL, store: WKContentRuleListStore?, shield: Shield,
-         onPrepare: @escaping () -> Void = {},
-         fetch: @escaping (URL) async throws -> Data = CustomFilters.download) {
+    convenience init(settings: UserDefaults, cache: URL, store: WKContentRuleListStore?, shield: Shield,
+                     onPrepare: @escaping () -> Void = {},
+                     fetch: ((URL) async throws -> Data)? = nil) {
+        let wrapped: (URL, Validator?) async throws -> FetchOutcome
+        if let fetch {
+            wrapped = { url, _ in
+                .updated(try await fetch(url), etag: nil, lastModified: nil)
+            }
+        } else {
+            wrapped = CustomFilters.downloadConditional
+        }
+        self.init(conditionalFetch: wrapped, settings: settings, cache: cache, store: store, shield: shield, onPrepare: onPrepare)
+    }
+
+    init(conditionalFetch: @escaping (URL, Validator?) async throws -> FetchOutcome,
+         settings: UserDefaults, cache: URL, store: WKContentRuleListStore?, shield: Shield,
+         onPrepare: @escaping () -> Void = {}) {
         self.settings = settings
         self.cache = cache
         self.store = store
         self.shield = shield
         self.onPrepare = onPrepare
-        self.fetch = fetch
+        self.conditionalFetch = conditionalFetch
         enabled = settings.bool(forKey: "shield.custom")
         myFilters = settings.string(forKey: "shield.myFilters") ?? ""
         lists = (settings.stringArray(forKey: "shield.lists") ?? []).filter {
             Self.subscriptionURL($0) != nil
         }
         attempts = settings.dictionary(forKey: "shield.listAttempts") as? [String: Double] ?? [:]
+        validators = settings.data(forKey: Self.validatorsKey)
+            .flatMap { try? PropertyListDecoder().decode([String: Validator].self, from: $0) } ?? [:]
     }
 
     func start() {
@@ -124,11 +160,21 @@ final class CustomFilters: ObservableObject {
         settings.set(lists, forKey: "shield.lists")
         attempts[list] = nil
         settings.set(attempts, forKey: "shield.listAttempts")
+        validators[list] = nil
+        saveValidators()
         listTrouble[list] = nil
         lastUpdated[list] = nil
         try? FileManager.default.removeItem(at: cacheFile(for: list))
         compile()
         scheduleRefresh()
+    }
+
+    private func saveValidators() {
+        if validators.isEmpty {
+            settings.removeObject(forKey: Self.validatorsKey)
+        } else if let data = try? PropertyListEncoder().encode(validators) {
+            settings.set(data, forKey: Self.validatorsKey)
+        }
     }
 
     func updateNow() { update(force: true) }
@@ -141,30 +187,93 @@ final class CustomFilters: ObservableObject {
         nextRefresh?.cancel()
         refreshing = true
         refresh = Task {
-            // Compile from the cache first so a slow subscription never
-            // holds up the rules already available on this Mac.
+            let nowStamp = Date().timeIntervalSince1970
+            for list in due where lists.contains(list) && Self.subscriptionURL(list) != nil {
+                attempts[list] = nowStamp
+            }
+            settings.set(attempts, forKey: "shield.listAttempts")
+
             var changed = false
-            for list in due {
-                guard !Task.isCancelled else { return }
-                guard lists.contains(list), let url = Self.subscriptionURL(list) else { continue }
-                attempts[list] = Date().timeIntervalSince1970
-                settings.set(attempts, forKey: "shield.listAttempts")
-                do {
-                    let data = try await fetch(url)
-                    guard !Task.isCancelled else { return }
-                    guard lists.contains(list) else { continue }
-                    if data.count > Self.sizeLimit { throw FilterError.tooLarge }
-                    guard String(data: data, encoding: .utf8) != nil else { throw FilterError.encoding }
-                    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
-                    try data.write(to: cacheFile(for: list), options: .atomic)
-                    changed = true
-                    lastUpdated[list] = cachedDate(for: list)
-                    listTrouble[list] = nil
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    if lists.contains(list) { listTrouble[list] = error.localizedDescription }
+            var validatorsChanged = false
+            var nextIndex = 0
+
+            await withTaskGroup(of: (String, Result<DownloadWriteResult, Error>).self) { group in
+                @MainActor func enqueueNext() {
+                    while nextIndex < due.count {
+                        let list = due[nextIndex]
+                        nextIndex += 1
+                        guard lists.contains(list), let url = Self.subscriptionURL(list) else { continue }
+                        let target = cacheFile(for: list)
+                        let cacheDir = cache
+                        let existingValidator = FileManager.default.fileExists(atPath: target.path) ? validators[list] : nil
+                        let fetchFn = self.conditionalFetch
+                        group.addTask { @MainActor in
+                            do {
+                                let outcome = try await fetchFn(url, existingValidator)
+                                guard !Task.isCancelled else { return (list, .failure(CancellationError())) }
+                                switch outcome {
+                                case .notModified(let etag, let lastModified):
+                                    let modified = try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                                    let updatedValidator = Validator(
+                                        etag: etag ?? existingValidator?.etag,
+                                        lastModified: lastModified ?? existingValidator?.lastModified,
+                                        sha256: existingValidator?.sha256
+                                    )
+                                    return (list, .success(DownloadWriteResult(wrote: false, validator: updatedValidator, modified: modified)))
+                                case .updated(let data, let etag, let lastModified):
+                                    let stored = try await Task.detached(priority: .utility) {
+                                        try Self.validateAndStore(
+                                            data: data,
+                                            to: target,
+                                            in: cacheDir,
+                                            existingSHA: existingValidator?.sha256
+                                        )
+                                    }.value
+                                    let updatedValidator = Validator(
+                                        etag: etag,
+                                        lastModified: lastModified,
+                                        sha256: stored.sha256
+                                    )
+                                    return (list, .success(DownloadWriteResult(wrote: stored.wrote, validator: updatedValidator, modified: stored.modified)))
+                                }
+                            } catch {
+                                return (list, .failure(error))
+                            }
+                        }
+                        return
+                    }
+                }
+
+                for _ in 0..<min(Self.maxConcurrentDownloads, due.count) {
+                    enqueueNext()
+                }
+
+                while let (list, result) = await group.next() {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        return
+                    }
+                    if lists.contains(list) {
+                        switch result {
+                        case .success(let info):
+                            if info.wrote { changed = true }
+                            if validators[list] != info.validator {
+                                validators[list] = info.validator
+                                validatorsChanged = true
+                            }
+                            lastUpdated[list] = info.modified ?? cachedDate(for: list)
+                            listTrouble[list] = nil
+                        case .failure(let error):
+                            if !(error is CancellationError) {
+                                listTrouble[list] = error.localizedDescription
+                            }
+                        }
+                    }
+                    enqueueNext()
                 }
             }
+            guard !Task.isCancelled else { return }
+            if validatorsChanged { saveValidators() }
             if changed { compile() }
             refresh = nil
             refreshing = false
@@ -226,11 +335,25 @@ final class CustomFilters: ObservableObject {
     }
 
     private func restore(_ manifest: Manifest) async -> [WKContentRuleList]? {
-        guard Set(manifest.identifiers).count == manifest.identifiers.count else { return nil }
+        guard let store, Set(manifest.identifiers).count == manifest.identifiers.count else { return nil }
+        for identifier in manifest.identifiers where !identifier.hasPrefix(Self.identifierPrefix) {
+            return nil
+        }
+        var ordered = Array<WKContentRuleList?>(repeating: nil, count: manifest.identifiers.count)
+        await withTaskGroup(of: (Int, WKContentRuleList?).self) { group in
+            for (index, identifier) in manifest.identifiers.enumerated() {
+                group.addTask { @MainActor in
+                    (index, try? await store.contentRuleList(forIdentifier: identifier))
+                }
+            }
+            for await (index, list) in group {
+                ordered[index] = list
+            }
+        }
         var lists: [WKContentRuleList] = []
-        for identifier in manifest.identifiers {
-            guard identifier.hasPrefix(Self.identifierPrefix), let store,
-                  let list = try? await store.contentRuleList(forIdentifier: identifier) else { return nil }
+        lists.reserveCapacity(ordered.count)
+        for list in ordered {
+            guard let list else { return nil }
             lists.append(list)
         }
         return lists
@@ -243,9 +366,16 @@ final class CustomFilters: ObservableObject {
         if enabled { update(force: false) }
     }
 
-    private func install(_ lists: [WKContentRuleList], count: Int, skipped: Int) {
+    private func install(_ lists: [WKContentRuleList], count: Int, skipped: Int, removeStale: Bool = false) async {
         installed = Dictionary(uniqueKeysWithValues: lists.map { ($0.identifier, $0) })
         shield.setCustomList(lists)
+        if removeStale, let store {
+            let identifiers = Set(installed.keys)
+            for old in await store.availableIdentifiers() ?? []
+                where old.hasPrefix(Self.identifierPrefix) && !identifiers.contains(old) {
+                try? await store.removeContentRuleList(forIdentifier: old)
+            }
+        }
         ruleCount = count
         skippedCount = skipped
         trouble = nil
@@ -292,7 +422,7 @@ final class CustomFilters: ObservableObject {
                     let restored = manifest.fingerprint == fingerprint ? await restore(manifest) : nil
                     guard current == revision else { continue }
                     if let restored {
-                        install(restored, count: manifest.count, skipped: manifest.skipped)
+                        await install(restored, count: manifest.count, skipped: manifest.skipped)
                     }
                     finishStartupLookup()
                     guard current == revision else { continue }
@@ -305,26 +435,36 @@ final class CustomFilters: ObservableObject {
                         try Prepared(text: text, files: files)
                     }.value
                     guard current == revision else { continue }
-                    var lists: [WKContentRuleList] = []
-                    for chunk in prepared.chunks {
-                        lists.append(try await compiledList(chunk))
+                    let chunks = prepared.chunks
+                    let lists: [WKContentRuleList]
+                    if chunks.count <= 1 {
+                        var single: [WKContentRuleList] = []
+                        for chunk in chunks {
+                            single.append(try await compiledList(chunk))
+                            guard current == revision else { continue prepare }
+                        }
+                        lists = single
+                    } else {
+                        lists = try await withThrowingTaskGroup(of: (Int, WKContentRuleList).self) { group in
+                            for (index, chunk) in chunks.enumerated() {
+                                group.addTask { @MainActor in
+                                    (index, try await self.compiledList(chunk))
+                                }
+                            }
+                            var ordered = Array<WKContentRuleList?>(repeating: nil, count: chunks.count)
+                            for try await (index, list) in group {
+                                ordered[index] = list
+                            }
+                            return ordered.compactMap { $0 }
+                        }
                         guard current == revision else { continue prepare }
                     }
-                    // Keep the last working set installed until every new
-                    // chunk is ready, including the copies of the exceptions.
-                    install(lists, count: prepared.count, skipped: prepared.skipped)
                     let manifest = Manifest(fingerprint: fingerprint, identifiers: lists.map(\.identifier),
                                             count: prepared.count, skipped: prepared.skipped)
                     if let data = try? PropertyListEncoder().encode(manifest) {
                         settings.set(data, forKey: Self.manifestKey)
                     }
-                    if let store {
-                        let identifiers = Set(installed.keys)
-                        for old in await store.availableIdentifiers() ?? []
-                            where old.hasPrefix(Self.identifierPrefix) && !identifiers.contains(old) {
-                            try? await store.removeContentRuleList(forIdentifier: old)
-                        }
-                    }
+                    await install(lists, count: prepared.count, skipped: prepared.skipped, removeStale: true)
                 } catch {
                     guard current == revision else { continue }
                     trouble = error.localizedDescription
@@ -364,30 +504,120 @@ final class CustomFilters: ObservableObject {
         }
     }
 
-    private nonisolated static func download(_ url: URL) async throws -> Data {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 60
-        config.httpShouldSetCookies = false
-        config.urlCredentialStorage = nil
-        ProxyNetwork.stamp(config)
+    private nonisolated static var downloadSession: URLSession {
+        ProxyNetwork.kept("custom-filters") {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 60
+            config.httpShouldSetCookies = false
+            config.httpCookieStorage = nil
+            config.urlCredentialStorage = nil
+            config.urlCache = nil
+            config.httpMaximumConnectionsPerHost = 4
+            ProxyNetwork.stamp(config)
+            return URLSession(configuration: config)
+        }
+    }
+
+    private nonisolated static func validateAndStore(
+        data: Data,
+        to target: URL,
+        in cacheDir: URL,
+        existingSHA: String?
+    ) throws -> (wrote: Bool, sha256: String, modified: Date?) {
+        if data.count > sizeLimit { throw FilterError.tooLarge }
+        guard isValidUTF8(data) else { throw FilterError.encoding }
+        let digest = hash(data)
+        if let existingSHA, existingSHA == digest, FileManager.default.fileExists(atPath: target.path) {
+            let modified = try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            return (false, digest, modified)
+        }
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try data.write(to: target, options: .atomic)
+        let modified = try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        return (true, digest, modified)
+    }
+
+    private nonisolated static func isValidUTF8(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return true }
+            var i = 0
+            let n = raw.count
+            while i < n {
+                let b0 = base[i]
+                if b0 < 0x80 {
+                    i += 1
+                } else if b0 >= 0xC2 && b0 <= 0xDF {
+                    guard i + 1 < n, (base[i + 1] & 0xC0) == 0x80 else { return false }
+                    i += 2
+                } else if b0 == 0xE0 {
+                    guard i + 2 < n, base[i + 1] >= 0xA0 && base[i + 1] <= 0xBF, (base[i + 2] & 0xC0) == 0x80 else { return false }
+                    i += 3
+                } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+                    guard i + 2 < n, (base[i + 1] & 0xC0) == 0x80, (base[i + 2] & 0xC0) == 0x80 else { return false }
+                    i += 3
+                } else if b0 == 0xED {
+                    guard i + 2 < n, base[i + 1] >= 0x80 && base[i + 1] <= 0x9F, (base[i + 2] & 0xC0) == 0x80 else { return false }
+                    i += 3
+                } else if b0 == 0xF0 {
+                    guard i + 3 < n, base[i + 1] >= 0x90 && base[i + 1] <= 0xBF, (base[i + 2] & 0xC0) == 0x80, (base[i + 3] & 0xC0) == 0x80 else { return false }
+                    i += 4
+                } else if b0 >= 0xF1 && b0 <= 0xF3 {
+                    guard i + 3 < n, (base[i + 1] & 0xC0) == 0x80, (base[i + 2] & 0xC0) == 0x80, (base[i + 3] & 0xC0) == 0x80 else { return false }
+                    i += 4
+                } else if b0 == 0xF4 {
+                    guard i + 3 < n, base[i + 1] >= 0x80 && base[i + 1] <= 0x8F, (base[i + 2] & 0xC0) == 0x80, (base[i + 3] & 0xC0) == 0x80 else { return false }
+                    i += 4
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    nonisolated static func downloadConditional(_ url: URL, validator: Validator?) async throws -> FetchOutcome {
         let watcher = DownloadWatcher()
-        let session = URLSession(configuration: config, delegate: watcher, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: url)
+        if let etag = validator?.etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let lastModified = validator?.lastModified, !lastModified.isEmpty {
+            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
         let result: (URL, URLResponse)
         do {
-            result = try await session.download(from: url, delegate: watcher)
+            result = try await downloadSession.download(for: request, delegate: watcher)
         } catch {
             if watcher.exceededLimit { throw FilterError.tooLarge }
             throw error
         }
         let (file, response) = result
         defer { try? FileManager.default.removeItem(at: file) }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+        guard let http = response as? HTTPURLResponse,
               response.url?.scheme?.lowercased() == "https" else { throw FilterError.refused }
+        if http.statusCode == 304 {
+            return .notModified(
+                etag: http.value(forHTTPHeaderField: "ETag") ?? validator?.etag,
+                lastModified: http.value(forHTTPHeaderField: "Last-Modified") ?? validator?.lastModified
+            )
+        }
+        guard (200..<300).contains(http.statusCode) else { throw FilterError.refused }
         let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size <= sizeLimit else { throw FilterError.tooLarge }
-        return try Data(contentsOf: file)
+        let data = try Data(contentsOf: file)
+        return .updated(
+            data,
+            etag: http.value(forHTTPHeaderField: "ETag"),
+            lastModified: http.value(forHTTPHeaderField: "Last-Modified")
+        )
+    }
+
+    private nonisolated static func download(_ url: URL) async throws -> Data {
+        switch try await downloadConditional(url, validator: nil) {
+        case .updated(let data, _, _): return data
+        case .notModified: return Data()
+        }
     }
 
     private final class DownloadWatcher: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {

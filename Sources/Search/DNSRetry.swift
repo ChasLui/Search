@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Network
 import WebKit
 
@@ -116,6 +117,7 @@ final class DNSRetry {
         guard let wait = nextWait else {
             waitingForSight = false
             Self.all.remove(self)
+            Self.stopNetworkIfIdle()
             return DNSRetryPolicy.gaveUp
         }
         Self.all.add(self)
@@ -138,6 +140,7 @@ final class DNSRetry {
         url = nil
         eligible = false
         Self.all.remove(self)
+        Self.stopNetworkIfIdle()
     }
 
     // MARK: trying
@@ -199,6 +202,15 @@ final class DNSRetry {
     private static var monitor: NWPathMonitor?
     private static var lastPath: String?
 
+    static var isMonitoringNetwork: Bool { monitor != nil }
+
+    private static func stopNetworkIfIdle() {
+        guard all.allObjects.isEmpty else { return }
+        monitor?.cancel()
+        monitor = nil
+        lastPath = nil
+    }
+
     /// Started with the first page to try, and left running: one monitor.
     private static func watchNetwork() {
         guard monitor == nil else { return }
@@ -230,5 +242,65 @@ final class DNSRetry {
         guard Store.testing, let host = url.host()?.lowercased(), let left = testFailures[host], left > 0 else { return false }
         testFailures[host] = left - 1
         return true
+    }
+}
+
+@MainActor
+enum DNSPrefetch {
+    private static let queue = DispatchQueue(label: "Search.DNSPrefetch", qos: .utility)
+    private static let ttl: TimeInterval = 60
+    private static let limit = 64
+    private static let debounce: TimeInterval = 0.12
+    private static var recent: [String: Date] = [:]
+    private static var pending: DispatchWorkItem?
+    static var resolver: @Sendable (String) -> Void = { host in
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        if getaddrinfo(host, nil, &hints, &result) == 0, let result {
+            freeaddrinfo(result)
+        }
+    }
+
+    static func candidateHost(for url: URL, isPrivate: Bool) -> String? {
+        guard !isPrivate, ProxyNetwork.configuration == nil else { return nil }
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        guard !HTTPSFirst.local(url), let host = url.host()?.lowercased(), !host.isEmpty else { return nil }
+        return host
+    }
+
+    static func schedule(url: URL, isPrivate: Bool) {
+        guard let host = candidateHost(for: url, isPrivate: isPrivate) else { return }
+        let now = Date()
+        if let last = recent[host], now.timeIntervalSince(last) < ttl { return }
+        pending?.cancel()
+        let work = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                guard ProxyNetwork.configuration == nil else { return }
+                let now = Date()
+                if let last = recent[host], now.timeIntervalSince(last) < ttl { return }
+                if recent.count >= limit {
+                    recent = recent.filter { now.timeIntervalSince($0.value) < ttl }
+                    if recent.count >= limit, let oldest = recent.min(by: { $0.value < $1.value })?.key {
+                        recent.removeValue(forKey: oldest)
+                    }
+                }
+                recent[host] = now
+                let run = resolver
+                queue.async { run(host) }
+            }
+        }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
+    }
+
+    static func cancel() {
+        pending?.cancel()
+        pending = nil
+    }
+
+    static func resetForTest() {
+        cancel()
+        recent.removeAll()
     }
 }

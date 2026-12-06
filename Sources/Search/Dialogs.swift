@@ -295,6 +295,17 @@ extension Browser {
             completionHandler(.performDefaultHandling, nil)
             return
         }
+        let host = challenge.protectionSpace.host
+        let currentTab = tab(for: webView)
+        let tabHost = currentTab?.address?.host() ?? currentTab?.pending?.host()
+        guard Dialogs.needsTrustEvaluation(
+            host: host,
+            tabHost: tabHost,
+            webViewHost: currentTab != nil ? webView.url?.host() : nil
+        ) else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
         // Checked away from the main thread: the check may go to the network
         // (a missing intermediate, revocation) and wait on trustd, and a page
         // like Gmail or YouTube opens dozens of connections as it loads, each
@@ -534,7 +545,23 @@ extension Browser {
 enum Dialogs {
     /// Bad certificates that were accepted, each with its site, for this
     /// launch only. See `excuse`.
-    static var excused = Set<String>()
+    static var excused = Set<String>() {
+        didSet {
+            excusedHosts = Set(excused.compactMap {
+                $0.split(separator: "|", maxSplits: 1).first.map { $0.lowercased() }
+            })
+        }
+    }
+
+    private(set) static var excusedHosts = Set<String>()
+
+    static func needsTrustEvaluation(host: String, tabHost: String?, webViewHost: String? = nil) -> Bool {
+        let lower = host.lowercased()
+        if isLoopback(lower) || excusedHosts.contains(lower) { return true }
+        if let tabHost, tabHost.lowercased() == lower { return true }
+        if let webViewHost, webViewHost.lowercased() == lower { return true }
+        return false
+    }
 
     /// Where a site's certificate is checked: never the main thread, which
     /// Apple's own documentation warns against, since the check can wait on

@@ -53,6 +53,8 @@ final class CaptivePortal: ObservableObject {
     private var monitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "CaptivePortal.path")
     private var running: Task<Bool, Never>?
+    private var pathTask: Task<Void, Never>?
+    private var soonTask: Task<Void, Never>?
     private var lastRun = Date.distantPast
     private var pathUp = true
     private var started = false
@@ -61,6 +63,8 @@ final class CaptivePortal: ObservableObject {
     private var remembered: URL?
     /// Tabs opened from the bar.
     private var openedFromBar: Set<UUID> = []
+
+    private nonisolated static let sessionPool = ProbeSessionPool()
 
     private init() {}
 
@@ -90,8 +94,13 @@ final class CaptivePortal: ObservableObject {
         started = false
         monitor?.cancel()
         monitor = nil
+        pathTask?.cancel()
+        pathTask = nil
+        soonTask?.cancel()
+        soonTask = nil
         running?.cancel()
         running = nil
+        Self.sessionPool.reset()
         remembered = nil
         openedFromBar = []
         clear()
@@ -100,17 +109,19 @@ final class CaptivePortal: ObservableObject {
     private func pathChanged(up: Bool) {
         guard started else { return }
         pathUp = up
+        pathTask?.cancel()
+        pathTask = nil
+        Self.sessionPool.reset()
         if !up {
-            // No network at all is not a sign-in; and what was learned was
-            // about the network that has gone.
+            soonTask?.cancel()
+            soonTask = nil
             remembered = nil
             clear()
             return
         }
-        // A new network (or the same one coming back) is when a sign-in
-        // appears. Let the interface settle, then look.
-        Task { [weak self] in
+        pathTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
             _ = await self?.run(force: true)
         }
     }
@@ -125,8 +136,10 @@ final class CaptivePortal: ObservableObject {
     /// Look once, a moment from now: a page has just arrived while the bar is up.
     func checkSoon() {
         guard started else { return }
-        Task { [weak self] in
+        soonTask?.cancel()
+        soonTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
             _ = await self?.run(force: false)
         }
     }
@@ -273,43 +286,92 @@ final class CaptivePortal: ObservableObject {
         case silent                     // timeout, refused, no route
     }
 
-    nonisolated private static func probe() async -> Outcome {
-        async let secure = leg(secureProbe, expecting: nil)
-        async let plain = leg(plainProbe, expecting: expectedBody)
-        let (https, http) = await (secure, plain)
-        // A network that redirects http says where its sign-in is.
-        if case .redirected(let url) = http {
-            return .portal(redirect: url, intercepted: false, why: "http redirected")
-        }
-        // One that answers https with its own certificate: opening that same
-        // address reaches it.
-        if case .intercepted = https {
-            return .portal(redirect: nil, intercepted: true, why: "https certificate isn't the site's")
-        }
-        if case .wrongAnswer = http {
-            return .portal(redirect: nil, intercepted: false, why: "http answered by something else")
-        }
-        if case .clear = https { return .online }
-        if case .clear = http { return .online }
-        return .unreachable
+    private enum LegKind: Sendable {
+        case plain, secure
     }
 
-    /// One request. With `expecting`, the answer must be the 200 that has that
-    /// word in it; without, only the certificate matters, and any answer
-    /// through a trusted handshake is the real thing.
-    nonisolated private static func leg(_ url: URL, expecting expected: String?) async -> Leg {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6
-        config.timeoutIntervalForResource = 8
-        config.waitsForConnectivity = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+    private enum ProbeEvent: Sendable {
+        case leg(LegKind, Leg)
+        case graceExpired
+    }
 
+    nonisolated static func probe(
+        plainURL: URL = plainProbe,
+        secureURL: URL = secureProbe,
+        expected: String = expectedBody,
+        session: URLSession? = nil
+    ) async -> Outcome {
+        let activeSession = session ?? sessionPool.current()
+        return await withTaskGroup(of: ProbeEvent.self) { group in
+            group.addTask {
+                .leg(.secure, await leg(secureURL, expecting: nil, session: activeSession))
+            }
+            group.addTask {
+                .leg(.plain, await leg(plainURL, expecting: expected, session: activeSession))
+            }
+
+            var httpResult: Leg?
+            var httpsResult: Leg?
+            var graceStarted = false
+
+            func startGrace() {
+                guard !graceStarted else { return }
+                graceStarted = true
+                group.addTask {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    return .graceExpired
+                }
+            }
+
+            race: for await event in group {
+                switch event {
+                case .leg(.plain, let result):
+                    httpResult = result
+                    if case .redirected(let url) = result {
+                        group.cancelAll()
+                        return .portal(redirect: url, intercepted: false, why: "http redirected")
+                    }
+                    if httpsResult != nil {
+                        group.cancelAll()
+                        break race
+                    }
+                    if case .wrongAnswer = result {
+                        startGrace()
+                    }
+                case .leg(.secure, let result):
+                    httpsResult = result
+                    if httpResult != nil {
+                        group.cancelAll()
+                        break race
+                    }
+                    if case .intercepted = result {
+                        startGrace()
+                    }
+                case .graceExpired:
+                    group.cancelAll()
+                    break race
+                }
+            }
+
+            if case .redirected(let url) = httpResult {
+                return .portal(redirect: url, intercepted: false, why: "http redirected")
+            }
+            if case .intercepted = httpsResult {
+                return .portal(redirect: nil, intercepted: true, why: "https certificate isn't the site's")
+            }
+            if case .wrongAnswer = httpResult {
+                return .portal(redirect: nil, intercepted: false, why: "http answered by something else")
+            }
+            if case .clear = httpsResult { return .online }
+            if case .clear = httpResult { return .online }
+            return .unreachable
+        }
+    }
+
+    nonisolated private static func leg(_ url: URL, expecting expected: String?, session: URLSession) async -> Leg {
         let watcher = LegWatcher(tracksRedirects: expected != nil)
         var request = URLRequest(url: url)
+        if expected == nil { request.httpMethod = "HEAD" }
         request.setValue("Search/captive-probe", forHTTPHeaderField: "User-Agent")
         do {
             let (data, response) = try await session.data(for: request, delegate: watcher)
@@ -318,8 +380,6 @@ final class CaptivePortal: ObservableObject {
             guard let expected else { return .clear }
             let body = String(decoding: data.prefix(2048), as: UTF8.self)
             if http.statusCode == 200, body.lowercased().contains(expected) { return .clear }
-            // 401, 403, 407 and 511 aren't anything Apple's page says: an
-            // intermediary is. Another failure is that host having a bad moment.
             return [200, 401, 403, 407, 511].contains(http.statusCode) ? .wrongAnswer : .silent
         } catch {
             if let redirect = watcher.redirect { return .redirected(redirect) }
@@ -391,8 +451,43 @@ private final class LegWatcher: NSObject, URLSessionTaskDelegate, @unchecked Sen
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        if !SecTrustEvaluateWithError(trust, nil) { lock.withLock { _untrusted = true } }
-        // Default handling still refuses it: nothing is ever sent to it.
+        if !SecTrustEvaluateWithError(trust, nil) {
+            lock.withLock { _untrusted = true }
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
         completionHandler(.performDefaultHandling, nil)
+    }
+}
+
+private final class ProbeSessionPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: URLSession?
+
+    func current() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let session { return session }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 6
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        let created = URLSession(configuration: config)
+        session = created
+        return created
+    }
+
+    func reset() {
+        let old: URLSession? = lock.withLock {
+            let existing = session
+            session = nil
+            return existing
+        }
+        old?.finishTasksAndInvalidate()
     }
 }

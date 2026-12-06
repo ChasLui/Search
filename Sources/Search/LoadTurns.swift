@@ -37,6 +37,8 @@ final class LoadTurns {
     private final class Turn {
         weak var view: PageView?
         var watch: NSKeyValueObservation?
+        var documentWatch: NSKeyValueObservation?
+        var documentEnd: DispatchWorkItem?
         var started = false
         var ends: [DispatchWorkItem] = []
         init(_ view: PageView) { self.view = view }
@@ -66,10 +68,10 @@ final class LoadTurns {
     /// `load` for `view`: now, if the view is in sight or a turn is free;
     /// otherwise once one is. A load asked for again replaces the one
     /// waiting.
-    func start(_ view: PageView, _ load: @escaping Load) {
+    func start(_ view: PageView, immediate: Bool = false, _ load: @escaping Load) {
         waiting.removeAll { $0.view == nil || $0.view === view }
         finish(ObjectIdentifier(view), next: false)
-        if Self.inSight(view) {
+        if immediate || Self.inSight(view) {
             _ = load()
         } else if turns.count < Self.at {
             run(view, load)
@@ -99,6 +101,20 @@ final class LoadTurns {
                 if view.isLoading { turn.started = true } else if turn.started { self.finish(id) }
             }
         }
+        turn.documentWatch = view.observe(\.documentIn, options: [.new]) { [weak self] view, _ in
+            MainActor.assumeIsolated {
+                guard let self, let turn = self.turns[id], ObjectIdentifier(turn) == key,
+                      view.documentIn, turn.started, turn.documentEnd == nil else { return }
+                let end = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, let current = self.turns[id], ObjectIdentifier(current) == key else { return }
+                        self.finish(id)
+                    }
+                }
+                turn.documentEnd = end
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: end)
+            }
+        }
         for (after, unless) in [(2.0, true), (20.0, false)] {
             let end = DispatchWorkItem { [weak self] in
                 MainActor.assumeIsolated {
@@ -117,6 +133,8 @@ final class LoadTurns {
     private func finish(_ id: ObjectIdentifier, next more: Bool = true) {
         guard let turn = turns.removeValue(forKey: id) else { return }
         turn.watch?.invalidate()
+        turn.documentWatch?.invalidate()
+        turn.documentEnd?.cancel()
         turn.ends.forEach { $0.cancel() }
         if more { next() }
     }

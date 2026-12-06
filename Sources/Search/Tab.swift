@@ -1726,6 +1726,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         let passkeysOffered: Bool
         let securityKeys: Bool
         let translatorEnabled: Bool
+        let showsReading: Bool
     }
 
     private struct ArmKey: Equatable {
@@ -1742,6 +1743,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         let passkeysOffered: Bool
         let securityKeys: Bool
         let translatorEnabled: Bool
+        let showsReading: Bool
         let duskState: Dusk.ArmState?
         let shieldActive: Bool
         let host: String?
@@ -1778,6 +1780,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         let passkeysOffered = FormRelay.passkeysOffered
         let securityKeys = !passkeysOffered && Passkeys.securityKeysPossible
         let translatorEnabled = PageTranslator.enabled
+        let showsReading = Shared.prefs.showsReading
         let keepMenu: Bool
         let hasUnmask: Bool
         let extCount: Int
@@ -1822,7 +1825,8 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
            fast.meetPiPOn == meetPiPOn,
            fast.passkeysOffered == passkeysOffered,
            fast.securityKeys == securityKeys,
-           fast.translatorEnabled == translatorEnabled {
+           fast.translatorEnabled == translatorEnabled,
+           fast.showsReading == showsReading {
             return
         }
 
@@ -1846,6 +1850,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
             passkeysOffered: passkeysOffered,
             securityKeys: securityKeys,
             translatorEnabled: translatorEnabled,
+            showsReading: showsReading,
             duskState: duskState,
             shieldActive: shieldActive,
             host: host,
@@ -1880,7 +1885,8 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
                     meetPiPOn: meetPiPOn,
                     passkeysOffered: passkeysOffered,
                     securityKeys: securityKeys,
-                    translatorEnabled: translatorEnabled
+                    translatorEnabled: translatorEnabled,
+                    showsReading: showsReading
                 )
             }
             return
@@ -1889,6 +1895,9 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         var scripts: [WKUserScript] = []
         scripts.reserveCapacity(36)
         scripts.append(StaticArmScripts.popupGesture)
+        if showsReading {
+            scripts.append(StaticArmScripts.scrollReadingOn)
+        }
         scripts.append(StaticArmScripts.scrollRelay)
         scripts.append(StaticArmScripts.keptScroll)
         scripts.append(StaticArmScripts.veilingPicker)
@@ -1957,7 +1966,9 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
             scripts += YouTubeAds.scriptsWhenShielded()
         }
         scripts.append(YouTubeMenus.userScript())
-        scripts.append(YouTubeAmbient.userScript())
+        if YouTubeAmbient.applies(to: host) {
+            scripts.append(YouTubeAmbient.userScript())
+        }
         if shieldActive {
             scripts += AdWalls.scriptsWhenShielded(for: host)
         }
@@ -2004,7 +2015,8 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
                 meetPiPOn: meetPiPOn,
                 passkeysOffered: passkeysOffered,
                 securityKeys: securityKeys,
-                translatorEnabled: translatorEnabled
+                translatorEnabled: translatorEnabled,
+                showsReading: showsReading
             ) : nil
             return
         }
@@ -2036,7 +2048,8 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
                 meetPiPOn: meetPiPOn,
                 passkeysOffered: passkeysOffered,
                 securityKeys: securityKeys,
-                translatorEnabled: translatorEnabled
+                translatorEnabled: translatorEnabled,
+                showsReading: showsReading
             ) : nil
             lastArmController = controller
             lastArmScripts = scripts
@@ -2441,7 +2454,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         self.screens = (max(1, screens) * 10).rounded() / 10
     }
 
-    func go(to url: URL) {
+    func go(to url: URL, immediate: Bool = false) {
         // You going somewhere: a certificate cancelled on the page before
         // may be asked for again (ClientCertificates.swift). Not the page
         // going somewhere by itself, which could ask on and on.
@@ -2493,28 +2506,22 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         loadGeneration &+= 1
         // Not before Shield's list is ready, at launch (see Shield.whenReady).
         let token = loadGeneration
-        whenExternalReady(for: url, token: token) { tab in
-            // After the session cookies of the last run, while they are
-            // still being set back at launch (#1953), and Shield's list:
-            // both waited for at once, the load after the later of them.
-            var left = 2
-            let ready: @MainActor () -> Void = { [weak tab] in
-                left -= 1
-                guard left == 0 else { return }
-                guard let tab, tab.loadGeneration == token else { return }
-                // Out of sight, in its turn (LoadTurns).
-                let view = tab.web
-                view.inTurn { [weak tab, weak view] in
-                    guard let tab, let view, tab.loadGeneration == token, tab.built === view else { return false }
-                    view.open(url)
-                    // Back, from a page that came out of one of Search's own, goes there.
-                    tab.steps()
-                    return true
-                }
+        var left = 3
+        let ready: @MainActor () -> Void = { [weak self] in
+            left -= 1
+            guard left == 0 else { return }
+            guard let self, self.loadGeneration == token else { return }
+            let view = self.web
+            view.inTurn(immediate: immediate) { [weak self, weak view] in
+                guard let self, let view, self.loadGeneration == token, self.built === view else { return false }
+                view.open(url)
+                self.steps()
+                return true
             }
-            SessionCookies.beforeLoad(in: tab.store) { ready() }
-            Shield.shared.whenReady { ready() }
         }
+        whenExternalReady(for: url, token: token) { _ in ready() }
+        SessionCookies.beforeLoad(in: store) { ready() }
+        Shield.shared.whenReady { ready() }
     }
 
     private var waitingForExternal: UInt64?
@@ -2813,25 +2820,19 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         loadGeneration &+= 1
         let token = loadGeneration
         let view = web
-        let load: (Tab) -> Void = { [weak view] tab in
-            // Not before Shield's list is ready, at launch (see Shield.whenReady).
-            Shield.shared.whenReady { [weak tab] in
-                guard let view else { return }
-                tab?.continueLoadAndVerify(url, state: state, view: view, token: token, waited: false)
-            }
-        }
-        // Waking, its sign-ins first: session cookies lost with a network
-        // process that ended while it slept come back (idea 1518). Any
-        // load also waits, a second at most, while those of the last run
-        // are still being set back at launch (#1953); at once otherwise.
         let store = view.configuration.websiteDataStore
-        if waking {
-            whenExternalReady(for: url, token: token) { tab in
-                SessionCookies.beforeLoad(in: store) { [weak tab] in tab.map(load) }
-            }
-        } else {
-            SessionCookies.beforeLoad(in: store) { [weak self] in self.map(load) }
+        var left = waking ? 3 : 2
+        let ready: @MainActor () -> Void = { [weak self, weak view] in
+            left -= 1
+            guard left == 0 else { return }
+            guard let self, let view else { return }
+            self.continueLoadAndVerify(url, state: state, view: view, token: token, waited: false)
         }
+        if waking {
+            whenExternalReady(for: url, token: token) { _ in ready() }
+        }
+        SessionCookies.beforeLoad(in: store) { ready() }
+        Shield.shared.whenReady { ready() }
     }
 
     private func continueLoadAndVerify(_ url: URL, state: Any?, view: PageView, token: UInt64, waited: Bool) {
@@ -2866,15 +2867,15 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
             // back list and its scroll position, in one. Anything else starts
             // from the address. A file does too: its history comes back without
             // the folder it may read, and showed nothing.
+            let startDocGen = self.documentGeneration
             if let state, !url.isFileURL {
                 view.interactionState = state
             } else {
                 view.open(url)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak view] in
-                // A page that has said why it isn't there (recoverFromCrash gave
-                // up, or it never arrived) isn't asked for again behind that.
                 guard let self, let view, self.loadGeneration == token, self.built === view, self.failure == nil else { return }
+                if self.documentGeneration != startDocGen, !Web.closed(view) { return }
                 guard self.built?.url?.absoluteString != "about:blank" else {
                     view.open(url)
                     return
@@ -4297,7 +4298,9 @@ final class PageView: WKWebView {
     }
 
     /// `load` now, or in its turn while the page is out of sight (LoadTurns).
-    func inTurn(_ load: @escaping LoadTurns.Load) { LoadTurns.shared.start(self, load) }
+    func inTurn(immediate: Bool = false, _ load: @escaping LoadTurns.Load) {
+        LoadTurns.shared.start(self, immediate: immediate, load)
+    }
 
     /// WebKit draws the page in a view of its own, sized with this one, and
     /// AppKit rounds a view it sizes to the screen's pixels as it is seen at
@@ -5208,11 +5211,13 @@ final class ScrollRelay: NSObject, WKScriptMessageHandler {
             }
             // A page restored from WebKit's back/forward cache can have missed
             // a change to the setting while it was away.
-            if body["ready"] as? Bool == true, reading {
+            if body["ready"] as? Bool == true, reading, body["reading"] as? Bool != true {
                 message.webView?.evaluateInSearch(ScrollRelay.setReading(true))
             }
         }
     }
+
+    static let readingOn = "window.__officeScrollReadingInit = true;"
 
     private static func setReading(_ on: Bool) -> String {
         "window.__officeScrollReading?.(\(on));"
@@ -5275,7 +5280,18 @@ final class ScrollRelay: NSObject, WKScriptMessageHandler {
       window.addEventListener('pageshow', function (event) {
         if (event.persisted) { setReading(false); measure(true); }
       });
-      measure(true);
+      if (window.__officeScrollReadingInit) {
+        listening = true;
+        window.addEventListener('scroll', onScroll, { passive: true });
+        last = Date.now();
+        var tall = height();
+        var size = screens(tall);
+        lastSize = Math.round(Math.max(1, size) * 10);
+        var y = window.scrollY || document.documentElement.scrollTop || 0;
+        relay.postMessage({ y: y, max: Math.max(1, tall - window.innerHeight), screens: size, ready: true, reading: true });
+      } else {
+        measure(true);
+      }
     })();
     """
 }
@@ -5450,6 +5466,7 @@ enum SettingsEpoch {
 @MainActor
 private enum StaticArmScripts {
     static let popupGesture = WKUserScript(source: PopupGestureRelay.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let scrollReadingOn = WKUserScript(source: ScrollRelay.readingOn, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
     static let scrollRelay = WKUserScript(source: ScrollRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
     static let keptScroll = WKUserScript(source: KeptScroll.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
     static let veilingPicker = WKUserScript(source: Veiling.picker, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)

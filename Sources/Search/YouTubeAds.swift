@@ -700,6 +700,12 @@ final class YouTubeAmbient: NSObject, WKScriptMessageHandler {
         return buildScript(hostList: YouTubeAds.hostList(YouTubeAds.hosts + extra))
     }
 
+    @MainActor static func applies(to host: String?) -> Bool {
+        guard let host = host?.lowercased(), !host.isEmpty else { return false }
+        if host == "youtube-nocookie.com" || host.hasSuffix(".youtube-nocookie.com") { return false }
+        return YouTubeAds.hostsThisRun.contains(host)
+    }
+
     @MainActor static func userScript() -> WKUserScript {
         if !Store.testing { return defaultUserScript }
         guard let extra = Store.settings.stringArray(forKey: "test.youtubeHosts"), !extra.isEmpty else {
