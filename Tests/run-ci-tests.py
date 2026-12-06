@@ -41,6 +41,10 @@ isolated_set = set(isolated_suites)
 # WebKit data-store / cookie-store contention with earlier AppKit suites.
 dedicated_suites = {"NetExtOptTests", "SiteInteractionTests"}
 
+# Wall-clock timing-sensitive animation suites that run standalone after the
+# parallel pool drains so CPU contention cannot stretch sub-second assertions.
+quiet_suites = {"FullScreenTransitionTests"}
+
 # Measured relative weights (seconds) for Longest-Processing-Time (LPT)
 # scheduling so slow suites start first and shards finish together.
 SUITE_WEIGHTS = {
@@ -64,7 +68,7 @@ SUITE_WEIGHTS = {
     "PinDragTests": 6.5,
     "NarrowColumnTests": 6.0,
     "UpdateNoticeTests": 6.0,
-    "FrameZoomTests": 5.5,
+    "FrameZoomTests": 12.5,
     "PinSplitTests": 5.5,
     "PeekSkeletonTests": 5.5,
     "SharedPinReuseTests": 5.5,
@@ -198,7 +202,9 @@ def worker_count() -> int:
         return int(override)
     cpus = os.cpu_count() or 4
     if os.environ.get("CI") == "true":
-        return max(2, min(cpus, 4))
+        # Leave 1 vCPU headroom for WindowServer and WebKit helper processes on
+        # 3-vCPU hosted macOS runners to prevent animation/timer starvation.
+        return max(2, min(cpus - 1, 3))
     return max(2, min(cpus, 6))
 
 
@@ -281,9 +287,10 @@ def build_local_jobs(
     main_suites: dict[str, list[str]],
     workers: int,
     pid: int,
-) -> tuple[list[tuple[float, str, str, str | None, int]], int]:
+) -> tuple[list[tuple[float, str, str, str | None, int]], list[tuple[float, str, str, str | None, int]], int]:
+    special_suites = dedicated_suites | quiet_suites
     shared_suites = {
-        k: v for k, v in main_suites.items() if k.split(".", 1)[1] not in dedicated_suites
+        k: v for k, v in main_suites.items() if k.split(".", 1)[1] not in special_suites
     }
     shard_count = min(len(shared_suites), max(workers * 2, 4)) if shared_suites else 0
     shards: list[tuple[float, list[str], int]] = [(0.0, [], 0) for _ in range(shard_count)]
@@ -318,7 +325,16 @@ def build_local_jobs(
 
     # Schedule heaviest jobs first across a single unified worker pool.
     jobs.sort(key=lambda item: (-item[0], item[1]))
-    return jobs, shard_count
+
+    quiet_jobs: list[tuple[float, str, str, str | None, int]] = []
+    for short_name in sorted(quiet_suites):
+        suite_full = f"SearchTests.{short_name}"
+        if suite_full in main_suites:
+            cases = main_suites[suite_full]
+            weight = SUITE_WEIGHTS.get(short_name, max(0.5, 0.05 * len(cases)))
+            quiet_jobs.append((weight, f"quiet: {suite_full} ({len(cases)} tests)", suite_full, None, len(cases)))
+
+    return jobs, quiet_jobs, shard_count
 
 
 def run_xctest(
@@ -426,9 +442,9 @@ def main(argv: list[str] | None = None) -> int:
     isolated_cases, main_suites = buckets[shard_index - 1]
 
     workers = worker_count()
-    jobs, local_shard_count = build_local_jobs(isolated_cases, main_suites, workers, os.getpid())
+    jobs, quiet_jobs, local_shard_count = build_local_jobs(isolated_cases, main_suites, workers, os.getpid())
 
-    total_expected = sum(job[4] for job in jobs)
+    total_expected = sum(job[4] for job in jobs) + sum(job[4] for job in quiet_jobs)
     shard_tag = f" [CI shard {shard_index}/{shard_total}]" if shard_total > 1 else ""
     print(
         f"Built {bundle.name} in {build_elapsed:.1f}s; running {total_expected} XCTest cases{shard_tag} "
@@ -440,23 +456,29 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict] = []
     failed = loc_rc != 0
 
+    def record(res: dict) -> None:
+        nonlocal failed
+        results.append(res)
+        if not res["ok"]:
+            failed = True
+            print(
+                f"FAIL {res['label']} (exit={res['returncode']}, "
+                f"executed={res['executed']}/{res['expected']}, "
+                f"failures={res['failures']}, {res['elapsed']:.2f}s)",
+                flush=True,
+            )
+            print(res["output"], flush=True)
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
         future_map = {
             pool.submit(run_xctest, label, spec, bundle, probe, expected): label
             for _weight, label, spec, probe, expected in jobs
         }
         for future in as_completed(future_map):
-            res = future.result()
-            results.append(res)
-            if not res["ok"]:
-                failed = True
-                print(
-                    f"FAIL {res['label']} (exit={res['returncode']}, "
-                    f"executed={res['executed']}/{res['expected']}, "
-                    f"failures={res['failures']}, {res['elapsed']:.2f}s)",
-                    flush=True,
-                )
-                print(res["output"], flush=True)
+            record(future.result())
+
+    for _weight, label, spec, probe, expected in quiet_jobs:
+        record(run_xctest(label, spec, bundle, probe, expected))
 
     # If any Swift Testing cases exist in the future, run them on shard 1.
     if swift_testing_lines and shard_index == 1:
