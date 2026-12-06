@@ -454,6 +454,47 @@ enum PageScripts {
         call(checkBody, [condition])
     }
 
+    static func checkObserver(_ condition: [String: Any]) -> String {
+        let arg = json(condition)
+        return """
+        \(helpers)
+        var _check = \(checkBody);
+        var _arg = \(arg);
+        return await new Promise(function (resolve) {
+          var done = false, timer = 0, interval = 0, watch = null;
+          function finish(raw) {
+            if (done) return;
+            done = true;
+            if (watch) watch.disconnect();
+            clearTimeout(timer);
+            clearInterval(interval);
+            resolve(raw);
+          }
+          function probe() {
+            var raw = _check(_arg);
+            try {
+              var parsed = JSON.parse(raw);
+              if (parsed.error || parsed.met === true) { finish(raw); return true; }
+            } catch (e) { finish(raw); return true; }
+            return false;
+          }
+          if (probe()) return;
+          if (cap <= 0) { finish(_check(_arg)); return; }
+          var pending = 0;
+          function schedule() {
+            if (pending || done) return;
+            pending = setTimeout(function () { pending = 0; if (!done) probe(); }, 10);
+          }
+          try {
+            watch = new MutationObserver(schedule);
+            watch.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+          } catch (e) {}
+          interval = setInterval(function () { if (!done) probe(); }, 150);
+          timer = setTimeout(function () { finish(_check(_arg)); }, cap);
+        });
+        """
+    }
+
     /// One element found by a CSS selector ("css") or by what it says
     /// ("text": its name, as a read gives it: label, words, aria-label or
     /// placeholder; the same words whole before a part of them, a control
