@@ -595,8 +595,9 @@ final class ApplePasswordsTests: XCTestCase {
 
     // MARK: - keeping the helper running (#1122)
 
-    private func paired(_ fake: FakeHelper, keepAliveEvery: TimeInterval = 3600, made: (() -> Void)? = nil) async -> ApplePasswords {
-        let apple = ApplePasswords(makeLink: { made?(); return fake }, keepAliveEvery: keepAliveEvery)
+    private func paired(_ fake: FakeHelper, keepAliveEvery: TimeInterval = 3600,
+                        requestTimeout: TimeInterval = 8, made: (() -> Void)? = nil) async -> ApplePasswords {
+        let apple = ApplePasswords(makeLink: { made?(); return fake }, keepAliveEvery: keepAliveEvery, requestTimeout: requestTimeout)
         await apple.connect()
         await apple.enter(fake.code)
         XCTAssertEqual(apple.state, .paired)
@@ -686,7 +687,7 @@ final class ApplePasswordsTests: XCTestCase {
     /// next question is asked with the same key, and no code (idea 1108).
     func testSlowOrFailedAnswerKeepsThePairing() async {
         let fake = FakeHelper(code: "246810")
-        let apple = await paired(fake)
+        let apple = await paired(fake, requestTimeout: 0.2)
         apple.woke()
         fake.mute = true
         let slow = await apple.logins(for: "accounts.example.test", tab: UUID())
@@ -1072,10 +1073,11 @@ final class ApplePasswordsTests: XCTestCase {
         first.quitting()
 
         let second = kept.apple(pairings)
-        async let picking: Void = second.resume()
+        let picking = Task { @MainActor in await second.resume() }
         await Task.yield()
+        try? await Task.sleep(for: .milliseconds(5))
         await second.connect()
-        await picking
+        await picking.value
         XCTAssertEqual(second.state, .paired)
         XCTAssertNil(second.trouble)
         XCTAssertEqual(fake.handshakes, 1)

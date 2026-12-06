@@ -1,4 +1,5 @@
 import CryptoKit
+import CSRP
 import Foundation
 import Security
 
@@ -151,99 +152,92 @@ struct SRPNumber: Equatable {
 /// modulus.
 struct SRPModulus {
     let n: SRPNumber
-    private let size: Int
-    private let inverse: UInt32
-    private let r2: [UInt32]
+    private let n64: [UInt64]
+    private let size64: Int
+    private let inverse: UInt64
+    private let r2: [UInt64]
 
     init(_ n: SRPNumber) {
         precondition(n.bit(0), "SRPModulus: the modulus must be odd")
         self.n = n
-        size = n.limbs.count
-        // −n⁻¹ mod 2³², by Newton's iteration.
-        var inv: UInt32 = 1
-        for _ in 0..<5 { inv = inv &* (2 &- n.limbs[0] &* inv) }
-        inverse = 0 &- inv
-        // R² mod n, R = 2^(32·size), by doubling 1 that many times.
-        var x = SRPNumber(1)
-        for _ in 0..<(64 * size) {
-            x = x + x
-            if SRPNumber.compare(x, n) >= 0 { x = x - n }
+        let limbs64 = Self.pack64(n.limbs)
+        self.n64 = limbs64
+        self.size64 = limbs64.count
+        var inv: UInt64 = 0
+        var r2 = [UInt64](repeating: 0, count: limbs64.count)
+        limbs64.withUnsafeBufferPointer { nPtr in
+            r2.withUnsafeMutableBufferPointer { r2Ptr in
+                srp_mont_init(nPtr.baseAddress, limbs64.count, &inv, r2Ptr.baseAddress)
+            }
         }
-        r2 = Self.fixed(x, size)
+        self.inverse = inv
+        self.r2 = r2
     }
 
-    private static func fixed(_ x: SRPNumber, _ size: Int) -> [UInt32] {
-        var limbs = x.limbs
-        limbs += [UInt32](repeating: 0, count: max(0, size - limbs.count))
-        return limbs
+    private static func pack64(_ limbs32: [UInt32], count: Int? = nil) -> [UInt64] {
+        let natural = (limbs32.count + 1) / 2
+        let s = count ?? natural
+        var out = [UInt64](repeating: 0, count: s)
+        for i in 0..<min(natural, s) {
+            let lo = UInt64(limbs32[i * 2])
+            let hi = (i * 2 + 1 < limbs32.count) ? UInt64(limbs32[i * 2 + 1]) : 0
+            out[i] = lo | (hi << 32)
+        }
+        return out
     }
 
-    /// a·b·R⁻¹ mod n (CIOS).
-    private func product(_ a: [UInt32], _ b: [UInt32]) -> [UInt32] {
-        let s = size
-        var t = [UInt32](repeating: 0, count: s + 2)
-        n.limbs.withUnsafeBufferPointer { n in
-            a.withUnsafeBufferPointer { a in
-                b.withUnsafeBufferPointer { b in
-                    t.withUnsafeMutableBufferPointer { t in
-                        for i in 0..<s {
-                            var carry: UInt64 = 0
-                            let bi = UInt64(b[i])
-                            for j in 0..<s {
-                                let x = UInt64(t[j]) + UInt64(a[j]) * bi + carry
-                                t[j] = UInt32(truncatingIfNeeded: x)
-                                carry = x >> 32
-                            }
-                            var x = UInt64(t[s]) + carry
-                            t[s] = UInt32(truncatingIfNeeded: x)
-                            t[s + 1] = UInt32(x >> 32)
-                            let m = UInt64(t[0] &* inverse)
-                            x = UInt64(t[0]) + m * UInt64(n[0])
-                            carry = x >> 32
-                            for j in 1..<s {
-                                x = UInt64(t[j]) + m * UInt64(n[j]) + carry
-                                t[j - 1] = UInt32(truncatingIfNeeded: x)
-                                carry = x >> 32
-                            }
-                            x = UInt64(t[s]) + carry
-                            t[s - 1] = UInt32(truncatingIfNeeded: x)
-                            t[s] = t[s + 1] &+ UInt32(x >> 32)
+    private static func unpack32(_ limbs64: [UInt64]) -> SRPNumber {
+        var limbs32 = [UInt32](repeating: 0, count: limbs64.count * 2)
+        for i in 0..<limbs64.count {
+            let v = limbs64[i]
+            limbs32[i * 2] = UInt32(truncatingIfNeeded: v)
+            limbs32[i * 2 + 1] = UInt32(truncatingIfNeeded: v >> 32)
+        }
+        return SRPNumber(limbs: limbs32)
+    }
+
+    func multiply(_ a: SRPNumber, _ b: SRPNumber) -> SRPNumber {
+        precondition(SRPNumber.compare(a, n) < 0, "SRPModulus: input not reduced")
+        precondition(SRPNumber.compare(b, n) < 0, "SRPModulus: input not reduced")
+        let a64 = Self.pack64(a.limbs, count: size64)
+        let b64 = Self.pack64(b.limbs, count: size64)
+        var out = [UInt64](repeating: 0, count: size64)
+        out.withUnsafeMutableBufferPointer { outPtr in
+            a64.withUnsafeBufferPointer { aPtr in
+                b64.withUnsafeBufferPointer { bPtr in
+                    n64.withUnsafeBufferPointer { nPtr in
+                        r2.withUnsafeBufferPointer { r2Ptr in
+                            srp_mod_mul(outPtr.baseAddress, aPtr.baseAddress, bPtr.baseAddress,
+                                        nPtr.baseAddress, inverse, r2Ptr.baseAddress, size64)
                         }
                     }
                 }
             }
         }
-        var out = SRPNumber(limbs: Array(t[0...s]))
-        if SRPNumber.compare(out, n) >= 0 { out = out - n }
-        return Self.fixed(out, s)
-    }
-
-    private func into(_ x: SRPNumber) -> [UInt32] {
-        precondition(SRPNumber.compare(x, n) < 0, "SRPModulus: input not reduced")
-        return product(Self.fixed(x, size), r2)
-    }
-
-    private func out(_ x: [UInt32]) -> SRPNumber {
-        var one = [UInt32](repeating: 0, count: size)
-        one[0] = 1
-        return SRPNumber(limbs: product(x, one))
-    }
-
-    func multiply(_ a: SRPNumber, _ b: SRPNumber) -> SRPNumber {
-        out(product(into(a), into(b)))
+        return Self.unpack32(out)
     }
 
     /// base^exponent mod n; the exponent may be any size.
     func power(_ base: SRPNumber, _ exponent: SRPNumber) -> SRPNumber {
-        let b = into(base)
-        var r = into(SRPNumber(1))
-        let bits = exponent.bitLength
-        guard bits > 0 else { return SRPNumber(1) }
-        for i in stride(from: bits - 1, through: 0, by: -1) {
-            r = product(r, r)
-            if exponent.bit(i) { r = product(r, b) }
+        precondition(SRPNumber.compare(base, n) < 0, "SRPModulus: input not reduced")
+        guard exponent.bitLength > 0 else { return SRPNumber(1) }
+        let b64 = Self.pack64(base.limbs, count: size64)
+        let e64 = Self.pack64(exponent.limbs)
+        var out = [UInt64](repeating: 0, count: size64)
+        out.withUnsafeMutableBufferPointer { outPtr in
+            b64.withUnsafeBufferPointer { bPtr in
+                e64.withUnsafeBufferPointer { ePtr in
+                    n64.withUnsafeBufferPointer { nPtr in
+                        r2.withUnsafeBufferPointer { r2Ptr in
+                            srp_mod_pow(outPtr.baseAddress, bPtr.baseAddress,
+                                        ePtr.baseAddress, e64.count,
+                                        nPtr.baseAddress, inverse, r2Ptr.baseAddress, size64)
+                        }
+                    }
+                }
+            }
         }
-        return out(r)
+        return Self.unpack32(out)
     }
 
     /// a − b mod n, both below n.

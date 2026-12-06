@@ -54,7 +54,7 @@ final class RelaunchTests: XCTestCase {
     /// `open` failing (the -600 of idea 1599) is tried again, and it stops
     /// once `open` works when there is no identifier to look for.
     func testRetriesAFailedOpen() throws {
-        let (status, calls) = try run(pid: try gonePid(), id: "", failures: 2)
+        let (status, calls) = try run(pid: try gonePid(), id: "", failures: 2, fast: true)
         XCTAssertEqual(status, 0)
         XCTAssertEqual(calls.count, 3)
     }
@@ -62,7 +62,7 @@ final class RelaunchTests: XCTestCase {
     /// An app LaunchServices never lists again is opened five times at
     /// most, then the shell gives up.
     func testGivesUpAfterFiveTries() throws {
-        let (status, calls) = try run(pid: try gonePid(), id: "com.officecommun.search.never-\(UUID().uuidString)", failures: 0)
+        let (status, calls) = try run(pid: try gonePid(), id: "com.officecommun.search.never-\(UUID().uuidString)", failures: 0, fast: true)
         XCTAssertEqual(status, 1)
         XCTAssertEqual(calls.count, 5)
     }
@@ -80,7 +80,7 @@ final class RelaunchTests: XCTestCase {
 
     /// Runs the script with a stand-in `open` that fails `failures` times,
     /// and returns the shell's status and when each call came.
-    private func run(pid: Int32, id: String, failures: Int) throws -> (Int32, [Date]) {
+    private func run(pid: Int32, id: String, failures: Int, fast: Bool = false) throws -> (Int32, [Date]) {
         let log = folder.appendingPathComponent("calls")
         let count = folder.appendingPathComponent("count")
         let opener = folder.appendingPathComponent("open")
@@ -94,6 +94,13 @@ final class RelaunchTests: XCTestCase {
         let shell = Process()
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")
         shell.arguments = Relaunch.arguments(pid: pid, bundleIdentifier: id, open: [opener.path])
+        if fast {
+            var env = ProcessInfo.processInfo.environment
+            env["SEARCH_RELAUNCH_TICK"] = "0.01"
+            env["SEARCH_RELAUNCH_RETRY_WAIT"] = "0.01"
+            env["SEARCH_RELAUNCH_LS_TRIES"] = "2"
+            shell.environment = env
+        }
         try shell.run()
         shell.waitUntilExit()
         let calls = (try? String(contentsOf: log, encoding: .utf8))?

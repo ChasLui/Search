@@ -33,7 +33,7 @@ final class IncreasedContrastTests: XCTestCase {
         IncreasedContrast.shared.refresh()
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -195,6 +195,13 @@ final class IncreasedContrastTests: XCTestCase {
             prefs.pinColours = on
             let side = try show(Column(browser: browser, prefs: prefs, increased: false),
                                 width: Metrics.side, height: 200, dark: false)
+            if on {
+                let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+                while ProcessInfo.processInfo.systemUptime < deadline {
+                    if case .made = IconBackdrop.entry(for: red).state { break }
+                    try await Task.sleep(for: .milliseconds(15))
+                }
+            }
             plain[on] = try await picture(side, "pin-colours-\(on ? "on" : "off")-red")
             close(side)
         }
@@ -224,10 +231,19 @@ final class IncreasedContrastTests: XCTestCase {
             return false
         }
 
+        func waitMade(_ icon: NSImage) async throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+            while !made(icon), ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+        }
+
         let parked = try await picture(host, "in-sight-parked")
         XCTAssertEqual(IconBackdrop.bordersMade, before, "parked and hidden: nothing made")
 
         offset.value = -40
+        _ = try await picture(host, nil)
+        try await waitMade(mapIcon)
         let coming = try await picture(host, "in-sight-coming")
         XCTAssertTrue(made(mapIcon))
         XCTAssertFalse(made(columnIcon))
@@ -237,6 +253,7 @@ final class IncreasedContrastTests: XCTestCase {
         offset.value = 0
         side.value = 0
         _ = try await picture(host, nil)
+        try await waitMade(columnIcon)
         XCTAssertTrue(made(columnIcon))
         XCTAssertEqual(IconBackdrop.bordersMade, before + 2, "the column's own, once it is back")
     }
@@ -351,7 +368,7 @@ final class IncreasedContrastTests: XCTestCase {
         }
     }
 
-    private struct Picture { let rep: NSBitmapImageRep }
+    private struct Picture { let rep: NSBitmapImageRep; let fast: FastBitmap; let srgb: FastBitmap }
 
     private func still(_ view: AnyView, increased: Bool, dark: Bool) throws -> Picture {
         let size = NSSize(width: 80, height: 40)
@@ -364,7 +381,9 @@ final class IncreasedContrastTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
-        return Picture(rep: rep)
+        return Picture(rep: rep,
+                       fast: try XCTUnwrap(FastBitmap(rep, space: .deviceRGB)),
+                       srgb: try XCTUnwrap(FastBitmap(rep, space: .sRGB)))
     }
 
     private func show<V: View>(_ view: V, width: CGFloat, height: CGFloat, dark: Bool) throws -> NSHostingView<V> {
@@ -386,11 +405,12 @@ final class IncreasedContrastTests: XCTestCase {
     }
 
     private func picture(_ host: NSView, _ name: String?) async throws -> Picture {
-        try await Task.sleep(for: .milliseconds(450))
-        host.layoutSubtreeIfNeeded()
+        try await TestRender.settle(host, milliseconds: 50)
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
-        let picture = Picture(rep: rep)
+        let picture = Picture(rep: rep,
+                              fast: try XCTUnwrap(FastBitmap(rep, space: .deviceRGB)),
+                              srgb: try XCTUnwrap(FastBitmap(rep, space: .sRGB)))
         if let name { save(picture, name) }
         return picture
     }
@@ -405,17 +425,32 @@ final class IncreasedContrastTests: XCTestCase {
     private func grey(_ picture: Picture, _ x: CGFloat, _ y: CGFloat) -> CGFloat {
         let rep = picture.rep
         let scale = CGFloat(rep.pixelsWide) / rep.size.width
-        let c = rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB) ?? .clear
-        return (c.redComponent + c.greenComponent + c.blueComponent) / 3
+        let c = picture.srgb.rgba(Int(x * scale), Int(y * scale))
+        return (c.r + c.g + c.b) / 3
     }
 
     /// Pixels that are `so` in one picture and not the other.
     private func count(_ a: Picture, beyond b: Picture, where so: (NSColor) -> Bool) -> Int {
         guard a.rep.pixelsWide == b.rep.pixelsWide, a.rep.pixelsHigh == b.rep.pixelsHigh else { return 0 }
-        func at(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> Bool { rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB).map(so) ?? false }
+        let w = a.srgb.width, h = a.srgb.height
         var count = 0
-        for y in 0..<a.rep.pixelsHigh {
-            for x in 0..<a.rep.pixelsWide where at(a.rep, x, y) && !at(b.rep, x, y) { count += 1 }
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                if a.srgb.bytes[idx] == b.srgb.bytes[idx]
+                    && a.srgb.bytes[idx + 1] == b.srgb.bytes[idx + 1]
+                    && a.srgb.bytes[idx + 2] == b.srgb.bytes[idx + 2]
+                    && a.srgb.bytes[idx + 3] == b.srgb.bytes[idx + 3] {
+                    continue
+                }
+                let ca = a.srgb.rgba(x, y)
+                let colA = NSColor(srgbRed: ca.r, green: ca.g, blue: ca.b, alpha: ca.a)
+                if so(colA) {
+                    let cb = b.srgb.rgba(x, y)
+                    let colB = NSColor(srgbRed: cb.r, green: cb.g, blue: cb.b, alpha: cb.a)
+                    if !so(colB) { count += 1 }
+                }
+            }
         }
         return count
     }
@@ -429,16 +464,6 @@ final class IncreasedContrastTests: XCTestCase {
     }
 
     private func differs(_ a: Picture, _ b: Picture) -> Int {
-        guard a.rep.pixelsWide == b.rep.pixelsWide, a.rep.pixelsHigh == b.rep.pixelsHigh else { return Int.max }
-        var count = 0
-        for y in 0..<a.rep.pixelsHigh {
-            for x in 0..<a.rep.pixelsWide {
-                guard let p = a.rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
-                      let q = b.rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
-                if abs(p.redComponent - q.redComponent) + abs(p.greenComponent - q.greenComponent)
-                    + abs(p.blueComponent - q.blueComponent) > 0.06 { count += 1 }
-            }
-        }
-        return count
+        FastBitmap.differs(a.fast, b.fast, threshold: 0.06)
     }
 }

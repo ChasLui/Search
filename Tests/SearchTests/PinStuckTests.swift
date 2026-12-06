@@ -39,7 +39,7 @@ final class PinStuckTests: XCTestCase {
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -228,7 +228,7 @@ final class PinStuckTests: XCTestCase {
     }
 
     private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(50))
     }
 
     /// Until `condition` holds, as long as a busy Mac takes: what a fixed
@@ -251,7 +251,7 @@ final class PinStuckTests: XCTestCase {
     /// See PinDragTests.drag: not held still long, or a tooltip ends it.
     private func drag(from start: NSPoint, through points: [NSPoint], in window: NSWindow) async throws {
         let last = try await carry(from: start, through: points, in: window)
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(40))
         try await send(.leftMouseUp, at: last, in: window)
         try await settle()
     }
@@ -282,7 +282,7 @@ final class PinStuckTests: XCTestCase {
     /// Straight to the window, as PinDragTests does.
     private func send(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) async throws {
         window.sendEvent(try event(type, at: point, in: window))
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(type == .leftMouseDragged ? 4 : 15))
     }
 
     /// Through Search's own event queue, so its monitors see it: posted to

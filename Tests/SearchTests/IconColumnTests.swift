@@ -33,7 +33,7 @@ final class IconColumnTests: XCTestCase {
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -292,7 +292,7 @@ final class IconColumnTests: XCTestCase {
     }
 
     private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(400))
+        try await Task.sleep(for: .milliseconds(80))
     }
 
     private func drag(from start: NSPoint, to end: NSPoint, in window: NSWindow) async throws {
@@ -302,7 +302,7 @@ final class IconColumnTests: XCTestCase {
             let f = CGFloat(step) / CGFloat(steps)
             try await send(.leftMouseDragged, at: NSPoint(x: start.x + (end.x - start.x) * f, y: start.y + (end.y - start.y) * f), in: window)
         }
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(50))
         try await send(.leftMouseUp, at: end, in: window)
         try await settle()
     }
@@ -317,6 +317,6 @@ final class IconColumnTests: XCTestCase {
         NSApp.postEvent(event, atStart: true)
         let queued = try XCTUnwrap(NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true))
         NSApp.sendEvent(queued)
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(type == .leftMouseDragged ? 4 : 15))
     }
 }

@@ -206,6 +206,7 @@ final class ApplePasswords: ObservableObject {
     /// Whether this Mac's helper says it hands out verification codes.
     private var fillsCodes = false
     private let keepAliveEvery: TimeInterval
+    private let requestTimeout: TimeInterval
     /// How long a start takes before the row says "Connecting…", and how soon
     /// a helper must be gone to count as stopped as it started. A test over a
     /// real process on a loaded Mac widens both.
@@ -235,9 +236,11 @@ final class ApplePasswords: ObservableObject {
          pairings: PairingStore? = nil, findKept: (() async -> KeptLink?)? = nil,
          keeps: (() -> Bool)? = nil,
          keepAliveEvery: TimeInterval = ApplePasswords.keepAliveEvery,
+         requestTimeout: TimeInterval = 8,
          connectingAfter: TimeInterval = 0.4, goneAtOnce: TimeInterval = 1,
          entitled: Bool = ApplePasswords.holdsBrowserEntitlement) {
         self.keepAliveEvery = keepAliveEvery
+        self.requestTimeout = requestTimeout
         self.connectingAfter = connectingAfter
         self.goneAtOnce = goneAtOnce
         self.entitled = entitled
@@ -515,7 +518,7 @@ final class ApplePasswords: ObservableObject {
             return try await exclusive {
                 guard wanted(), let client, let key else { return [] }
                 let reply = try await request(
-                    AppleMessages.loginNames(host: host, tab: number(of: tab), client: client, key: key), timeout: 8)
+                    AppleMessages.loginNames(host: host, tab: number(of: tab), client: client, key: key), timeout: requestTimeout)
                 return try AppleMessages.readLoginNames(AppleMessages.readSealed(reply, client, key: key))
             }
         } catch {
@@ -549,7 +552,7 @@ final class ApplePasswords: ObservableObject {
             return try await exclusive {
                 guard wanted(), let client, let key else { return [] }
                 let reply = try await request(
-                    AppleMessages.codes(host: host, tab: number(of: tab), client: client, key: key), timeout: 8)
+                    AppleMessages.codes(host: host, tab: number(of: tab), client: client, key: key), timeout: requestTimeout)
                 return try AppleMessages.readCodes(AppleMessages.readSealed(reply, client, key: key))
             }
         } catch {

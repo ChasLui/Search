@@ -43,7 +43,7 @@ final class RowCarryTests: XCTestCase {
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -503,25 +503,31 @@ final class RowCarryTests: XCTestCase {
         })
         let start = scroll.contentView.bounds.minX
         browser.select(tabs[tabs.count - 1])
-        try await Task.sleep(for: .seconds(1))
+        let document = try XCTUnwrap(scroll.documentView)
+        try await waitUntil {
+            scroll.contentView.bounds.minX > start + 10
+                && scroll.contentView.bounds.maxX >= document.bounds.maxX - 5
+        }
         let end = scroll.contentView.bounds.minX
         XCTAssertGreaterThan(end, start + 10)
-        let document = try XCTUnwrap(scroll.documentView)
         XCTAssertGreaterThanOrEqual(scroll.contentView.bounds.maxX, document.bounds.maxX - 5)
         browser.select(tabs[0])
-        try await Task.sleep(for: .seconds(1))
+        try await waitUntil { scroll.contentView.bounds.minX < end - 10 }
         XCTAssertLessThan(scroll.contentView.bounds.minX, end - 10)
 
         let left = tabs[tabs.count - 2], right = tabs[tabs.count - 1]
         browser.pair(right, with: left, onLeft: false)
         browser.select(tabs[0])
-        try await Task.sleep(for: .seconds(1))
+        try await waitUntil { scroll.contentView.bounds.minX < end - 10 }
         let beforePair = scroll.contentView.bounds.minX
         browser.select(right)
-        try await Task.sleep(for: .seconds(1))
+        let pairDocument = try XCTUnwrap(scroll.documentView)
+        try await waitUntil {
+            scroll.contentView.bounds.minX > beforePair + 10
+                && scroll.contentView.bounds.maxX >= pairDocument.bounds.maxX - 5
+        }
         XCTAssertEqual(browser.activeSplit?.left, left.id)
         XCTAssertGreaterThan(scroll.contentView.bounds.minX, beforePair + 10)
-        let pairDocument = try XCTUnwrap(scroll.documentView)
         XCTAssertGreaterThanOrEqual(scroll.contentView.bounds.maxX, pairDocument.bounds.maxX - 5)
     }
 
@@ -545,15 +551,15 @@ final class RowCarryTests: XCTestCase {
         try await settle()
 
         let first = browser.addTabGroup(containing: tabs[0])
-        try await settle()
+        try await waitUntil { window.firstResponder is NSTextView }
         let firstEditor = try XCTUnwrap(window.firstResponder as? NSTextView, "nearby group name receives focus")
         XCTAssertEqual(firstEditor.string, browser.tabGroups.first { $0.id == first }?.name)
         browser.editingGroupID = nil
         browser.select(tabs[tabs.count - 1])
-        try await Task.sleep(for: .seconds(1))
+        try await Task.sleep(for: .milliseconds(150))
 
         let second = browser.addTabGroup(containing: tabs[tabs.count - 2])
-        try await Task.sleep(for: .seconds(1))
+        try await waitUntil { window.firstResponder is NSTextView }
         let secondEditor = try XCTUnwrap(window.firstResponder as? NSTextView, "new group name receives focus")
         XCTAssertEqual(secondEditor.string, browser.tabGroups.first { $0.id == second }?.name)
     }
@@ -633,26 +639,33 @@ final class RowCarryTests: XCTestCase {
         })
         let start = scroll.contentView.bounds.minY
         browser.select(tabs[tabs.count - 1])
-        try await Task.sleep(for: .seconds(1))
+        let document = try XCTUnwrap(scroll.documentView)
+        try await waitUntil {
+            scroll.contentView.bounds.minY > start + 10
+                && scroll.contentView.bounds.maxY >= document.bounds.maxY - browser.prefs.sideRow - 10
+                && Bench.hoverRows[tabs[tabs.count - 1].id] != nil
+        }
         let end = scroll.contentView.bounds.minY
         XCTAssertGreaterThan(end, start + 10)
-        let document = try XCTUnwrap(scroll.documentView)
         XCTAssertGreaterThanOrEqual(scroll.contentView.bounds.maxY, document.bounds.maxY - browser.prefs.sideRow - 10)
         XCTAssertNotNil(Bench.hoverRows[tabs[tabs.count - 1].id])
         browser.select(tabs[0])
-        try await Task.sleep(for: .seconds(1))
+        try await waitUntil { scroll.contentView.bounds.minY < end - 10 }
         XCTAssertLessThan(scroll.contentView.bounds.minY, end - 10)
 
         let left = tabs[tabs.count - 2], right = tabs[tabs.count - 1]
         browser.pair(right, with: left, onLeft: false)
         browser.select(tabs[0])
-        try await Task.sleep(for: .seconds(1))
+        try await waitUntil { scroll.contentView.bounds.minY < end - 10 }
         let beforePair = scroll.contentView.bounds.minY
         browser.select(right)
-        try await Task.sleep(for: .seconds(1))
+        let pairDocument = try XCTUnwrap(scroll.documentView)
+        try await waitUntil {
+            scroll.contentView.bounds.minY > beforePair + 10
+                && scroll.contentView.bounds.maxY >= pairDocument.bounds.maxY - browser.prefs.sideRow - 10
+        }
         XCTAssertEqual(browser.activeSplit?.left, left.id)
         XCTAssertGreaterThan(scroll.contentView.bounds.minY, beforePair + 10)
-        let pairDocument = try XCTUnwrap(scroll.documentView)
         XCTAssertGreaterThanOrEqual(scroll.contentView.bounds.maxY, pairDocument.bounds.maxY - browser.prefs.sideRow - 10)
     }
 
@@ -704,8 +717,16 @@ final class RowCarryTests: XCTestCase {
         NSPoint(x: 70, y: window.frame.height - Metrics.strip - y)
     }
 
+    private func waitUntil(timeout: TimeInterval = 2.0, _ condition: @MainActor () -> Bool) async throws {
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(45))
     }
 
     private func send(_ type: NSEvent.EventType, at point: NSPoint, in window: NSWindow) async throws {
@@ -715,6 +736,6 @@ final class RowCarryTests: XCTestCase {
             pressure: type == .leftMouseUp ? 0 : 1
         ))
         window.sendEvent(event)
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(type == .leftMouseDragged ? 4 : 15))
     }
 }

@@ -75,7 +75,7 @@ final class FrameZoomTests: XCTestCase {
         for (from, to) in [(1.0, 1.25), (1.1, 0.9), (0.8, 1.0), (1.25, 1.1), (0.9, 0.8)] {
             let page = try await Page(zoom: from)
             page.web.pageZoom = to
-            try await Task.sleep(nanoseconds: 200_000_000)
+            try await Task.sleep(nanoseconds: 40_000_000)
             try await page.show()
             let boxes = try await page.settled(Page.frames)
             XCTAssertTrue(Page.right(boxes, all: Page.frames), "\(from) to \(to): \(boxes)")
@@ -217,15 +217,16 @@ final class FrameZoomTests: XCTestCase {
             web.loadHTMLString(Page.html, baseURL: URL(string: "https://frames.example/"))
             // Every frame's document is in: the hidden ones load unseen.
             try await waitFor("typeof ask === 'function' && document.readyState === 'complete'")
-            try await Task.sleep(nanoseconds: 150_000_000)
+            try await Task.sleep(nanoseconds: 30_000_000)
         }
 
         /// Asked until the page says yes, five seconds at most. Asked again
         /// on an error too: a page still loading drops what it was asked.
-        private func waitFor(_ js: String) async throws {
-            for _ in 0..<200 {
+        private func waitFor(_ js: String, timeout: TimeInterval = 5.0) async throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            while ProcessInfo.processInfo.systemUptime < deadline {
                 if (try? await web.evaluateJavaScript(js) as? Bool) == true { return }
-                try await Task.sleep(nanoseconds: 25_000_000)
+                try await Task.sleep(nanoseconds: 10_000_000)
             }
         }
 
@@ -259,7 +260,7 @@ final class FrameZoomTests: XCTestCase {
         /// What each frame measures its box as, asked now.
         func boxes() async throws -> [String: Double] {
             _ = try await web.evaluateJavaScript("ask(); true")
-            try await Task.sleep(nanoseconds: 120_000_000)
+            try await waitFor("Object.keys(got).length >= document.querySelectorAll('iframe').length", timeout: 0.25)
             let text = try await web.evaluateJavaScript("JSON.stringify(got)") as? String ?? "{}"
             let read = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] ?? [:]
             return read.compactMapValues { ($0 as? NSNumber)?.doubleValue }
@@ -296,13 +297,14 @@ final class FrameZoomTests: XCTestCase {
                     if let image { done.resume(returning: image) } else { done.resume(throwing: error ?? CocoaError(.fileReadUnknown)) }
                 }
             }
-            guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { throw XCTSkip("no picture") }
+            guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                  let fast = FastBitmap(rep, space: .sRGB) else { throw XCTSkip("no picture") }
             let zoom = Double(web.pageZoom), scale = Double(rep.pixelsWide) / Double(web.bounds.width)
-            let y = min(rep.pixelsHigh - 1, Int(at[1] * zoom * scale))
+            let y = min(fast.height - 1, Int(at[1] * zoom * scale))
             var green = 0
-            for x in Int(at[0] * zoom * scale)..<rep.pixelsWide {
-                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                      c.greenComponent > 0.5, c.redComponent < 0.25, c.blueComponent < 0.25 else { break }
+            for x in Int(at[0] * zoom * scale)..<fast.width {
+                let c = fast.rgba(x, y)
+                guard c.g > 0.5, c.r < 0.25, c.b < 0.25 else { break }
                 green += 1
             }
             return Double(green) / scale
