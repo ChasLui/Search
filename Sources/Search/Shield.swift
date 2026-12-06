@@ -25,6 +25,9 @@ final class Shield: ObservableObject {
         paused = Set(settings.stringArray(forKey: "shield.paused") ?? [])
     }
 
+    private static let cleanedIdentifierKey = "shield.cleanedIdentifier"
+    var skipsUnchangedCleanup = !Store.testing
+
     private(set) var list: WKContentRuleList?
     private var customLists: [WKContentRuleList] = []
     private var preparing = false
@@ -316,7 +319,7 @@ final class Shield: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if let found {
-                    self.ready(found, store: store, identifier: identifier)
+                    self.ready(found, store: store, identifier: identifier, fromCache: true)
                 } else {
                     store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) { [weak self] compiled, error in
                         MainActor.assumeIsolated {
@@ -327,7 +330,7 @@ final class Shield: ObservableObject {
                                 self.releaseIfReady()
                                 return
                             }
-                            self.ready(compiled, store: store, identifier: identifier)
+                            self.ready(compiled, store: store, identifier: identifier, fromCache: false)
                         }
                     }
                 }
@@ -335,18 +338,25 @@ final class Shield: ObservableObject {
         }
     }
 
-    private func ready(_ compiled: WKContentRuleList, store: WKContentRuleListStore, identifier: String) {
+    private func ready(_ compiled: WKContentRuleList, store: WKContentRuleListStore, identifier: String, fromCache: Bool) {
         preparing = false
         list = compiled
-        // Tabs that opened while this was still preparing get it now.
         apply()
         releaseIfReady()
-        // Leave other users of WebKit's store alone, including extensions.
-        store.getAvailableContentRuleListIdentifiers { identifiers in
+        if skipsUnchangedCleanup, fromCache, settings.string(forKey: Self.cleanedIdentifierKey) == identifier {
+            return
+        }
+        store.getAvailableContentRuleListIdentifiers { [weak self] identifiers in
             for old in identifiers ?? [] where old != identifier
                 && !old.hasPrefix(CustomFilters.identifierPrefix)
                 && (old == "office-shield" || old.hasPrefix("office-shield-")) {
                 store.removeContentRuleList(forIdentifier: old) { _ in }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.skipsUnchangedCleanup else { return }
+                    self.settings.set(identifier, forKey: Self.cleanedIdentifierKey)
+                }
             }
         }
     }

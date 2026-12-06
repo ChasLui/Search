@@ -164,20 +164,37 @@ enum SyncMerge {
     /// Another Mac's file, if it is one this build can read for this scope:
     /// damaged, foreign, other-format and wrong-folder files are nil, and an
     /// entry with a stamp that is not a number is left out.
-    private static let fileEncoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
-    }()
+    private static func threadCodec<T: AnyObject>(_ key: String, make: () -> T) -> T {
+        let dict = Thread.current.threadDictionary
+        if let existing = dict[key] as? T { return existing }
+        let created = make()
+        dict[key] = created
+        return created
+    }
 
-    private static let itemEncoder: JSONEncoder = {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return encoder
-    }()
+    private static var fileEncoder: JSONEncoder {
+        threadCodec("search.sync.fileEncoder") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return encoder
+        }
+    }
 
-    private static let stateEncoder = JSONEncoder()
-    private static let decoder = JSONDecoder()
+    private static var itemEncoder: JSONEncoder {
+        threadCodec("search.sync.itemEncoder") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            return encoder
+        }
+    }
+
+    private static var stateEncoder: JSONEncoder {
+        threadCodec("search.sync.stateEncoder") { JSONEncoder() }
+    }
+
+    private static var decoder: JSONDecoder {
+        threadCodec("search.sync.decoder") { JSONDecoder() }
+    }
 
     static func decode(_ data: Data, scope: String) -> SyncFile? {
         guard var file = try? decoder.decode(SyncFile.self, from: data),

@@ -233,25 +233,25 @@ final class AIEngine: ObservableObject {
         return entitlements.keys.allSatisfy { $0 == "com.apple.security.app-sandbox" }
     }
 
-    /// The model, opened, and checked on what was opened: its size and its
-    /// SHA-256. The open file is what the engine gets; nil if it isn't the
-    /// pinned one.
     nonisolated static func openModel(_ file: URL) -> Int32? {
         let fd = open(file.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { return nil }
+        _ = fcntl(fd, F_RDAHEAD, 1)
         var info = stat()
         guard fstat(fd, &info) == 0, Int64(info.st_size) == model.size, (info.st_mode & S_IFMT) == S_IFREG else {
             close(fd)
             return nil
         }
         var hasher = SHA256()
-        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        var buffer = [UInt8](repeating: 0, count: 4 << 20)
         var offset: off_t = 0
         while true {
             let count = pread(fd, &buffer, buffer.count, offset)
             if count < 0 { close(fd); return nil }
             if count == 0 { break }
-            hasher.update(data: Data(buffer[0..<count]))
+            buffer.withUnsafeBytes { raw in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: raw[0..<count]))
+            }
             offset += off_t(count)
         }
         let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
@@ -267,12 +267,181 @@ final class AIEngine: ObservableObject {
     private var pid: pid_t = 0
     private var input: FileHandle?
     private var output: FileHandle?
-    private var carry = Data()
+    private var reader: PipeReader?
+    private let ioQueue = DispatchQueue(label: "com.officecommun.search.ai-engine.io", qos: .userInitiated)
     private var readyWaiters: [CheckedContinuation<Void, Error>] = []
     private var ready = false
     private var answering: [Int: AsyncThrowingStream<String, Error>.Continuation] = [:]
     private var nextID = 1
     private var idle: Timer?
+
+    struct NDJSONMessage: Equatable, Sendable {
+        var ready: Bool?
+        var id: Int?
+        var piece: String?
+        var done: Bool?
+        var error: String?
+    }
+
+    struct NDJSONParser: Sendable {
+        private struct RawMessage: Decodable {
+            let ready: Bool?
+            let id: Int?
+            let piece: String?
+            let done: Bool?
+            let error: String?
+        }
+
+        private let decoder = JSONDecoder()
+        private var carry = Data()
+        private var cursor = 0
+
+        mutating func feed(_ data: Data) -> [NDJSONMessage] {
+            guard !data.isEmpty else { return [] }
+            carry.append(data)
+            let count = carry.count
+            var messages: [NDJSONMessage] = []
+            while cursor < count {
+                let nl: Int? = carry.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                    for i in cursor..<count where base[i] == 0x0A {
+                        return i
+                    }
+                    return nil
+                }
+                guard let nl else { break }
+                let start = cursor
+                cursor = nl + 1
+                var end = nl
+                if end > start, carry[end - 1] == 0x0D { end -= 1 }
+                let len = end - start
+                guard len > 0 else { continue }
+                let decoded: RawMessage? = carry.withUnsafeBytes { raw in
+                    let view = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: raw.baseAddress!.advanced(by: start)),
+                                    count: len, deallocator: .none)
+                    return try? decoder.decode(RawMessage.self, from: view)
+                }
+                if let m = decoded {
+                    messages.append(NDJSONMessage(ready: m.ready, id: m.id, piece: m.piece, done: m.done, error: m.error))
+                }
+            }
+            if cursor == carry.count {
+                carry.removeAll(keepingCapacity: true)
+                cursor = 0
+            } else if cursor >= 4096 {
+                carry.removeSubrange(0..<cursor)
+                cursor = 0
+            }
+            return messages
+        }
+    }
+
+    private final class PipeReader: @unchecked Sendable {
+        private let lock = NSLock()
+        private let run: Int
+        private weak var owner: AIEngine?
+        private var parser = NDJSONParser()
+        private var continuations: [Int: AsyncThrowingStream<String, Error>.Continuation] = [:]
+        private var active = true
+
+        init(run: Int, owner: AIEngine) {
+            self.run = run
+            self.owner = owner
+        }
+
+        func register(_ id: Int, continuation: AsyncThrowingStream<String, Error>.Continuation) {
+            lock.lock()
+            if active { continuations[id] = continuation }
+            lock.unlock()
+        }
+
+        func unregister(_ id: Int) {
+            lock.lock()
+            continuations.removeValue(forKey: id)
+            lock.unlock()
+        }
+
+        func invalidate() {
+            lock.lock()
+            active = false
+            continuations.removeAll()
+            lock.unlock()
+        }
+
+        func process(_ data: Data) {
+            lock.lock()
+            guard active else {
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+            if data.isEmpty {
+                let run = self.run
+                let owner = self.owner
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { owner?.handleEOF(run: run) }
+                }
+                return
+            }
+            let messages = parser.feed(data)
+            guard !messages.isEmpty else { return }
+            var coalescedID: Int?
+            var coalescedText = ""
+            func flushCoalesced() {
+                guard let id = coalescedID, !coalescedText.isEmpty else {
+                    coalescedID = nil
+                    coalescedText.removeAll(keepingCapacity: true)
+                    return
+                }
+                lock.lock()
+                let cont = active ? continuations[id] : nil
+                lock.unlock()
+                cont?.yield(coalescedText)
+                coalescedID = nil
+                coalescedText.removeAll(keepingCapacity: true)
+            }
+            var mainEvents: [NDJSONMessage] = []
+            for m in messages {
+                if m.ready == true {
+                    flushCoalesced()
+                    mainEvents.append(m)
+                } else if let id = m.id, let piece = m.piece {
+                    if coalescedID == id {
+                        coalescedText += piece
+                    } else {
+                        flushCoalesced()
+                        coalescedID = id
+                        coalescedText = piece
+                    }
+                } else if let id = m.id, let error = m.error {
+                    flushCoalesced()
+                    lock.lock()
+                    let cont = active ? continuations.removeValue(forKey: id) : nil
+                    lock.unlock()
+                    cont?.finish(throwing: Stopped(why: error))
+                    mainEvents.append(m)
+                } else if let id = m.id, m.done == true {
+                    flushCoalesced()
+                    lock.lock()
+                    let cont = active ? continuations.removeValue(forKey: id) : nil
+                    lock.unlock()
+                    cont?.finish()
+                    mainEvents.append(m)
+                } else if m.error != nil {
+                    flushCoalesced()
+                    mainEvents.append(m)
+                }
+            }
+            flushCoalesced()
+            if !mainEvents.isEmpty {
+                let run = self.run
+                let owner = self.owner
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { owner?.handleLifecycle(mainEvents, run: run) }
+                }
+            }
+        }
+    }
 
     struct Stopped: LocalizedError {
         let why: String
@@ -372,10 +541,12 @@ final class AIEngine: ObservableObject {
         _ = fcntl(toEngine.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         input = toEngine.fileHandleForWriting
         output = fromEngine.fileHandleForReading
-        carry = Data()
-        output?.readabilityHandler = { [weak self] handle in
+        let pipeReader = PipeReader(run: run, owner: self)
+        reader = pipeReader
+        let queue = ioQueue
+        output?.readabilityHandler = { handle in
             let data = handle.availableData
-            DispatchQueue.main.async { self?.heard(data, run: run) }
+            queue.async { pipeReader.process(data) }
         }
     }
 
@@ -410,36 +581,31 @@ final class AIEngine: ObservableObject {
         return entitlements.keys.allSatisfy { $0 == "com.apple.security.app-sandbox" }
     }
 
-    private func heard(_ data: Data, run: Int) {
+    private func handleEOF(run: Int) {
         guard run == generation else { return }
-        guard !data.isEmpty else { return ended("The engine stopped.") }
-        carry.append(data)
-        while let end = carry.firstIndex(of: 0x0A) {
-            let line = carry[carry.startIndex..<end]
-            carry = Data(carry[carry.index(after: end)...])
-            guard let message = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { continue }
-            if message["ready"] as? Bool == true {
+        ended("The engine stopped.")
+    }
+
+    private func handleLifecycle(_ events: [NDJSONMessage], run: Int) {
+        guard run == generation else { return }
+        for message in events {
+            if message.ready == true {
                 ready = true
                 readyWaiters.forEach { $0.resume() }
                 readyWaiters = []
-            } else if let id = message["id"] as? Int, let answer = answering[id] {
-                if let piece = message["piece"] as? String {
-                    answer.yield(piece)
-                } else if let error = message["error"] as? String {
-                    answering[id] = nil
-                    answer.finish(throwing: Stopped(why: error))
-                } else if message["done"] as? Bool == true {
-                    answering[id] = nil
-                    answer.finish()
-                }
-            } else if let error = message["error"] as? String {
+            } else if let id = message.id, message.error != nil || message.done == true {
+                answering[id] = nil
+            } else if let error = message.error {
                 ended(error)
+                return
             }
         }
     }
 
     private func ended(_ why: String) {
         output?.readabilityHandler = nil
+        reader?.invalidate()
+        reader = nil
         if pid != 0 {
             kill(pid, SIGKILL)
             var status: Int32 = 0
@@ -476,6 +642,7 @@ final class AIEngine: ObservableObject {
                     // while the engine started is not asked for.
                     try Task.checkCancellation()
                     self.answering[id] = continuation
+                    self.reader?.register(id, continuation: continuation)
                     let request: [String: Any] = [
                         "id": id, "system": system, "max_tokens": 768, "temperature": 0.2,
                         "messages": messages.map { ["role": $0.role.rawValue, "content": $0.text] },
@@ -484,13 +651,17 @@ final class AIEngine: ObservableObject {
                     line.append(0x0A)
                     try self.input?.write(contentsOf: line)
                 } catch {
+                    self.answering.removeValue(forKey: id)
+                    self.reader?.unregister(id)
                     continuation.finish(throwing: error)
                 }
             }
             continuation.onTermination = { [weak self] _ in
                 task.cancel()
                 Task { @MainActor in
-                    guard let self, self.answering.removeValue(forKey: id) != nil else { return }
+                    guard let self else { return }
+                    self.reader?.unregister(id)
+                    guard self.answering.removeValue(forKey: id) != nil else { return }
                     try? self.input?.write(contentsOf: Data("{\"stop\":\(id)}\n".utf8))
                 }
             }
@@ -522,67 +693,215 @@ enum AIDownload {
     }
 
     @MainActor
-    static func fetch(_ url: URL, size: Int64, sha256: String, progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
+    static func fetch(_ url: URL, size: Int64, sha256: String,
+                      configuration customConfiguration: URLSessionConfiguration? = nil,
+                      progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
         guard url.scheme?.lowercased() == "https" else { throw Failure("Not a secure address.") }
         let folder = Store.folder.appendingPathComponent("AI/Downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-           free < size + size / 10 {
-            throw Failure("There isn't enough free space on this Mac (\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) needed).")
-        }
-        let watcher = Watcher(progress: progress, size: size)
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 60
-        configuration.timeoutIntervalForResource = 3 * 3600
-        ProxyNetwork.stamp(configuration)
-        let session = URLSession(configuration: configuration, delegate: watcher, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let (temporary, response) = try await session.download(from: url, delegate: watcher)
-        guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else {
-            try? FileManager.default.removeItem(at: temporary)
-            throw Failure("The download was refused.")
+        if let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            let important = values.volumeAvailableCapacityForImportantUsage ?? 0
+            let available = values.volumeAvailableCapacity.map(Int64.init) ?? 0
+            let free = max(important, available)
+            if free > 0 && free < size + size / 10 {
+                throw Failure("There isn't enough free space on this Mac (\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) needed).")
+            }
         }
         let file = folder.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.moveItem(at: temporary, to: file)
-        let matches = await Task.detached(priority: .utility) { () -> Bool in
-            guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
-            defer { try? handle.close() }
-            var hasher = SHA256()
-            var total: Int64 = 0
-            while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-                hasher.update(data: chunk)
-                total += Int64(chunk.count)
-            }
-            return total == size && hasher.finalize().map { String(format: "%02x", $0) }.joined() == sha256
-        }.value
-        guard matches else {
-            try? FileManager.default.removeItem(at: file)
-            throw Failure("What arrived isn't what was expected, so it was deleted.")
+        let configuration: URLSessionConfiguration
+        if let customConfiguration {
+            configuration = customConfiguration
+        } else {
+            let ephemeral = URLSessionConfiguration.ephemeral
+            ephemeral.timeoutIntervalForRequest = 60
+            ephemeral.timeoutIntervalForResource = 3 * 3600
+            ProxyNetwork.stamp(ephemeral)
+            configuration = ephemeral
         }
-        return file
+        let queue = OperationQueue()
+        queue.name = "com.officecommun.search.ai.download"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+        let watcher = StreamWatcher(file: file, size: size, sha256: sha256, progress: progress)
+        let session = URLSession(configuration: configuration, delegate: watcher, delegateQueue: queue)
+        let dataTask = session.dataTask(with: url)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                watcher.start(task: dataTask, session: session, continuation: continuation)
+            }
+        } onCancel: {
+            watcher.cancel()
+        }
     }
 
-    /// Progress, and only secure addresses followed — a model is fetched
-    /// through its host's CDN. What arrives is judged by its hash, not by
-    /// where it came from; nothing of yours is sent along.
-    private final class Watcher: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-        let progress: @MainActor (Double) -> Void
-        let size: Int64
-        init(progress: @escaping @MainActor (Double) -> Void, size: Int64) {
-            self.progress = progress
+    private final class StreamWatcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let file: URL
+        private let size: Int64
+        private let sha256: String
+        private let progress: @MainActor (Double) -> Void
+        private var fd: Int32 = -1
+        private var hasher = SHA256()
+        private var written: Int64 = 0
+        private var lastReported: Double = -1
+        private var lastReportTime: TimeInterval = 0
+        private var continuation: CheckedContinuation<URL, Error>?
+        private var task: URLSessionDataTask?
+        private var session: URLSession?
+        private var finished = false
+        private var failure: Error?
+
+        init(file: URL, size: Int64, sha256: String, progress: @escaping @MainActor (Double) -> Void) {
+            self.file = file
             self.size = size
+            self.sha256 = sha256
+            self.progress = progress
         }
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                        totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-            let done = Double(totalBytesWritten) / Double(max(1, size))
-            let report = progress
-            Task { @MainActor in report(min(1, done)) }
-            if totalBytesWritten > size + 1024 { downloadTask.cancel() }
+
+        func start(task: URLSessionDataTask, session: URLSession, continuation: CheckedContinuation<URL, Error>) {
+            lock.lock()
+            if finished || failure != nil {
+                finished = true
+                let err = failure ?? CancellationError()
+                lock.unlock()
+                session.invalidateAndCancel()
+                continuation.resume(throwing: err)
+                return
+            }
+            self.task = task
+            self.session = session
+            self.continuation = continuation
+            lock.unlock()
+            task.resume()
         }
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+
+        func cancel() {
+            lock.lock()
+            let t = task
+            if !finished {
+                failure = CancellationError()
+            }
+            lock.unlock()
+            t?.cancel()
+        }
+
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
             completionHandler(request.url?.scheme?.lowercased() == "https" ? request : nil)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else {
+                lock.lock()
+                if failure == nil { failure = Failure("The download was refused.") }
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            let opened = open(file.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+            guard opened >= 0 else {
+                lock.lock()
+                if failure == nil { failure = Failure("Couldn't create the download file.") }
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            lock.lock()
+            fd = opened
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            guard !finished, fd >= 0 else {
+                lock.unlock()
+                return
+            }
+            let nextTotal = written + Int64(data.count)
+            if nextTotal > size + 1024 {
+                if failure == nil { failure = Failure("What arrived isn't what was expected, so it was deleted.") }
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            let targetFD = fd
+            let writeOK: Bool = data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return true }
+                var offset = 0
+                let total = raw.count
+                while offset < total {
+                    let n = Darwin.write(targetFD, base.advanced(by: offset), total - offset)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    offset += n
+                }
+                hasher.update(bufferPointer: raw)
+                return true
+            }
+            if !writeOK {
+                if failure == nil { failure = Failure("Couldn't write the download.") }
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            written = nextTotal
+            let done = min(1, Double(written) / Double(max(1, size)))
+            let now = ProcessInfo.processInfo.systemUptime
+            let shouldReport = done >= 1.0 || lastReported < 0 || (done - lastReported) >= 0.005 || (now - lastReportTime) >= 0.1
+            if shouldReport {
+                lastReported = done
+                lastReportTime = now
+            }
+            let report = progress
+            lock.unlock()
+            if shouldReport {
+                Task { @MainActor in report(done) }
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            if fd >= 0 {
+                close(fd)
+                fd = -1
+            }
+            let cont = continuation
+            continuation = nil
+            self.task = nil
+            let sess = self.session
+            self.session = nil
+            let priorFailure = failure
+            let finalWritten = written
+            let finalHex = error == nil && priorFailure == nil
+                ? hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                : nil
+            lock.unlock()
+            sess?.finishTasksAndInvalidate()
+            if let priorFailure {
+                try? FileManager.default.removeItem(at: file)
+                cont?.resume(throwing: priorFailure)
+                return
+            }
+            if let error {
+                try? FileManager.default.removeItem(at: file)
+                cont?.resume(throwing: error)
+                return
+            }
+            guard finalWritten == size, finalHex == sha256 else {
+                try? FileManager.default.removeItem(at: file)
+                cont?.resume(throwing: Failure("What arrived isn't what was expected, so it was deleted."))
+                return
+            }
+            cont?.resume(returning: file)
         }
     }
 }

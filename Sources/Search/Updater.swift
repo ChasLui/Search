@@ -54,7 +54,7 @@ final class Updater: ObservableObject {
         Store.testing && ProcessInfo.processInfo.environment["SEARCH_FEED"] != nil
     }
 
-    struct Release: Equatable {
+    struct Release: Equatable, Sendable {
         let version: String
         let build: Int
         /// The ZIP, for the updater.
@@ -156,7 +156,7 @@ final class Updater: ObservableObject {
     private func checkIfDue() {
         let last = Store.settings.object(forKey: lastKey) as? Date ?? .distantPast
         guard Updater.overridden || Date().timeIntervalSince(last) > 60 * 50 else { return }
-        check { _ in }
+        check(byHand: false, conditional: true) { _ in }
     }
 
     /// Search › Check for Updates…: the result is said in the line at the
@@ -184,14 +184,23 @@ final class Updater: ObservableObject {
     /// names, or nil when this is the latest; what becomes of it after that
     /// is said through the line handed to `checkIfDue`.
     func check(byHand: Bool = false, then done: @escaping (Release?) -> Void) {
+        check(byHand: byHand, conditional: false, then: done)
+    }
+
+    private func check(byHand: Bool, conditional: Bool, then done: @escaping (Release?) -> Void) {
         guard !checking else { return }
         checking = true
         Task { [weak self] in
-            let found = await Updater.fetch()
+            let outcome = await Updater.fetch(conditional: conditional && !byHand)
             guard let self else { return }
             checking = false
             lastChecked = Date()
             Store.settings.set(Date(), forKey: lastKey)
+            let found: Release?
+            switch outcome {
+            case .release(let release), .unchanged(let release): found = release
+            case .failed: found = nil
+            }
             guard let found, found.build > Updater.build, found.runsHere else {
                 stage = Updater.nothingNewer(after: stage)
                 done(nil)
@@ -366,63 +375,95 @@ final class Updater: ObservableObject {
         NSApp.terminate(nil)
     }
 
-    private static func fetch() async -> Release? {
-        // The feed as Office Commun signed it: appcast.json.zip, next to the
-        // plain one older builds read, holding the same file with its code
-        // signature (build.sh). Only what comes out of it, checked, is read:
-        // a feed a server or a hijacked answer made up is no feed at all.
-        guard let packed = await get(feed.appendingPathExtension("zip"), limit: 1 << 20),
-              let data = await Task.detached(priority: .utility, operation: { Updater.opened(packed) }).value,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let version = json["version"] as? String,
-              let build = (json["build"] as? Int) ?? Int(json["build"] as? String ?? ""),
-              let archive = link(json["url"]),
-              let dmg = link(json["dmg"])
-        else { return nil }
-        let sha = (json["sha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let dmgSha = (json["dmgSha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let notes = (json["notes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var release = Release(
-            version: version,
-            build: build,
-            archive: archive,
-            dmg: dmg,
-            sha256: sha.flatMap { $0.isEmpty ? nil : $0 },
-            notes: notes.flatMap { $0.isEmpty ? nil : $0 },
-            minimumSystemVersion: json["minimumSystemVersion"] as? String
-        )
-        release.dmgSha256 = dmgSha.flatMap { $0.isEmpty ? nil : $0 }
-        // The AI add-on's engine for this Mac, when the feed offers one: as
-        // signed as the release itself (see AIEngine).
-        if let engine = (json["ai"] as? [String: Any])?["engine"] as? [String: Any],
-           let version = (engine["version"] as? Int) ?? Int(engine["version"] as? String ?? ""),
-           let url = link(engine["url"]), url.scheme?.lowercased() == "https",
-           let sha = (engine["sha256"] as? String)?.lowercased(), sha.count == 64,
-           let size = (engine["size"] as? NSNumber)?.int64Value, size > 0, size < 64 << 20 {
-            let offer = AIEngine.Offer(version: version, url: url, sha256: sha, size: size)
-            await MainActor.run {
+    enum FetchOutcome: Equatable, Sendable {
+        case release(Release)
+        case unchanged(Release)
+        case failed
+    }
+
+    enum GetOutcome: Equatable, Sendable {
+        case data(Data, etag: String?, lastModified: String?)
+        case notModified
+        case failed
+    }
+
+    private struct FeedValidator {
+        let url: URL
+        let etag: String?
+        let lastModified: String?
+        let release: Release
+    }
+
+    private static var feedValidator: FeedValidator?
+
+    private static func fetch(conditional: Bool) async -> FetchOutcome {
+        let zipURL = feed.appendingPathExtension("zip")
+        let cached = conditional ? feedValidator.flatMap { $0.url == zipURL ? $0 : nil } : nil
+        let response = await get(zipURL, limit: 1 << 20, etag: cached?.etag, lastModified: cached?.lastModified)
+        switch response {
+        case .notModified:
+            if let cached { return .unchanged(cached.release) }
+            return .failed
+        case .failed:
+            return .failed
+        case .data(let packed, let etag, let lastModified):
+            guard let data = await Task.detached(priority: .utility, operation: { Updater.opened(packed) }).value,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let version = json["version"] as? String,
+                  let build = (json["build"] as? Int) ?? Int(json["build"] as? String ?? ""),
+                  let archive = link(json["url"]),
+                  let dmg = link(json["dmg"])
+            else { return .failed }
+            let sha = (json["sha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let dmgSha = (json["dmgSha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let notes = (json["notes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            var release = Release(
+                version: version,
+                build: build,
+                archive: archive,
+                dmg: dmg,
+                sha256: sha.flatMap { $0.isEmpty ? nil : $0 },
+                notes: notes.flatMap { $0.isEmpty ? nil : $0 },
+                minimumSystemVersion: json["minimumSystemVersion"] as? String
+            )
+            release.dmgSha256 = dmgSha.flatMap { $0.isEmpty ? nil : $0 }
+            if let engine = (json["ai"] as? [String: Any])?["engine"] as? [String: Any],
+               let version = (engine["version"] as? Int) ?? Int(engine["version"] as? String ?? ""),
+               let url = link(engine["url"]), url.scheme?.lowercased() == "https",
+               let sha = (engine["sha256"] as? String)?.lowercased(), sha.count == 64,
+               let size = (engine["size"] as? NSNumber)?.int64Value, size > 0, size < 64 << 20 {
+                let offer = AIEngine.Offer(version: version, url: url, sha256: sha, size: size)
                 AIEngine.shared.offered = offer
                 AIEngine.shared.refreshState()
             }
+            let offers = DevToolsPackages.offers(from: json["devtools"]) { link($0) }
+            DevToolsPackages.shared.offered = offers
+            if etag != nil || lastModified != nil {
+                feedValidator = FeedValidator(url: zipURL, etag: etag, lastModified: lastModified, release: release)
+            } else if feedValidator?.url == zipURL {
+                feedValidator = nil
+            }
+            return .release(release)
         }
-        // Developer tools packages for this Mac, when the feed lists any (see
-        // DevToolsPackages): the list in Settings follows it.
-        // https on the feed's host, as the update's own links; plain http
-        // only for a test run handed SEARCH_FEED, as the feed itself.
-        let offers = DevToolsPackages.offers(from: json["devtools"]) { link($0) }
-        await MainActor.run { DevToolsPackages.shared.offered = offers }
-        return release
     }
 
-    private static func get(_ url: URL, limit: Int) async -> Data? {
+    nonisolated static func get(
+        _ url: URL,
+        limit: Int,
+        etag: String? = nil,
+        lastModified: String? = nil,
+        session: URLSession = ProxyNetwork.session
+    ) async -> GetOutcome {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 12
-        guard let (data, response) = try? await ProxyNetwork.session.data(for: request),
-              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-              data.count <= limit
-        else { return nil }
-        return data
+        if let etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let lastModified, !lastModified.isEmpty {
+            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
+        return await UpdaterDataReader(limit: limit).run(request: request, over: session)
     }
 
     /// The team that signs Search's releases, and with them its feed.
@@ -755,5 +796,146 @@ extension Updater {
     /// requirement a release is checked against, for the AI engine too.
     nonisolated static func developerID(team: String, identifier: String?) -> SecRequirement? {
         Swap.developerID(team: team, identifier: identifier)
+    }
+}
+
+private final class UpdaterDataReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var etag: String?
+    private var lastModified: String?
+    private var notModified = false
+    private var failed = false
+    private var cancelled = false
+    private var finished = false
+    private var task: URLSessionDataTask?
+    private var continuation: CheckedContinuation<Updater.GetOutcome, Never>?
+    private var retainSelf: UpdaterDataReader?
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    func run(request: URLRequest, over session: URLSession) async -> Updater.GetOutcome {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                lock.lock()
+                if cancelled {
+                    finished = true
+                    lock.unlock()
+                    cont.resume(returning: .failed)
+                    return
+                }
+                let dataTask = session.dataTask(with: request)
+                self.task = dataTask
+                self.continuation = cont
+                self.retainSelf = self
+                lock.unlock()
+                dataTask.delegate = self
+                dataTask.resume()
+            }
+        } onCancel: {
+            lock.lock()
+            cancelled = true
+            let currentTask = task
+            let cont = takeLocked()
+            lock.unlock()
+            currentTask?.cancel()
+            cont?.resume(returning: .failed)
+        }
+    }
+
+    private func takeLocked() -> CheckedContinuation<Updater.GetOutcome, Never>? {
+        guard !finished else { return nil }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        task = nil
+        retainSelf = nil
+        return cont
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 304 {
+                notModified = true
+                let cont = takeLocked()
+                lock.unlock()
+                completionHandler(.cancel)
+                cont?.resume(returning: .notModified)
+                return
+            }
+            if !(200..<300).contains(http.statusCode) {
+                failed = true
+                let cont = takeLocked()
+                lock.unlock()
+                completionHandler(.cancel)
+                cont?.resume(returning: .failed)
+                return
+            }
+            etag = http.value(forHTTPHeaderField: "ETag")
+            lastModified = http.value(forHTTPHeaderField: "Last-Modified")
+        }
+        if response.expectedContentLength > Int64(limit) {
+            failed = true
+            let cont = takeLocked()
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(returning: .failed)
+            return
+        }
+        if response.expectedContentLength > 0 {
+            buffer.reserveCapacity(Int(response.expectedContentLength))
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        if buffer.count + data.count > limit {
+            failed = true
+            buffer = Data()
+            let cont = takeLocked()
+            lock.unlock()
+            dataTask.cancel()
+            cont?.resume(returning: .failed)
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        let outcome: Updater.GetOutcome
+        if notModified {
+            outcome = .notModified
+        } else if failed || error != nil {
+            outcome = .failed
+        } else {
+            outcome = .data(buffer, etag: etag, lastModified: lastModified)
+        }
+        buffer = Data()
+        let cont = takeLocked()
+        lock.unlock()
+        cont?.resume(returning: outcome)
     }
 }

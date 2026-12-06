@@ -93,19 +93,31 @@ enum IPhoneAsk {
 struct IPhoneAskLine: View {
     let spot: IPhoneAsk.Spot
     var centred = false
-    /// For pictures: start opened.
     var opened = false
 
     @AppStorage(OptIn.betaKey, store: Store.settings) private var beta = false
     @AppStorage(IPhoneAsk.dismissedKey, store: Store.settings) private var dismissed = false
-    @State private var asking = false
-    /// Kept up after the press, for its thanks.
     @State private var thanked = false
+
+    var body: some View {
+        if IPhoneAsk.on && ((!beta && !dismissed) || thanked) {
+            IPhoneAskLineBody(spot: spot, centred: centred, opened: opened, thanked: $thanked)
+        }
+    }
+}
+
+private struct IPhoneAskLineBody: View {
+    let spot: IPhoneAsk.Spot
+    let centred: Bool
+    let opened: Bool
+    @Binding var thanked: Bool
+
+    @State private var asking = false
     @ObservedObject private var reach = OptIn.Reach.shared
     @ObservedObject private var language = Language.shared
 
     var body: some View {
-        if IPhoneAsk.on && ((!beta && !dismissed && reach.online) || thanked) {
+        if reach.online || thanked {
             Group {
                 if asking || opened || thanked {
                     VStack(alignment: centred ? .center : .leading, spacing: 6) {
@@ -121,7 +133,6 @@ struct IPhoneAskLine: View {
                         }
                     }
                 } else if spot == .about {
-                    // The About window is narrow: the question, then the two.
                     VStack(spacing: 4) {
                         Text(language.text("iphoneask.short", fallback: IPhoneAsk.short))
                             .font(.system(size: 11.5))
@@ -144,22 +155,21 @@ struct IPhoneAskLine: View {
         }
     }
 
-    /// "Get the beta · Not now".
     private var choices: some View {
         HStack(spacing: 6) {
-                        Button { asking = true } label: {
-                            Text(language.text("iphoneask.action", fallback: IPhoneAsk.action)).underline()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Palette.ink)
-                        Text(verbatim: "·").font(.system(size: 11.5)).foregroundStyle(Palette.faint)
-                        Button { IPhoneAsk.dismiss() } label: {
-                            Text(language.text("iphoneask.not_now", fallback: IPhoneAsk.notNow))
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Palette.faint)
+            Button { asking = true } label: {
+                Text(language.text("iphoneask.action", fallback: IPhoneAsk.action)).underline()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5))
+            .foregroundStyle(Palette.ink)
+            Text(verbatim: "·").font(.system(size: 11.5)).foregroundStyle(Palette.faint)
+            Button { IPhoneAsk.dismiss() } label: {
+                Text(language.text("iphoneask.not_now", fallback: IPhoneAsk.notNow))
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5))
+            .foregroundStyle(Palette.faint)
         }
         .lineLimit(1)
         .fixedSize()
@@ -223,15 +233,37 @@ struct IPhoneAskCard: View {
 /// watches changes, so this watches the settings for it.
 @MainActor final class IPhoneAskWatch: ObservableObject {
     static let shared = IPhoneAskWatch()
-    @Published private(set) var open = IPhoneAsk.open()
+    @Published private(set) var open: Bool
+    private let store: UserDefaults
     private var watching: NSObjectProtocol?
 
-    private init() {
-        watching = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
+    var isWatching: Bool { watching != nil }
+
+    init(store: UserDefaults = Store.settings) {
+        self.store = store
+        let currentlyOpen = IPhoneAsk.open(store)
+        self.open = currentlyOpen
+        guard currentlyOpen else { return }
+        watching = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: store, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                let now = IPhoneAsk.open()
-                if IPhoneAskWatch.shared.open != now { IPhoneAskWatch.shared.open = now }
+                guard let self else { return }
+                let now = IPhoneAsk.open(self.store)
+                if self.open != now { self.open = now }
+                if !now { self.stopWatching() }
             }
+        }
+    }
+
+    private func stopWatching() {
+        if let token = watching {
+            NotificationCenter.default.removeObserver(token)
+            watching = nil
+        }
+    }
+
+    deinit {
+        if let token = watching {
+            NotificationCenter.default.removeObserver(token)
         }
     }
 }

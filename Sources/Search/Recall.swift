@@ -559,13 +559,20 @@ struct DownloadsPanel: View {
         let retry: () -> Void
         let cancel: () -> Void
 
+        @MainActor
+        private static let byteFormatter: ByteCountFormatter = {
+            let formatter = ByteCountFormatter()
+            formatter.countStyle = .file
+            return formatter
+        }()
+
         private var received: String {
-            ByteCountFormatter.string(fromByteCount: entry.completedBytes, countStyle: .file)
+            Self.byteFormatter.string(fromByteCount: entry.completedBytes)
         }
 
         private var bytes: String {
             guard entry.totalBytes > 0 else { return language.format("downloads.bytes_downloaded", fallback: "%1$@ downloaded", received) }
-            let total = ByteCountFormatter.string(fromByteCount: entry.totalBytes, countStyle: .file)
+            let total = Self.byteFormatter.string(fromByteCount: entry.totalBytes)
             return language.format("downloads.bytes_of", fallback: "%1$@ of %2$@", received, total)
         }
 
@@ -726,9 +733,9 @@ struct DownloadsPanel: View {
         let forget: () -> Void
 
         @State private var hovering = false
+        @State private var exists = true
 
         var body: some View {
-            let exists = keep.stillThere
             HStack(spacing: 12) {
                 Image(systemName: exists ? "doc" : "doc.badge.ellipsis")
                     .font(.system(size: 13, weight: .regular))
@@ -766,6 +773,8 @@ struct DownloadsPanel: View {
             .modifier(DragOut(keep: keep, exists: exists))
             .onTapGesture { if exists { open() } }
             .onHover { hovering = $0 }
+            .onAppear { exists = keep.stillThere }
+            .onChange(of: keep.path) { _, _ in exists = keep.stillThere }
             .animation(Motion.quick, value: hovering)
         }
     }

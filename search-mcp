@@ -146,21 +146,26 @@ class Search:
                 'Ask the person to turn on Settings › About › Developer › "Let coding agents use Search".',
             )
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            try:
+                s.setsockopt(socket.SOL_SOCKET, opt, 262_144)
+            except OSError:
+                pass
         try:
             s.connect(SOCKET)
         except OSError:
             s.close()
             raise Refusal("not_listening", "Search isn't open for coding agents", "Is Search running?") from None
-        # Search turns a connection away at once (another agent, or just
-        # told no): read that before saying anything, or the hello would
-        # meet a closed socket and the reason would be lost.
-        s.settimeout(0.3)
+        early = None
+        s.setblocking(False)
         try:
             early = s.recv(1 << 16)
-        except socket.timeout:  # noqa: UP041
+        except (BlockingIOError, InterruptedError):
             early = None
         except OSError:
             early = b""
+        finally:
+            s.setblocking(True)
         if early is not None:
             s.close()
             try:
@@ -170,7 +175,28 @@ class Search:
             raise Refusal(error.get("code", "stopped"), error.get("message", "Search closed the connection"),
                           error.get("hint", ""))
         self.sock, self.buffer = s, b""
-        self.asking = self.send({"do": "hello", "client": self.client, **PLACE})
+        self.counter += 1
+        hello = dict({"do": "hello", "client": self.client, **PLACE}, n=self.counter)
+        try:
+            s.sendall((json.dumps(hello) + "\n").encode())
+        except OSError:
+            late = b""
+            try:
+                s.settimeout(0.2)
+                late = s.recv(1 << 16)
+            except OSError:
+                pass
+            self.drop()
+            if late:
+                try:
+                    error = json.loads(late.split(b"\n", 1)[0]).get("error", {})
+                except ValueError:
+                    error = {}
+                if error:
+                    raise Refusal(error.get("code", "stopped"), error.get("message", "Search closed the connection"),
+                                  error.get("hint", "")) from None
+            raise Refusal("stopped", "The connection to Search is gone", "Call again to ask once more.") from None
+        self.asking = self.counter
 
     def drop(self):
         if self.sock:

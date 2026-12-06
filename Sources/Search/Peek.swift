@@ -65,7 +65,7 @@ extension Browser {
         let page = Tab(shy: tab.shy,
                        configuration: tab.shy ? Web.configuration(shy: true) : Web.configuration(space: spaceID))
         prepare(page)
-        page.go(to: url)
+        page.go(to: url, immediate: true)
         withAnimation(Motion.settle) {
             peekTab = page
             peekFrom = tab.id

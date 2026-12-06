@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Security
+import zlib
 
 // Chrome extensions, straight from the Chrome Web Store.
 //
@@ -160,17 +161,38 @@ enum Crx {
     /// (the bench's ext-check), to see a failed check retried.
     static var updateBase = "https://clients2.google.com/service/update2/crx"
 
-    static func fetch(_ id: String, using session: URLSession = ProxyNetwork.session) async throws -> Data {
-        var request = URLRequest(url: downloadURL(for: id))
+    static func validatedCodebaseURL(_ raw: String, allowedBase: String = updateBase) -> URL? {
+        let unescaped = raw
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+        guard let url = URL(string: unescaped),
+              url.user == nil, url.password == nil,
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty
+        else { return nil }
+        let baseURL = URL(string: allowedBase)
+        let baseHost = baseURL?.host?.lowercased()
+        let baseScheme = baseURL?.scheme?.lowercased()
+        if let baseHost, host == baseHost, scheme == (baseScheme ?? "https") {
+            return url
+        }
+        guard scheme == "https" else { return nil }
+        if host == "clients2.google.com" || host == "clients2.googleusercontent.com" || host.hasSuffix(".googleusercontent.com") {
+            return url
+        }
+        return nil
+    }
+
+    static func fetch(_ id: String, from directURL: URL? = nil, using session: URLSession = ProxyNetwork.session) async throws -> Data {
+        var request = URLRequest(url: directURL ?? downloadURL(for: id))
         request.timeoutInterval = 60
-        // Not URLSession.shared, which takes no configuration and so could
-        // never be proxied: the Web Store would name every extension you add.
         let (file, response) = try await session.download(for: request)
         defer { try? FileManager.default.removeItem(at: file) }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw Refused.download(http.statusCode)
         }
-        // A mapping keeps the downloaded bytes available after unlinking the temporary file.
         let data = try Data(contentsOf: file, options: .mappedIfSafe)
         guard !data.isEmpty else { throw Refused.empty }
         return data
@@ -219,35 +241,236 @@ enum Crx {
         return zip
     }
 
-    /// Unpacks a zip into `folder`, which is replaced whole.
     static func unpack(_ zip: Data, into folder: URL) throws {
         let files = FileManager.default
         let scratch = files.temporaryDirectory.appendingPathComponent("search-crx-\(UUID().uuidString)")
         try files.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: scratch) }
-        let archive = scratch.appendingPathComponent("x.zip")
-        try zip.write(to: archive)
         let out = scratch.appendingPathComponent("out", isDirectory: true)
-        let ditto = Process()
-        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        ditto.arguments = ["-x", "-k", archive.path, out.path]
-        try ditto.run()
-        ditto.waitUntilExit()
-        guard ditto.terminationStatus == 0,
-              files.fileExists(atPath: out.appendingPathComponent("manifest.json").path)
-        else { throw Refused.unpack }
-        // `ditto` keeps a symbolic link as a link, and the shim is installed
-        // by rewriting the pages a package ships: a link among them would
-        // have that rewrite land wherever it points. Nothing an extension
-        // needs is a link, so one is refused whole.
-        let carried = files.enumerator(at: out, includingPropertiesForKeys: [.isSymbolicLinkKey])
-        while let item = carried?.nextObject() as? URL {
-            guard (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
+        switch try unpackInProcess(zip, into: out, files: files) {
+        case .done:
+            guard files.fileExists(atPath: out.appendingPathComponent("manifest.json").path) else { throw Refused.unpack }
+        case .fallback:
+            try? files.removeItem(at: out)
+            let archive = scratch.appendingPathComponent("x.zip")
+            try zip.write(to: archive)
+            let ditto = Process()
+            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            ditto.arguments = ["-x", "-k", archive.path, out.path]
+            try ditto.run()
+            ditto.waitUntilExit()
+            guard ditto.terminationStatus == 0,
+                  files.fileExists(atPath: out.appendingPathComponent("manifest.json").path)
             else { throw Refused.unpack }
+            let carried = files.enumerator(at: out, includingPropertiesForKeys: [.isSymbolicLinkKey])
+            while let item = carried?.nextObject() as? URL {
+                guard (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
+                else { throw Refused.unpack }
+            }
         }
         try? files.removeItem(at: folder)
         try files.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
         try files.moveItem(at: out, to: folder)
+    }
+
+    private enum UnpackOutcome { case done, fallback }
+
+    private struct ZipEntry {
+        let relativePath: String
+        let isDirectory: Bool
+        let method: UInt16
+        let expectedCRC: UInt32
+        let compressedSize: Int
+        let uncompressedSize: Int
+        let dataOffset: Int
+    }
+
+    private static func unpackInProcess(_ zip: Data, into out: URL, files: FileManager) throws -> UnpackOutcome {
+        try zip.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, raw.count >= 22 else { throw Refused.unpack }
+            func u16(_ offset: Int) -> UInt16 {
+                UInt16(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+            }
+            func u32(_ offset: Int) -> UInt32 {
+                UInt32(littleEndian: base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+            let minPos = max(0, raw.count - 22 - 65535)
+            var eocdOffset: Int?
+            var scan = raw.count - 22
+            while scan >= minPos {
+                if u32(scan) == 0x06054b50 {
+                    let commentLen = Int(u16(scan + 20))
+                    if scan + 22 + commentLen == raw.count {
+                        eocdOffset = scan
+                        break
+                    }
+                }
+                scan -= 1
+            }
+            guard let eocd = eocdOffset else { throw Refused.unpack }
+            let diskNumber = u16(eocd + 4)
+            let cdDisk = u16(eocd + 6)
+            let entryCountRaw = u16(eocd + 10)
+            let cdSizeRaw = u32(eocd + 12)
+            let cdOffsetRaw = u32(eocd + 16)
+            if diskNumber == 0xFFFF || cdDisk == 0xFFFF || entryCountRaw == 0xFFFF
+                || cdSizeRaw == 0xFFFFFFFF || cdOffsetRaw == 0xFFFFFFFF {
+                return .fallback
+            }
+            guard diskNumber == 0, cdDisk == 0 else { throw Refused.unpack }
+            let entryCount = Int(entryCountRaw)
+            let cdSize = Int(cdSizeRaw)
+            let cdOffset = Int(cdOffsetRaw)
+            guard entryCount <= 50_000, cdOffset >= 0, cdSize >= 0, cdOffset <= raw.count - cdSize else {
+                throw Refused.unpack
+            }
+            let cdEnd = cdOffset + cdSize
+            var cursor = cdOffset
+            var entries: [ZipEntry] = []
+            entries.reserveCapacity(entryCount)
+            var totalUncompressed: Int64 = 0
+            let maxTotalBytes: Int64 = 512 * 1024 * 1024
+
+            for _ in 0..<entryCount {
+                guard cursor <= cdEnd - 46, u32(cursor) == 0x02014b50 else { throw Refused.unpack }
+                let flags = u16(cursor + 8)
+                let method = u16(cursor + 10)
+                let expectedCRC = u32(cursor + 16)
+                let compSizeRaw = u32(cursor + 20)
+                let uncompSizeRaw = u32(cursor + 24)
+                let nameLen = Int(u16(cursor + 28))
+                let extraLen = Int(u16(cursor + 30))
+                let commentLen = Int(u16(cursor + 32))
+                let externalAttrs = u32(cursor + 38)
+                let localOffsetRaw = u32(cursor + 42)
+                if compSizeRaw == 0xFFFFFFFF || uncompSizeRaw == 0xFFFFFFFF || localOffsetRaw == 0xFFFFFFFF {
+                    return .fallback
+                }
+                if method != 0 && method != 8 { return .fallback }
+                guard (flags & 0x0001) == 0 else { throw Refused.unpack }
+                let headerSpan = 46 + nameLen + extraLen + commentLen
+                guard headerSpan <= cdEnd - cursor else { throw Refused.unpack }
+                let unixMode = (externalAttrs >> 16) & 0o170000
+                if unixMode == 0o120000 || (unixMode != 0 && unixMode != 0o100000 && unixMode != 0o040000) {
+                    throw Refused.unpack
+                }
+                let nameBuffer = UnsafeBufferPointer(
+                    start: base.advanced(by: cursor + 46).assumingMemoryBound(to: UInt8.self),
+                    count: nameLen
+                )
+                let decodedName = String(bytes: nameBuffer, encoding: .utf8)
+                    ?? ((flags & 0x0800) == 0 ? String(bytes: nameBuffer, encoding: .isoLatin1) : nil)
+                guard let name = decodedName, !name.isEmpty, !name.contains("\0"),
+                      !name.hasPrefix("/"), !name.contains("\\")
+                else { throw Refused.unpack }
+                let parts = name.split(separator: "/", omittingEmptySubsequences: false)
+                guard !parts.contains("..") else { throw Refused.unpack }
+
+                let compSize = Int(compSizeRaw)
+                let uncompSize = Int(uncompSizeRaw)
+                totalUncompressed += Int64(uncompSize)
+                guard totalUncompressed <= maxTotalBytes else { throw Refused.unpack }
+
+                let localOffset = Int(localOffsetRaw)
+                guard localOffset >= 0, localOffset <= raw.count - 30, u32(localOffset) == 0x04034b50 else {
+                    throw Refused.unpack
+                }
+                let localNameLen = Int(u16(localOffset + 26))
+                let localExtraLen = Int(u16(localOffset + 28))
+                let (afterLocal, o1) = localOffset.addingReportingOverflow(30)
+                let (afterName, o2) = afterLocal.addingReportingOverflow(localNameLen)
+                let (dataOffset, o3) = afterName.addingReportingOverflow(localExtraLen)
+                guard !o1, !o2, !o3, dataOffset >= 0, compSize >= 0, dataOffset <= raw.count - compSize else {
+                    throw Refused.unpack
+                }
+                let isDir = name.hasSuffix("/") || unixMode == 0o040000
+                let cleanPath = isDir ? String(name.dropLast(name.hasSuffix("/") ? 1 : 0)) : name
+                entries.append(ZipEntry(
+                    relativePath: cleanPath,
+                    isDirectory: isDir,
+                    method: method,
+                    expectedCRC: expectedCRC,
+                    compressedSize: compSize,
+                    uncompressedSize: uncompSize,
+                    dataOffset: dataOffset
+                ))
+                cursor += headerSpan
+            }
+
+            try files.createDirectory(at: out, withIntermediateDirectories: true)
+            let outRoot = out.standardizedFileURL.path
+            var createdDirs: Set<String> = [outRoot]
+            func ensureDir(_ dir: URL) throws {
+                let path = dir.standardizedFileURL.path
+                if createdDirs.contains(path) { return }
+                guard path == outRoot || path.hasPrefix(outRoot + "/") else { throw Refused.unpack }
+                try files.createDirectory(at: dir, withIntermediateDirectories: true)
+                createdDirs.insert(path)
+            }
+
+            for entry in entries {
+                if entry.relativePath.isEmpty { continue }
+                let dest = out.appendingPathComponent(entry.relativePath).standardizedFileURL
+                guard dest.path.hasPrefix(outRoot + "/") else { throw Refused.unpack }
+                if entry.isDirectory {
+                    try ensureDir(dest)
+                    continue
+                }
+                try ensureDir(dest.deletingLastPathComponent())
+                let compPtr = base.advanced(by: entry.dataOffset).assumingMemoryBound(to: UInt8.self)
+                let output: Data
+                if entry.method == 0 {
+                    guard entry.compressedSize == entry.uncompressedSize else { throw Refused.unpack }
+                    let actualCRC = entry.uncompressedSize == 0
+                        ? UInt32(0)
+                        : UInt32(crc32(0, compPtr, uInt(entry.uncompressedSize)))
+                    guard actualCRC == entry.expectedCRC else { throw Refused.unpack }
+                    output = entry.uncompressedSize == 0 ? Data() : Data(bytes: compPtr, count: entry.uncompressedSize)
+                } else {
+                    output = try inflateRaw(compPtr, compressedSize: entry.compressedSize,
+                                            uncompressedSize: entry.uncompressedSize, expectedCRC: entry.expectedCRC)
+                }
+                try output.write(to: dest)
+            }
+            return .done
+        }
+    }
+
+    private static func inflateRaw(_ input: UnsafePointer<UInt8>, compressedSize: Int,
+                                   uncompressedSize: Int, expectedCRC: UInt32) throws -> Data {
+        var stream = z_stream()
+        let initStatus = inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        guard initStatus == Z_OK else { throw Refused.unpack }
+        defer { inflateEnd(&stream) }
+
+        stream.next_in = UnsafeMutablePointer(mutating: input)
+        stream.avail_in = uInt(compressedSize)
+
+        if uncompressedSize == 0 {
+            var scratchByte: UInt8 = 0
+            let status: Int32 = withUnsafeMutablePointer(to: &scratchByte) { ptr in
+                stream.next_out = ptr
+                stream.avail_out = 1
+                return inflate(&stream, Z_FINISH)
+            }
+            guard status == Z_STREAM_END, stream.total_out == 0, expectedCRC == 0 else { throw Refused.unpack }
+            return Data()
+        }
+
+        var output = Data(count: uncompressedSize)
+        let status: Int32 = output.withUnsafeMutableBytes { outBuf in
+            guard let outBase = outBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return Z_DATA_ERROR }
+            stream.next_out = outBase
+            stream.avail_out = uInt(uncompressedSize)
+            return inflate(&stream, Z_FINISH)
+        }
+        guard status == Z_STREAM_END, Int(stream.total_out) == uncompressedSize else { throw Refused.unpack }
+        let actualCRC: UInt32 = output.withUnsafeBytes { outBuf in
+            guard let outBase = outBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            return UInt32(crc32(0, outBase, uInt(uncompressedSize)))
+        }
+        guard actualCRC == expectedCRC else { throw Refused.unpack }
+        return output
     }
 
     // MARK: - pieces

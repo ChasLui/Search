@@ -1,5 +1,8 @@
 import AppKit
+import Combine
+import ImageIO
 import OSLog
+import UniformTypeIdentifiers
 import WebKit
 
 // A coding agent on this Mac — Claude Code, Codex — using the window you
@@ -521,13 +524,12 @@ final class AgentSession: ObservableObject, Identifiable {
     }
 
     fileprivate var source: DispatchSourceRead?
-    /// What is still to be sent, and the source that sends it once the
-    /// client reads again: a client that stops reading never holds the app.
     fileprivate var outbox = Data()
+    fileprivate var outboxOffset = 0
     fileprivate var writer: DispatchSourceWrite?
-    /// Its window closing ends it, asked or allowed.
     fileprivate var closing: NSObjectProtocol?
     fileprivate var bytes = Data()
+    fileprivate var readBuffer = [UInt8](repeating: 0, count: 65536)
     fileprivate var inbox: [[String: Any]] = []
     fileprivate var working = false
     fileprivate var hello: (([String: Any]) -> Void)?
@@ -687,6 +689,9 @@ final class AgentControl: ObservableObject {
         }
         var quietly = Int32(1)
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &quietly, socklen_t(MemoryLayout<Int32>.size))
+        var socketBuf = Int32(262_144)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &socketBuf, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &socketBuf, socklen_t(MemoryLayout<Int32>.size))
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         if session != nil || Date() < quietUntil {
             let busy = session != nil
@@ -746,30 +751,100 @@ final class AgentControl: ObservableObject {
 
     // MARK: reading and writing
 
+    nonisolated static func extractFrames(from bytes: inout Data) -> [Data] {
+        var frames: [Data] = []
+        let count = bytes.count
+        var cursor = 0
+        while cursor < count {
+            let nl: Int? = bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                for i in cursor..<count where base[i] == 0x0A {
+                    return i
+                }
+                return nil
+            }
+            guard let nl else { break }
+            if nl > cursor {
+                frames.append(bytes.subdata(in: cursor..<nl))
+            }
+            cursor = nl + 1
+        }
+        if cursor == count {
+            bytes.removeAll(keepingCapacity: true)
+        } else if cursor > 0 {
+            bytes.removeSubrange(0..<cursor)
+        }
+        return frames
+    }
+
     private func read(_ session: AgentSession) {
-        var chunk = [UInt8](repeating: 0, count: 65536)
-        let count = Darwin.read(session.fd, &chunk, chunk.count)
-        if count <= 0 {
-            if count == 0 || errno != EAGAIN { end(session, "the connection closed") }
+        var totalRead = 0
+        var closed = false
+        while true {
+            let count = Darwin.read(session.fd, &session.readBuffer, session.readBuffer.count)
+            if count > 0 {
+                totalRead += count
+                session.bytes.append(contentsOf: session.readBuffer[0..<count])
+                if session.bytes.count > 1_000_000 {
+                    say(AgentRefusal(code: "too_much", message: "Too much at once").said, to: session)
+                    end(session, "it sent too much")
+                    return
+                }
+                continue
+            }
+            if count == 0 {
+                closed = true
+                break
+            }
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK { break }
+            closed = true
+            break
+        }
+        if totalRead == 0 && closed {
+            end(session, "the connection closed")
             return
         }
-        session.bytes.append(contentsOf: chunk[0..<count])
-        // A line that never ends is not a request, and a pile of them is
-        // not something a person's pace explains.
         if session.bytes.count > 1_000_000 || session.inbox.count > 32 {
             say(AgentRefusal(code: "too_much", message: "Too much at once").said, to: session)
             end(session, "it sent too much")
             return
         }
-        while let newline = session.bytes.firstIndex(of: 0x0A) {
-            let line = session.bytes[session.bytes.startIndex..<newline]
-            session.bytes = Data(session.bytes[session.bytes.index(after: newline)...])
-            guard !line.isEmpty else { continue }
-            guard let request = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+        let count = session.bytes.count
+        var cursor = 0
+        while cursor < count {
+            let nl: Int? = session.bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                for i in cursor..<count where base[i] == 0x0A {
+                    return i
+                }
+                return nil
+            }
+            guard let nl else { break }
+            let start = cursor
+            cursor = nl + 1
+            guard nl > start else { continue }
+            let parsed: [String: Any]? = session.bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return nil }
+                let view = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: start)),
+                                count: nl - start, deallocator: .none)
+                return try? JSONSerialization.jsonObject(with: view) as? [String: Any]
+            }
+            guard let request = parsed else {
                 say(AgentRefusal(code: "bad_request", message: "Not a JSON object").said, to: session)
                 continue
             }
             session.inbox.append(request)
+            if session.inbox.count > 32 {
+                say(AgentRefusal(code: "too_much", message: "Too much at once").said, to: session)
+                end(session, "it sent too much")
+                return
+            }
+        }
+        if cursor == count {
+            session.bytes.removeAll(keepingCapacity: true)
+        } else if cursor > 0 {
+            session.bytes.removeSubrange(0..<cursor)
         }
         pump(session)
     }
@@ -779,34 +854,52 @@ final class AgentControl: ObservableObject {
         var out = (try? JSONSerialization.data(withJSONObject: answer)) ?? Data(#"{"error":{"code":"internal","message":"unwritable answer"}}"#.utf8)
         out.append(0x0A)
         session.outbox.append(out)
-        guard session.outbox.count <= Self.most else {
-            session.outbox = Data()
+        guard session.outbox.count - session.outboxOffset <= Self.most else {
+            session.outbox.removeAll(keepingCapacity: false)
+            session.outboxOffset = 0
             end(session, "it stopped reading")
             return
         }
         flush(session)
     }
 
-    /// As much as the socket takes now; the rest when it takes more.
     private func flush(_ session: AgentSession) {
-        while !session.outbox.isEmpty {
-            let sent = session.outbox.withUnsafeBytes { Darwin.write(session.fd, $0.baseAddress!, $0.count) }
-            if sent > 0 { session.outbox.removeFirst(sent); continue }
-            if sent < 0, errno == EAGAIN { break }
-            session.outbox = Data()
+        while session.outboxOffset < session.outbox.count {
+            let remaining = session.outbox.count - session.outboxOffset
+            let offset = session.outboxOffset
+            let sent = session.outbox.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return Darwin.write(session.fd, base.advanced(by: offset), remaining)
+            }
+            if sent > 0 {
+                session.outboxOffset += sent
+                continue
+            }
+            if sent < 0 && errno == EINTR { continue }
+            if sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { break }
+            session.outbox.removeAll(keepingCapacity: false)
+            session.outboxOffset = 0
             if self.session === session, session.consent.state != .ended { end(session, "the connection closed") }
             return
         }
-        if session.outbox.isEmpty {
+        if session.outboxOffset >= session.outbox.count {
+            session.outbox.removeAll(keepingCapacity: true)
+            session.outboxOffset = 0
             session.writer?.cancel()
             session.writer = nil
-        } else if session.writer == nil {
-            let writer = DispatchSource.makeWriteSource(fileDescriptor: session.fd, queue: .main)
-            writer.setEventHandler { [weak self, weak session] in
-                MainActor.assumeIsolated { if let self, let session { self.flush(session) } }
+        } else {
+            if session.outboxOffset >= 65_536 && session.outboxOffset * 2 >= session.outbox.count {
+                session.outbox.removeSubrange(0..<session.outboxOffset)
+                session.outboxOffset = 0
             }
-            session.writer = writer
-            writer.resume()
+            if session.writer == nil {
+                let writer = DispatchSource.makeWriteSource(fileDescriptor: session.fd, queue: .main)
+                writer.setEventHandler { [weak self, weak session] in
+                    MainActor.assumeIsolated { if let self, let session { self.flush(session) } }
+                }
+                session.writer = writer
+                writer.resume()
+            }
         }
     }
 
@@ -1471,97 +1564,154 @@ final class AgentControl: ObservableObject {
         return out
     }
 
-    /// Once the page has stopped loading, or the time is up.
     private func settle(_ tab: Tab, _ session: AgentSession, timeout: Double, _ answer: @escaping ([String: Any]) -> Void) {
-        let limit = Date().addingTimeInterval(min(max(timeout, 0), 30))
-        func look() {
-            if !tab.loading, tab.address != nil {
-                // A beat for the document's own scripts to settle.
+        let clamped = min(max(timeout, 0), 30)
+        var finished = false
+        var subs: Set<AnyCancellable> = []
+        var timeoutWork: DispatchWorkItem?
+        func cleanup() {
+            subs.removeAll()
+            timeoutWork?.cancel()
+            timeoutWork = nil
+        }
+        func check(loading: Bool, address: URL?) {
+            guard !finished else { return }
+            if !loading, address != nil {
+                finished = true
+                cleanup()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     guard let self else { return }
                     answer(describe(tab, session))
                 }
-                return
             }
-            guard Date() < limit else {
-                var out = describe(tab, session)
+        }
+        check(loading: tab.loading, address: tab.address)
+        guard !finished else { return }
+        if clamped == 0 {
+            finished = true
+            var out = describe(tab, session)
+            out["timeout"] = true
+            answer(out)
+            return
+        }
+        tab.nav.$loading.dropFirst().sink { loading in check(loading: loading, address: tab.address) }.store(in: &subs)
+        tab.$address.dropFirst().sink { address in check(loading: tab.loading, address: address) }.store(in: &subs)
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard !finished, let self else { return }
+                finished = true
+                cleanup()
+                var out = self.describe(tab, session)
                 out["timeout"] = true
                 answer(out)
-                return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { look() }
         }
-        look()
+        timeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + clamped, execute: work)
     }
 
-    /// Once an action's effect has come, and no later. Gone elsewhere (or
-    /// `going`, as open and navigate are): the new document past its
-    /// DOMContentLoaded, not its every image, then quiet a moment. Still
-    /// here: the DOM quiet for 40 ms, watching a tenth of a second for a
-    /// navigation the action may have started. A quick page is answered
-    /// quickly; nothing waits a fixed time.
     private func settled(_ tab: Tab, _ session: AgentSession, since: Date, from before: URL?, going: Bool = false,
                          timeout: Double, _ answer: @escaping ([String: Any]) -> Void) {
         let began = Date()
-        // The new document's clock starts after this: the one before's, before it.
         let origin = since.timeIntervalSince1970 * 1000
-        let limit = began.addingTimeInterval(min(max(timeout, 0), 30))
+        let clamped = min(max(timeout, 0), 30)
+        let limit = began.addingTimeInterval(clamped)
         let web = tab.web
         var answered = false
         var sawLoading = tab.loading
+        var subs: Set<AnyCancellable> = []
+        var timeoutWork: DispatchWorkItem?
+        var pollWork: DispatchWorkItem?
+        var arrivedInFlight = false
+        var arrivedQueued = false
+        func cleanup() {
+            subs.removeAll()
+            timeoutWork?.cancel()
+            timeoutWork = nil
+            pollWork?.cancel()
+            pollWork = nil
+        }
         func finish(late: Bool = false) {
             guard !answered else { return }
             answered = true
+            cleanup()
             guard live(session) else { return answer(AgentRefusal(code: "stopped", message: "Stopped in Search").said) }
             var out = describe(tab, session)
             if late { out["timeout"] = true }
             answer(out)
         }
         func gone() -> Bool { tab.loading || tab.address != before }
-        // The DOM quiet for `ms`, at most `cap`: the page's own timer, and
-        // Search's in case the page's never fires.
         func quiet(_ ms: Int, cap: Int, then: @escaping () -> Void) {
             var once = false
             let go = { if !once { once = true; then() } }
             web.callAsyncJavaScript(PageScripts.quiet, arguments: ["quiet": ms, "cap": cap], in: nil, in: Web.world) { _ in go() }
             DispatchQueue.main.asyncAfter(deadline: .now() + Double(cap + 60) / 1000) { go() }
         }
+        func scheduleTimeout() {
+            guard timeoutWork == nil else { return }
+            let remaining = max(0, limit.timeIntervalSinceNow)
+            let work = DispatchWorkItem {
+                MainActor.assumeIsolated { finish(late: true) }
+            }
+            timeoutWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+        }
         func arrived() {
             guard !answered else { return }
             guard Date() < limit else { return finish(late: true) }
             if tab.loading { sawLoading = true }
+            if arrivedInFlight {
+                arrivedQueued = true
+                return
+            }
+            arrivedInFlight = true
+            pollWork?.cancel()
+            pollWork = nil
             web.evaluateJavaScript(PageScripts.ready, in: nil, in: Web.world) { result in
-                let said = ((try? result.get()) as? String)?.data(using: .utf8)
-                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                // Not the blank document a new view starts with, which the page replaces.
-                let fresh = (said?["o"] as? Double ?? 0) > origin && (said?["r"] as? String ?? "loading") != "loading"
-                    && !(said?["u"] as? String ?? "about:").hasPrefix("about:")
-                if tab.loading { sawLoading = true }
-                // A page from the back-forward cache keeps its old clock: it
-                // has come once loading has been and gone, or the address moved.
-                let done = !tab.loading && tab.address != nil && (sawLoading || tab.address != before)
-                if fresh || done {
-                    quiet(30, cap: 250) { finish() }
-                } else {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { arrived() }
+                MainActor.assumeIsolated {
+                    arrivedInFlight = false
+                    guard !answered else { return }
+                    let said = ((try? result.get()) as? String)?.data(using: .utf8)
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    let fresh = (said?["o"] as? Double ?? 0) > origin && (said?["r"] as? String ?? "loading") != "loading"
+                        && !(said?["u"] as? String ?? "about:").hasPrefix("about:")
+                    if tab.loading { sawLoading = true }
+                    let done = !tab.loading && tab.address != nil && (sawLoading || tab.address != before)
+                    if fresh || done {
+                        cleanup()
+                        quiet(30, cap: 250) { finish() }
+                    } else if arrivedQueued {
+                        arrivedQueued = false
+                        arrived()
+                    } else if Date() >= limit {
+                        finish(late: true)
+                    } else {
+                        let work = DispatchWorkItem {
+                            MainActor.assumeIsolated { arrived() }
+                        }
+                        pollWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+                    }
                 }
             }
         }
-        if going { return arrived() }
-        // Watched every 15 ms while the DOM quiets: a navigation, once it
-        // starts, is waited for at once.
+        func startArrived() {
+            subs.removeAll()
+            scheduleTimeout()
+            tab.nav.$loading.dropFirst().sink { _ in DispatchQueue.main.async { MainActor.assumeIsolated { arrived() } } }.store(in: &subs)
+            tab.$address.dropFirst().sink { _ in DispatchQueue.main.async { MainActor.assumeIsolated { arrived() } } }.store(in: &subs)
+            arrived()
+        }
+        if going { return startArrived() }
         var decided = false
         func decide(_ away: Bool) {
             guard !decided, !answered else { return }
             decided = true
-            away ? arrived() : finish()
+            away ? startArrived() : finish()
         }
-        func watch() {
-            guard !decided, !answered else { return }
-            if gone() { return decide(true) }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { watch() }
-        }
-        watch()
+        if gone() { return decide(true) }
+        tab.nav.$loading.dropFirst().sink { loading in if loading || tab.address != before { decide(true) } }.store(in: &subs)
+        tab.$address.dropFirst().sink { address in if tab.loading || address != before { decide(true) } }.store(in: &subs)
         quiet(40, cap: 400) {
             let waited = Date().timeIntervalSince(began)
             guard waited < 0.1 else { return decide(gone()) }
@@ -1711,25 +1861,51 @@ final class AgentControl: ObservableObject {
             case .success(let out):
                 if numbered { session.snaps[handle] = snap }
                 var text = out["text"] as? String ?? ""
-                // Your tabs are read, never touched: no handles to touch them by.
-                let pattern = "\\[\u{1}" + NSRegularExpression.escapedPattern(for: mark) + "(\\d+)\u{2}\\] ?"
-                if let marks = try? NSRegularExpression(pattern: pattern) {
-                    var made = ""
-                    var at = text.startIndex
-                    for match in marks.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-                        guard let whole = Range(match.range, in: text), let number = Range(match.range(at: 1), in: text) else { continue }
-                        made += text[at..<whole.lowerBound]
-                        if own { made += "[\(handle).s\(snap).e\(text[number])] " }
-                        at = whole.upperBound
-                    }
-                    text = made + text[at...]
-                }
+                text = Self.replaceOutlineMarks(in: text, mark: mark, handle: handle, snap: snap, own: own)
                 text = Self.scrubbedLinks(AgentRules.scrubbed(text))
                 var said: [String: Any] = ["page": handle, (mode == "see" ? "outline" : mode == "read" ? "text" : "found"): text]
                 if numbered, own { said["elements"] = out["elements"] ?? 0 }
                 answer(said)
             }
         }
+    }
+
+    nonisolated static func replaceOutlineMarks(in text: String, mark: String, handle: String, snap: Int, own: Bool) -> String {
+        let prefix = "[\u{1}" + mark
+        guard text.contains(prefix) else { return text }
+        var made = ""
+        made.reserveCapacity(text.count)
+        var at = text.startIndex
+        var search = text.startIndex
+        while let found = text.range(of: prefix, range: search..<text.endIndex) {
+            var digitEnd = found.upperBound
+            while digitEnd < text.endIndex, let ascii = text[digitEnd].asciiValue, ascii >= 0x30 && ascii <= 0x39 {
+                digitEnd = text.index(after: digitEnd)
+            }
+            guard digitEnd > found.upperBound,
+                  digitEnd < text.endIndex, text[digitEnd] == "\u{2}"
+            else {
+                search = found.upperBound
+                continue
+            }
+            let closeIdx = text.index(after: digitEnd)
+            guard closeIdx < text.endIndex, text[closeIdx] == "]" else {
+                search = found.upperBound
+                continue
+            }
+            var endIdx = text.index(after: closeIdx)
+            if endIdx < text.endIndex, text[endIdx] == " " {
+                endIdx = text.index(after: endIdx)
+            }
+            made += text[at..<found.lowerBound]
+            if own {
+                made += "[\(handle).s\(snap).e\(text[found.upperBound..<digitEnd])] "
+            }
+            at = endIdx
+            search = endIdx
+        }
+        made += text[at...]
+        return made
     }
 
     nonisolated private static let arrowLinkRegex = try! NSRegularExpression(pattern: "→ (\\S+)")
@@ -1911,33 +2087,169 @@ final class AgentControl: ObservableObject {
             return
         }
         let began = Date()
-        func look() {
-            guard live(session) else { return }
-            // On your tab nothing is asked of the page: its address and title
-            // are Search's to know.
-            let asked: (@escaping (Result<[String: Any], AgentRefusal>) -> Void) -> Void = condition.page.isEmpty
-                ? { done in done(.success(["met": true, "url": tab.address?.absoluteString ?? "", "title": tab.title])) }
-                : { done in self.page(tab, session, PageScripts.check(condition.page), done) }
-            asked { result in
-                if case .success(let out) = result,
-                   condition.met(page: out["met"] as? Bool == true, url: out["url"] as? String ?? "", title: out["title"] as? String ?? "") {
-                    answer(["met": true, "page": session.handle(for: tab), "url": AgentRules.url(out["url"] as? String ?? ""),
-                            "title": out["title"] ?? "", "waitedMs": Int(Date().timeIntervalSince(began) * 1000)])
+        let limit = began.addingTimeInterval(timeout)
+        var finished = false
+        var subs: Set<AnyCancellable> = []
+        var timeoutWork: DispatchWorkItem?
+        var retryWork: DispatchWorkItem?
+        func cleanup() {
+            subs.removeAll()
+            timeoutWork?.cancel()
+            timeoutWork = nil
+            retryWork?.cancel()
+            retryWork = nil
+        }
+        func reply(_ payload: [String: Any]) {
+            guard !finished else { return }
+            finished = true
+            cleanup()
+            answer(payload)
+        }
+        if condition.page.isEmpty {
+            func checkMeta(url: String, title: String) {
+                guard !finished else { return }
+                guard live(session) else {
+                    cleanup()
+                    finished = true
                     return
                 }
-                if case .failure(let refusal) = result, ["bad_condition", "stopped"].contains(refusal.code) {
-                    answer(refusal.said)
-                    return
+                if condition.met(page: true, url: url, title: title) {
+                    reply(["met": true, "page": session.handle(for: tab), "url": AgentRules.url(url),
+                           "title": title, "waitedMs": Int(Date().timeIntervalSince(began) * 1000)])
                 }
-                guard Date().timeIntervalSince(began) < timeout else {
-                    answer(AgentRefusal(code: "timeout", message: "Not met within \(Int(timeout)) s",
-                                        hint: "Nothing was repeated. read_page to see where the page is.").said)
-                    return
+            }
+            checkMeta(url: tab.address?.absoluteString ?? "", title: tab.title)
+            guard !finished else { return }
+            if timeout <= 0 {
+                reply(AgentRefusal(code: "timeout", message: "Not met within \(Int(timeout)) s",
+                                   hint: "Nothing was repeated. read_page to see where the page is.").said)
+                return
+            }
+            tab.$address.dropFirst().sink { address in checkMeta(url: address?.absoluteString ?? "", title: tab.title) }.store(in: &subs)
+            tab.$title.dropFirst().sink { title in checkMeta(url: tab.address?.absoluteString ?? "", title: title) }.store(in: &subs)
+            let work = DispatchWorkItem {
+                MainActor.assumeIsolated {
+                    reply(AgentRefusal(code: "timeout", message: "Not met within \(Int(timeout)) s",
+                                       hint: "Nothing was repeated. read_page to see where the page is.").said)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { look() }
+            }
+            timeoutWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
+            return
+        }
+        let checkScript = PageScripts.check(condition.page)
+        let observerScript = """
+        return await new Promise(function (resolve) {
+          var done = false, timer = 0, interval = 0, watch = null;
+          function finish(raw) {
+            if (done) return;
+            done = true;
+            if (watch) watch.disconnect();
+            clearTimeout(timer);
+            clearInterval(interval);
+            resolve(raw);
+          }
+          function probe() {
+            var raw = (\(checkScript));
+            try {
+              var parsed = JSON.parse(raw);
+              if (parsed.error || parsed.met === true) { finish(raw); return true; }
+            } catch (e) { finish(raw); return true; }
+            return false;
+          }
+          if (probe()) return;
+          if (cap <= 0) { finish((\(checkScript))); return; }
+          var pending = 0;
+          function schedule() {
+            if (pending || done) return;
+            pending = setTimeout(function () { pending = 0; if (!done) probe(); }, 10);
+          }
+          try {
+            watch = new MutationObserver(schedule);
+            watch.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+          } catch (e) {}
+          interval = setInterval(function () { if (!done) probe(); }, 150);
+          timer = setTimeout(function () { finish((\(checkScript))); }, cap);
+        });
+        """
+        var inFlight = false
+        var needsRearm = false
+        func runObserver() {
+            guard !finished else { return }
+            guard live(session) else {
+                cleanup()
+                finished = true
+                return
+            }
+            if inFlight {
+                needsRearm = true
+                return
+            }
+            let remaining = limit.timeIntervalSinceNow
+            if remaining <= 0 {
+                reply(AgentRefusal(code: "timeout", message: "Not met within \(Int(timeout)) s",
+                                   hint: "Nothing was repeated. read_page to see where the page is.").said)
+                return
+            }
+            inFlight = true
+            let capMs = max(50, min(2000, Int(remaining * 1000)))
+            tab.web.callAsyncJavaScript(observerScript, arguments: ["cap": capMs], in: nil, in: Web.world) { [weak self] result in
+                MainActor.assumeIsolated {
+                    inFlight = false
+                    guard !finished, let self else { return }
+                    guard self.live(session) else {
+                        cleanup()
+                        finished = true
+                        return
+                    }
+                    if case .success(let value) = result,
+                       let text = value as? String,
+                       let data = text.data(using: .utf8),
+                       let out = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        if let code = out["error"] as? String {
+                            if code == "bad_condition" || code == "stopped" {
+                                reply(AgentRefusal(code: code, message: out["message"] as? String ?? "").said)
+                                return
+                            }
+                        } else if condition.met(page: out["met"] as? Bool == true,
+                                                url: out["url"] as? String ?? "",
+                                                title: out["title"] as? String ?? "") {
+                            reply(["met": true, "page": session.handle(for: tab), "url": AgentRules.url(out["url"] as? String ?? ""),
+                                   "title": out["title"] ?? "", "waitedMs": Int(Date().timeIntervalSince(began) * 1000)])
+                            return
+                        }
+                    }
+                    if Date() >= limit {
+                        reply(AgentRefusal(code: "timeout", message: "Not met within \(Int(timeout)) s",
+                                           hint: "Nothing was repeated. read_page to see where the page is.").said)
+                        return
+                    }
+                    if needsRearm {
+                        needsRearm = false
+                        runObserver()
+                    } else {
+                        let work = DispatchWorkItem {
+                            MainActor.assumeIsolated { runObserver() }
+                        }
+                        retryWork?.cancel()
+                        retryWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+                    }
+                }
             }
         }
-        look()
+        tab.nav.$loading.dropFirst().sink { _ in DispatchQueue.main.async { MainActor.assumeIsolated { runObserver() } } }.store(in: &subs)
+        tab.$address.dropFirst().sink { _ in DispatchQueue.main.async { MainActor.assumeIsolated { runObserver() } } }.store(in: &subs)
+        tab.$title.dropFirst().sink { _ in DispatchQueue.main.async { MainActor.assumeIsolated { runObserver() } } }.store(in: &subs)
+        let work = DispatchWorkItem {
+            MainActor.assumeIsolated {
+                reply(AgentRefusal(code: "timeout", message: "Not met within \(Int(timeout)) s",
+                                   hint: "Nothing was repeated. read_page to see where the page is.").said)
+            }
+        }
+        timeoutWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
+        runObserver()
     }
 
     /// A picture of its own tab only, with every secret field and card
@@ -1972,28 +2284,77 @@ final class AgentControl: ObservableObject {
                     let across = found["width"] as? Double ?? Double(rep.pixelsWide)
                     let scale = across > 0 ? Double(rep.pixelsWide) / across : 1
                     let boxes = (found["boxes"] as? [[Double]] ?? []).filter { $0.count == 4 }
+                    let pixelsWide = rep.pixelsWide
+                    let pixelsHigh = rep.pixelsHigh
+                    let handle = session.handle(for: tab)
+                    if let cgImage = rep.cgImage {
+                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                            let png = Self.encodeBlackedOut(cgImage, pixelsWide: pixelsWide, pixelsHigh: pixelsHigh, boxes: boxes, scale: scale)
+                            let encoded = png?.base64EncodedString()
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    guard let self, self.live(session) else {
+                                        answer(AgentRefusal(code: "stopped", message: "Stopped in Search").said)
+                                        return
+                                    }
+                                    guard let encoded else {
+                                        answer(AgentRefusal(code: "no_picture", message: "No picture").said)
+                                        return
+                                    }
+                                    answer(["png": encoded, "width": pixelsWide, "height": pixelsHigh,
+                                            "blackedOut": boxes.count, "page": handle])
+                                }
+                            }
+                        }
+                        return
+                    }
                     guard let png = Self.blackedOut(rep, boxes: boxes, scale: scale) else {
                         answer(AgentRefusal(code: "no_picture", message: "No picture").said)
                         return
                     }
-                    answer(["png": png.base64EncodedString(), "width": rep.pixelsWide, "height": rep.pixelsHigh,
-                            "blackedOut": boxes.count, "page": session.handle(for: tab)])
+                    answer(["png": png.base64EncodedString(), "width": pixelsWide, "height": pixelsHigh,
+                            "blackedOut": boxes.count, "page": handle])
                 }
             }
         }
     }
 
-    /// The picture as a PNG, with each box (top-left CSS pixels) painted
-    /// over.
+    nonisolated static func encodeBlackedOut(_ cgImage: CGImage, pixelsWide: Int, pixelsHigh: Int, boxes: [[Double]], scale: Double) -> Data? {
+        let finalImage: CGImage
+        if boxes.isEmpty {
+            finalImage = cgImage
+        } else {
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            guard let context = CGContext(data: nil, width: pixelsWide, height: pixelsHigh, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return nil }
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: pixelsWide, height: pixelsHigh))
+            context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+            let height = Double(pixelsHigh)
+            for box in boxes where box.count == 4 {
+                let x = box[0] * scale, y = box[1] * scale, w = box[2] * scale, h = box[3] * scale
+                context.fill(CGRect(x: x, y: height - y - h, width: w, height: h))
+            }
+            guard let rendered = context.makeImage() else { return nil }
+            finalImage = rendered
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, finalImage, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
     static func blackedOut(_ rep: NSBitmapImageRep, boxes: [[Double]], scale: Double) -> Data? {
+        if let cgImage = rep.cgImage {
+            return encodeBlackedOut(cgImage, pixelsWide: rep.pixelsWide, pixelsHigh: rep.pixelsHigh, boxes: boxes, scale: scale)
+        }
         guard !boxes.isEmpty else { return rep.representation(using: .png, properties: [:]) }
         guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context
         NSColor.black.setFill()
         let height = Double(rep.pixelsHigh)
-        // The context draws in points of the image's size; the boxes are in
-        // pixels of the page.
         let points = rep.size.width > 0 ? rep.size.width / CGFloat(rep.pixelsWide) : 1
         for box in boxes {
             let x = box[0] * scale, y = box[1] * scale, w = box[2] * scale, h = box[3] * scale

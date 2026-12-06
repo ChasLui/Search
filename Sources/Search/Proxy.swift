@@ -218,24 +218,76 @@ enum ProxyNetwork {
     /// after a proxy was turned on. These are made again, once, the first
     /// time they are asked for after the proxy changed.
     nonisolated(unsafe) private static var kept: [String: (mark: Int, session: URLSession)] = [:]
+    nonisolated(unsafe) private static var purposeLocks: [String: NSLock] = [:]
+
+    private static func purposeLock(for purpose: String) -> NSLock {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = purposeLocks[purpose] { return existing }
+        let created = NSLock()
+        purposeLocks[purpose] = created
+        return created
+    }
 
     static func kept(_ purpose: String, make: () -> URLSession) -> URLSession {
         lock.lock()
-        let mark = generation
-        if let had = kept[purpose], had.mark == mark {
+        if let had = kept[purpose], had.mark == generation {
             lock.unlock()
             return had.session
         }
         lock.unlock()
-        // Made outside the lock, so the call site may call stamp while it
-        // builds its own session.
-        let session = make()
-        lock.lock()
-        let older = kept[purpose]?.session
-        kept[purpose] = (mark, session)
-        lock.unlock()
-        older?.finishTasksAndInvalidate()
-        return session
+
+        let createLock = purposeLock(for: purpose)
+        createLock.lock()
+        defer { createLock.unlock() }
+
+        while true {
+            lock.lock()
+            let mark = generation
+            if let had = kept[purpose], had.mark == mark {
+                lock.unlock()
+                return had.session
+            }
+            lock.unlock()
+
+            let session = make()
+
+            lock.lock()
+            if generation != mark {
+                lock.unlock()
+                session.finishTasksAndInvalidate()
+                continue
+            }
+            let older = kept[purpose]?.session
+            kept[purpose] = (mark, session)
+            lock.unlock()
+            older?.finishTasksAndInvalidate()
+            return session
+        }
+    }
+
+    static let sharedCache: URLCache = {
+        let memoryCapacity = 16 * 1024 * 1024
+        let diskCapacity = 64 * 1024 * 1024
+        if Store.testing {
+            let dir = Store.folder.appendingPathComponent("URLCache", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return URLCache(memoryCapacity: memoryCapacity, diskCapacity: diskCapacity, directory: dir)
+        }
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        let dir = caches?.appendingPathComponent("com.officecommun.search.proxy-cache", isDirectory: true)
+        if let dir {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return URLCache(memoryCapacity: memoryCapacity, diskCapacity: diskCapacity, directory: dir)
+    }()
+
+    static func clearCache(since date: Date? = nil) {
+        if let date {
+            sharedCache.removeCachedResponses(since: date)
+        } else {
+            sharedCache.removeAllCachedResponses()
+        }
     }
 
     /// For the places that reached for `URLSession.shared`, which takes no
@@ -244,6 +296,8 @@ enum ProxyNetwork {
     static var session: URLSession {
         kept("shared") {
             let configuration = URLSessionConfiguration.default
+            configuration.urlCache = sharedCache
+            configuration.httpMaximumConnectionsPerHost = 6
             stamp(configuration)
             return URLSession(configuration: configuration)
         }

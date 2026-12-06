@@ -85,13 +85,25 @@ final class CertificateAsk {
 }
 
 enum ClientCertificates {
-    /// The identity chosen for each site, this launch only, never for a
-    /// private tab's. Keyed by the space's sign-ins (its website data store)
-    /// as well as host and port: a space signed in apart from the others
-    /// isn't answered for with what was chosen in another.
+    private struct CachedCredential {
+        let credential: URLCredential
+        let expires: Date?
+        let builtAt: Date
+    }
+
+    private struct IssuerMatchKey: Hashable {
+        let certDER: Data
+        let issuers: [Data]
+    }
+
+    private static let cacheTTL: TimeInterval = 300
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var credentialCache: [Data: CachedCredential] = [:]
+    nonisolated(unsafe) private static var validatedIssuers: [IssuerMatchKey: Date] = [:]
+    private static let queue = DispatchQueue(label: "Search.ClientCertificates", qos: .userInitiated)
+    @MainActor fileprivate static var inFlightLookups: [String: CertificateAsk] = [:]
+
     @MainActor static var chosen: [String: SecIdentity] = [:]
-    /// A private tab's choices: its own, for its own pages and what they
-    /// load, never another tab's, and gone when it closes.
     @MainActor static var chosenInPrivate: [UUID: [String: SecIdentity]] = [:]
 
     /// A test run's picker: the identity at this index is chosen, or, nil,
@@ -109,10 +121,11 @@ enum ClientCertificates {
         return "\(store) \(site)"
     }
 
-    /// Your identities whose certificate was issued by one of the
-    /// authorities the site names, still valid today. A site that names none
-    /// takes any of them, as in Safari.
     @MainActor static func matching(_ issuers: [Data]?) -> [ClientIdentity] {
+        matchingOffMain(issuers, defaultName: Language.shared.text("client_cert.certificate", fallback: "Certificate"))
+    }
+
+    static func matchingOffMain(_ issuers: [Data]?, defaultName: String) -> [ClientIdentity] {
         var query: [CFString: Any] = [
             kSecClass: kSecClassIdentity,
             kSecMatchLimit: kSecMatchLimitAll,
@@ -129,9 +142,86 @@ enum ClientCertificates {
                   seen.insert(SecCertificateCopyData(cert) as Data).inserted else { return nil }
             let (issuer, expires) = describe(cert)
             if let expires, expires < Date() { return nil }
-            let name = SecCertificateCopySubjectSummary(cert) as String? ?? Language.shared.text("client_cert.certificate", fallback: "Certificate")
+            let name = SecCertificateCopySubjectSummary(cert) as String? ?? defaultName
             return ClientIdentity(identity: identity, certificate: cert, name: name, issuer: issuer, expires: expires)
         }
+    }
+
+    private static func certificateDER(of identity: SecIdentity) -> Data? {
+        var cert: SecCertificate?
+        guard SecIdentityCopyCertificate(identity, &cert) == errSecSuccess, let cert else { return nil }
+        return SecCertificateCopyData(cert) as Data
+    }
+
+    static func cachedValidatedCredential(for identity: SecIdentity, issuers: [Data]?) -> URLCredential? {
+        guard let der = certificateDER(of: identity) else { return nil }
+        let now = Date()
+        return cacheLock.withLock {
+            guard let cached = credentialCache[der], now.timeIntervalSince(cached.builtAt) < cacheTTL else {
+                return nil
+            }
+            if let expires = cached.expires, expires <= now {
+                credentialCache.removeValue(forKey: der)
+                return nil
+            }
+            let normalizedIssuers = issuers ?? []
+            if !normalizedIssuers.isEmpty {
+                let matchKey = IssuerMatchKey(certDER: der, issuers: normalizedIssuers)
+                guard let validAt = validatedIssuers[matchKey], now.timeIntervalSince(validAt) < cacheTTL else {
+                    return nil
+                }
+            }
+            return cached.credential
+        }
+    }
+
+    static func recordValidatedMatch(identity: SecIdentity, issuers: [Data]?) {
+        guard let normalizedIssuers = issuers, !normalizedIssuers.isEmpty,
+              let der = certificateDER(of: identity) else { return }
+        let matchKey = IssuerMatchKey(certDER: der, issuers: normalizedIssuers)
+        cacheLock.withLock {
+            validatedIssuers[matchKey] = Date()
+        }
+    }
+
+    static func cachedOrBuildCredential(_ identity: SecIdentity) -> URLCredential {
+        let now = Date()
+        let der = certificateDER(of: identity)
+        if let der {
+            if let cached = cacheLock.withLock({ () -> URLCredential? in
+                guard let entry = credentialCache[der], now.timeIntervalSince(entry.builtAt) < cacheTTL else { return nil }
+                if let expires = entry.expires, expires <= now {
+                    credentialCache.removeValue(forKey: der)
+                    return nil
+                }
+                return entry.credential
+            }) {
+                return cached
+            }
+        }
+        var expires: Date?
+        var cert: SecCertificate?
+        if SecIdentityCopyCertificate(identity, &cert) == errSecSuccess, let cert {
+            expires = describe(cert).1
+        }
+        let built = credential(identity)
+        if let der {
+            cacheLock.withLock {
+                credentialCache[der] = CachedCredential(credential: built, expires: expires, builtAt: now)
+            }
+        }
+        return built
+    }
+
+    static func clearCachesForTest() {
+        cacheLock.withLock {
+            credentialCache.removeAll()
+            validatedIssuers.removeAll()
+        }
+    }
+
+    fileprivate static func runLookup(_ work: @escaping () -> Void) {
+        queue.async(execute: work)
     }
 
     /// The identity you set for this site yourself (Keychain Access ›
@@ -207,11 +297,9 @@ extension Browser {
         _ completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         let space = challenge.protectionSpace
-        // Nothing that isn't one of your tabs' pages answers as you.
         guard let tab = certificateTab(for: webView) else {
             return completionHandler(.useCredential, nil)
         }
-        // A coding agent's tab never answers as you.
         if tab.agent {
             AgentControl.log.notice("a client certificate asked for in an agent's tab was refused")
             return completionHandler(.useCredential, nil)
@@ -220,56 +308,127 @@ extension Browser {
         let site = ClientCertificates.site(space)
         let key = ClientCertificates.remembered(site, in: webView)
         let remembers = !tab.shy
+        let tabID = tab.id
 
-        // Yours, set for this site in Keychain Access: no question, as in Safari.
-        if let preferred = ClientCertificates.preferred(for: space, issuers: issuers) {
-            return completionHandler(.useCredential, ClientCertificates.credential(preferred))
-        }
-        let found = ClientCertificates.matching(issuers)
-        guard !found.isEmpty else { return completionHandler(.performDefaultHandling, nil) }
-
-        // Chosen for this site earlier this launch — a private tab: in that
-        // tab — and still one it takes.
-        let earlier = remembers ? ClientCertificates.chosen[key] : ClientCertificates.chosenInPrivate[tab.id]?[site]
-        if let earlier, found.contains(where: { $0.same(as: earlier) }) {
-            return completionHandler(.useCredential, ClientCertificates.credential(earlier))
-        }
-        // Cancelled on this page already: nothing more on it asks again,
-        // from that site or any other.
-        if certificateDeclined.contains(tab.id) {
-            return completionHandler(.useCredential, nil)
-        }
-        // One question per tab at a time. The same site again waits for the
-        // same answer; another site gets nothing rather than a second sheet.
-        if let asking = certificateAsks.first(where: { $0.tab == tab.id && $0.open }) {
+        if let asking = certificateAsks.first(where: { $0.tab == tabID && $0.open }) {
             return asking.site == site ? asking.join(completionHandler) : completionHandler(.useCredential, nil)
         }
-        let question = CertificateAsk(tab: tab.id, site: site, reply: completionHandler)
-        certificateAsks.append(question)
-        let tabID = tab.id
-        // nil: nothing sent; `refused` when it was you who said no.
-        let finish: (ClientIdentity?, Bool) -> Void = { [weak self, weak question] picked, refused in
-            let ask = question
-            guard let self, let ask, ask.open else { return }
-            self.certificateAsks.removeAll { $0 === ask }
-            guard let picked else {
-                if refused { self.certificateDeclined.insert(tabID) }
-                return ask.answer(.useCredential, nil)
-            }
-            if remembers { ClientCertificates.chosen[key] = picked.identity }
-            else { ClientCertificates.chosenInPrivate[tabID, default: [:]][site] = picked.identity }
-            ask.answer(.useCredential, ClientCertificates.credential(picked.identity))
+
+        let earlier = remembers ? ClientCertificates.chosen[key] : ClientCertificates.chosenInPrivate[tabID]?[site]
+        if let earlier, let cached = ClientCertificates.cachedValidatedCredential(for: earlier, issuers: issuers) {
+            return completionHandler(.useCredential, cached)
         }
-        // Over its own tab only, as a page's questions are (see ask): over
-        // the tab in front it would pass for that page's.
-        ask(from: webView, show: { [weak self, weak question] in
-            guard let self, let ask = question, ask.open else { return }
-            self.showCertificatePicker(ask, host: space.host, found: found, over: webView, finish: finish)
-        }, drop: { [weak self, weak question] in
-            guard let ask = question else { return }
-            self?.certificateAsks.removeAll { $0 === ask }
-            ask.drop()
-        })
+
+        let lookupKey = "\(tabID.uuidString) \(site)"
+        if let pending = ClientCertificates.inFlightLookups[lookupKey], pending.open {
+            pending.join(completionHandler)
+            return
+        }
+
+        let lookupAsk = CertificateAsk(tab: tabID, site: site, reply: completionHandler)
+        ClientCertificates.inFlightLookups[lookupKey] = lookupAsk
+        let defaultName = Language.shared.text("client_cert.certificate", fallback: "Certificate")
+        let host = space.host
+
+        ClientCertificates.runLookup { [weak self, weak webView, weak lookupAsk] in
+            if let preferred = ClientCertificates.preferred(for: space, issuers: issuers) {
+                let cred = ClientCertificates.cachedOrBuildCredential(preferred)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let ask = lookupAsk else { return }
+                        if ClientCertificates.inFlightLookups[lookupKey] === ask {
+                            ClientCertificates.inFlightLookups.removeValue(forKey: lookupKey)
+                        }
+                        if ask.open { ask.answer(.useCredential, cred) }
+                    }
+                }
+                return
+            }
+
+            let found = ClientCertificates.matchingOffMain(issuers, defaultName: defaultName)
+            if found.isEmpty {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let ask = lookupAsk else { return }
+                        if ClientCertificates.inFlightLookups[lookupKey] === ask {
+                            ClientCertificates.inFlightLookups.removeValue(forKey: lookupKey)
+                        }
+                        if ask.open { ask.answer(.performDefaultHandling, nil) }
+                    }
+                }
+                return
+            }
+
+            if let earlier, found.contains(where: { $0.same(as: earlier) }) {
+                let cred = ClientCertificates.cachedOrBuildCredential(earlier)
+                ClientCertificates.recordValidatedMatch(identity: earlier, issuers: issuers)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let ask = lookupAsk else { return }
+                        if ClientCertificates.inFlightLookups[lookupKey] === ask {
+                            ClientCertificates.inFlightLookups.removeValue(forKey: lookupKey)
+                        }
+                        if ask.open { ask.answer(.useCredential, cred) }
+                    }
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let ask = lookupAsk else { return }
+                    if ClientCertificates.inFlightLookups[lookupKey] === ask {
+                        ClientCertificates.inFlightLookups.removeValue(forKey: lookupKey)
+                    }
+                    guard ask.open else { return }
+                    guard let self, let webView, self.certificateTab(for: webView)?.id == tabID else {
+                        ask.answer(.useCredential, nil)
+                        return
+                    }
+                    if self.certificateDeclined.contains(tabID) {
+                        ask.answer(.useCredential, nil)
+                        return
+                    }
+                    if let asking = self.certificateAsks.first(where: { $0.tab == tabID && $0.open }) {
+                        if asking.site == site {
+                            asking.join { disposition, cred in ask.answer(disposition, cred) }
+                        } else {
+                            ask.answer(.useCredential, nil)
+                        }
+                        return
+                    }
+                    self.certificateAsks.append(ask)
+                    let finish: (ClientIdentity?, Bool) -> Void = { [weak self, weak ask] picked, refused in
+                        guard let self, let ask, ask.open else { return }
+                        self.certificateAsks.removeAll { $0 === ask }
+                        guard let picked else {
+                            if refused { self.certificateDeclined.insert(tabID) }
+                            return ask.answer(.useCredential, nil)
+                        }
+                        if remembers { ClientCertificates.chosen[key] = picked.identity }
+                        else { ClientCertificates.chosenInPrivate[tabID, default: [:]][site] = picked.identity }
+                        let identity = picked.identity
+                        ClientCertificates.runLookup {
+                            let cred = ClientCertificates.cachedOrBuildCredential(identity)
+                            ClientCertificates.recordValidatedMatch(identity: identity, issuers: issuers)
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated {
+                                    if ask.open { ask.answer(.useCredential, cred) }
+                                }
+                            }
+                        }
+                    }
+                    self.ask(from: webView, show: { [weak self, weak ask, weak webView] in
+                        guard let self, let ask, ask.open, let webView else { return }
+                        self.showCertificatePicker(ask, host: host, found: found, over: webView, finish: finish)
+                    }, drop: { [weak self, weak ask] in
+                        guard let ask else { return }
+                        self?.certificateAsks.removeAll { $0 === ask }
+                        ask.drop()
+                    })
+                }
+            }
+        }
     }
 
     private func showCertificatePicker(_ ask: CertificateAsk, host: String, found: [ClientIdentity],
@@ -319,6 +478,10 @@ extension Browser {
     }
 
     func dropCertificateAsks(for tab: Tab.ID) {
+        let pendingKeys = ClientCertificates.inFlightLookups.compactMap { $0.value.tab == tab ? $0.key : nil }
+        for key in pendingKeys {
+            ClientCertificates.inFlightLookups.removeValue(forKey: key)?.drop()
+        }
         let dropping = certificateAsks.filter { $0.tab == tab }
         guard !dropping.isEmpty else { return }
         certificateAsks.removeAll { $0.tab == tab }

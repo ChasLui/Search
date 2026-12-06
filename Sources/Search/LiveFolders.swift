@@ -27,6 +27,9 @@ enum LiveFolders {
     private(set) static var failed: Set<UUID> = []
     /// Folders being fetched now: a second Refresh waits for the first.
     private static var fetching: Set<UUID> = []
+    private static var validators: [URL: Feed.Validator] = [:]
+    private static var inFlight: [URL: Task<Feed.RefreshResult, Never>] = [:]
+    private static let maxConcurrentRefreshes = 4
     private static var timer: Timer?
 
     /// At launch: a first fetch once the windows are up, then every half
@@ -44,31 +47,76 @@ enum LiveFolders {
     static func refreshAll() {
         guard Shared.prefs.showsPinFolders else { return }
         PinFolders.load()
+        var targets: [(space: UUID, id: UUID)] = []
         for (space, folders) in PinFolders.bySpace {
-            for folder in folders where folder.isLive { refresh(folder.id, in: space) }
+            for folder in folders where folder.isLive {
+                targets.append((space, folder.id))
+            }
+        }
+        guard !targets.isEmpty else { return }
+        Task {
+            await withTaskGroup(of: Void.self) { group in
+                var nextIndex = 0
+                let initial = min(maxConcurrentRefreshes, targets.count)
+                for _ in 0..<initial {
+                    let target = targets[nextIndex]
+                    nextIndex += 1
+                    group.addTask { @MainActor in
+                        await refreshNow(target.id, in: target.space)
+                    }
+                }
+                while await group.next() != nil {
+                    guard nextIndex < targets.count else { continue }
+                    let target = targets[nextIndex]
+                    nextIndex += 1
+                    group.addTask { @MainActor in
+                        await refreshNow(target.id, in: target.space)
+                    }
+                }
+            }
         }
     }
 
     static func isFetching(_ id: UUID) -> Bool { fetching.contains(id) }
 
     static func refresh(_ id: UUID, in space: UUID) {
+        Task { await refreshNow(id, in: space) }
+    }
+
+    private static func coalescedRefresh(_ url: URL) async -> Feed.RefreshResult {
+        if let existing = inFlight[url] {
+            return await existing.value
+        }
+        let validator = validators[url]
+        let task = Task { await Feed.refresh(url, validator: validator) }
+        inFlight[url] = task
+        let result = await task.value
+        inFlight[url] = nil
+        if case .updated(_, let updatedValidator) = result, let updatedValidator {
+            validators[url] = updatedValidator
+        }
+        return result
+    }
+
+    static func refreshNow(_ id: UUID, in space: UUID) async {
         guard let feed = PinFolders.folders(space).first(where: { $0.id == id })?.feed,
               fetching.insert(id).inserted else { return }
-        Task {
-            let result = await Feed.load(feed)
-            fetching.remove(id)
-            // The folder as it is now, renamed or moved meanwhile: only its
-            // posts change.
-            var folders = PinFolders.folders(space)
-            guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
-            switch result {
-            case .success(let read):
-                failed.remove(id)
-                folders[index].items = Feed.keepingIDs(read.items, from: folders[index].items ?? [])
-            case .failure:
-                failed.insert(id)
+        let result = await coalescedRefresh(feed)
+        fetching.remove(id)
+        var folders = PinFolders.folders(space)
+        guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        switch result {
+        case .notModified:
+            if failed.remove(id) != nil {
+                PinFolders.set(space, folders, from: nil, always: true)
             }
-            PinFolders.set(space, folders, from: nil, always: true)
+        case .updated(let read, _):
+            let wasFailed = failed.remove(id) != nil
+            folders[index].items = Feed.keepingIDs(read.items, from: folders[index].items ?? [])
+            PinFolders.set(space, folders, from: nil, always: wasFailed)
+        case .failure:
+            let newlyFailed = failed.insert(id).inserted
+            PinFolders.set(space, folders, from: nil, always: newlyFailed)
         }
     }
 
@@ -97,6 +145,17 @@ enum LiveFolders {
     /// A folder deleted: nothing more to say about it.
     static func forget(_ id: UUID) {
         failed.remove(id)
+        var activeFeeds = Set<URL>()
+        for folders in PinFolders.bySpace.values {
+            for folder in folders where folder.id != id {
+                if let feed = folder.feed { activeFeeds.insert(feed) }
+            }
+        }
+        validators = validators.filter { activeFeeds.contains($0.key) }
+    }
+
+    static func clearValidators() {
+        validators.removeAll()
     }
 }
 
@@ -130,13 +189,30 @@ extension Browser {
 enum Feed {
     /// What a feed said: its name, its address (the one found, when a page's
     /// was given), and its latest posts, at most LiveFolders.most.
-    struct Read: Equatable {
+    struct Read: Equatable, Sendable {
         var title: String
         var feed: URL
         var items: [FeedItem]
     }
 
-    enum Problem: Error, Equatable {
+    struct Validator: Equatable, Sendable {
+        var etag: String?
+        var lastModified: String?
+    }
+
+    enum RefreshResult: Equatable, Sendable {
+        case updated(Read, Validator?)
+        case notModified
+        case failure(Problem)
+    }
+
+    private enum FetchOutcome: Sendable {
+        case data(Data, Validator?)
+        case notModified
+        case failure(Problem)
+    }
+
+    enum Problem: Error, Equatable, Sendable {
         case network, tooBig, notAFeed
 
         func said(_ url: URL) -> String {
@@ -161,32 +237,110 @@ enum Feed {
     }
 
     /// A session of its own that keeps nothing and sends no sign-in.
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.httpCookieAcceptPolicy = .never
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
-        config.httpAdditionalHeaders = [
-            "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.9, text/html;q=0.5, */*;q=0.1",
-        ]
-        return URLSession(configuration: config)
-    }()
+    static var session: URLSession {
+        ProxyNetwork.kept("live-folders") {
+            let config = URLSessionConfiguration.ephemeral
+            config.httpCookieStorage = nil
+            config.httpShouldSetCookies = false
+            config.httpCookieAcceptPolicy = .never
+            config.urlCredentialStorage = nil
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 30
+            config.httpMaximumConnectionsPerHost = 4
+            config.httpAdditionalHeaders = [
+                "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.9, text/html;q=0.5, */*;q=0.1",
+            ]
+            ProxyNetwork.stamp(config)
+            return URLSession(configuration: config)
+        }
+    }
+
+    private final class ConditionalCache: @unchecked Sendable {
+        struct Entry {
+            var validator: Validator
+            var read: Read
+        }
+
+        private let lock = NSLock()
+        private let limit = 64
+        private var entries: [URL: Entry] = [:]
+        private var order: [URL] = []
+
+        func get(_ url: URL) -> Entry? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[url]
+        }
+
+        func set(_ url: URL, validator: Validator, read: Read) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[url] == nil {
+                order.append(url)
+                if order.count > limit {
+                    let dropped = order.removeFirst()
+                    entries.removeValue(forKey: dropped)
+                }
+            }
+            entries[url] = Entry(validator: validator, read: read)
+        }
+
+        func remove(_ url: URL) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.removeValue(forKey: url) != nil {
+                order.removeAll { $0 == url }
+            }
+        }
+
+        func clear() {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.removeAll()
+            order.removeAll()
+        }
+    }
+
+    private static let loadCache = ConditionalCache()
+
+    static func clearLoadCache() {
+        loadCache.clear()
+    }
 
     /// The feed at `url`, or, for a page, the feed the page points to.
     static func load(_ url: URL) async -> Result<Read, Problem> {
-        switch await fetch(url) {
+        let cached = loadCache.get(url)
+        switch await refresh(url, validator: cached?.validator) {
+        case .updated(let read, let validator):
+            if let validator {
+                loadCache.set(url, validator: validator, read: read)
+            } else {
+                loadCache.remove(url)
+            }
+            return .success(read)
+        case .notModified:
+            if let cached { return .success(cached.read) }
+            return .failure(.network)
+        case .failure(let problem):
+            return .failure(problem)
+        }
+    }
+
+    static func refresh(_ url: URL, validator: Validator?, session: URLSession? = nil) async -> RefreshResult {
+        let activeSession = session ?? Self.session
+        switch await fetch(url, validator: validator, session: activeSession) {
         case .failure(let problem): return .failure(problem)
-        case .success(let data):
-            if let read = parse(data, url: url) { return .success(read) }
+        case .notModified: return .notModified
+        case .data(let data, let nextValidator):
+            if let read = parse(data, url: url) { return .updated(read, nextValidator) }
             guard let found = discover(data, page: url), found != url else { return .failure(.notAFeed) }
-            switch await fetch(found) {
+            switch await fetch(found, validator: nil, session: activeSession) {
             case .failure(let problem): return .failure(problem)
-            case .success(let data): return parse(data, url: found).map { .success($0) } ?? .failure(.notAFeed)
+            case .notModified: return .notModified
+            case .data(let data, let discoveredValidator):
+                return parse(data, url: found).map { .updated($0, discoveredValidator) } ?? .failure(.notAFeed)
             }
         }
     }
@@ -194,17 +348,21 @@ enum Feed {
     private final class FeedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private let lock = NSLock()
         private let limit: Int
+        private let validator: Validator?
         private var received = Data()
+        private var responseValidator: Validator?
+        private var notModified = false
         private var failure: Problem?
         private var cancelled = false
-        private var done: CheckedContinuation<Result<Data, Problem>, Never>?
+        private var done: CheckedContinuation<FetchOutcome, Never>?
         private var task: URLSessionDataTask?
 
-        init(limit: Int) {
+        init(limit: Int, validator: Validator?) {
             self.limit = limit
+            self.validator = validator
         }
 
-        func run(url: URL, over session: URLSession) async -> Result<Data, Problem> {
+        func run(url: URL, over session: URLSession) async -> FetchOutcome {
             await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     lock.lock()
@@ -213,7 +371,15 @@ enum Feed {
                         continuation.resume(returning: .failure(.network))
                         return
                     }
-                    let dataTask = session.dataTask(with: url)
+                    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                    request.httpShouldHandleCookies = false
+                    if let etag = validator?.etag, !etag.isEmpty {
+                        request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+                    }
+                    if let lastModified = validator?.lastModified, !lastModified.isEmpty {
+                        request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+                    }
+                    let dataTask = session.dataTask(with: request)
                     dataTask.delegate = self
                     self.done = continuation
                     self.task = dataTask
@@ -233,12 +399,28 @@ enum Feed {
             _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                lock.lock()
-                failure = .network
-                lock.unlock()
-                completionHandler(.cancel)
-                return
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode == 304 {
+                    lock.lock()
+                    notModified = true
+                    lock.unlock()
+                    completionHandler(.cancel)
+                    return
+                }
+                if !(200..<300).contains(http.statusCode) {
+                    lock.lock()
+                    failure = .network
+                    lock.unlock()
+                    completionHandler(.cancel)
+                    return
+                }
+                let etag = http.value(forHTTPHeaderField: "ETag")
+                let lastModified = http.value(forHTTPHeaderField: "Last-Modified")
+                if etag != nil || lastModified != nil {
+                    lock.lock()
+                    responseValidator = Validator(etag: etag, lastModified: lastModified)
+                    lock.unlock()
+                }
             }
             if response.expectedContentLength > Int64(limit) {
                 lock.lock()
@@ -247,12 +429,17 @@ enum Feed {
                 completionHandler(.cancel)
                 return
             }
+            if response.expectedContentLength > 0 {
+                lock.lock()
+                received.reserveCapacity(Int(response.expectedContentLength))
+                lock.unlock()
+            }
             completionHandler(.allow)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             lock.lock()
-            if failure != nil {
+            if failure != nil || notModified {
                 lock.unlock()
                 return
             }
@@ -272,22 +459,24 @@ enum Feed {
             let continuation = done
             done = nil
             self.task = nil
-            let outcome: Result<Data, Problem>
-            if let failure {
+            let outcome: FetchOutcome
+            if notModified {
+                outcome = .notModified
+            } else if let failure {
                 outcome = .failure(failure)
             } else if error != nil {
                 outcome = .failure(.network)
             } else {
-                outcome = .success(received)
+                outcome = .data(received, responseValidator)
             }
             lock.unlock()
             continuation?.resume(returning: outcome)
         }
     }
 
-    private static func fetch(_ url: URL) async -> Result<Data, Problem> {
+    private static func fetch(_ url: URL, validator: Validator?, session: URLSession) async -> FetchOutcome {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return .failure(.notAFeed) }
-        return await FeedFetch(limit: maxBytes).run(url: url, over: session)
+        return await FeedFetch(limit: maxBytes, validator: validator).run(url: url, over: session)
     }
 
     /// A refetch's posts wearing the ids they already had, by link, so the
