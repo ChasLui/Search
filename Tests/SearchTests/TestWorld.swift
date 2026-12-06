@@ -60,9 +60,19 @@ enum TestWorld {
         func testSuiteDidFinish(_ testSuite: XCTestSuite) {
             let name = testSuite.name
             guard name != "All tests", name != "Selected tests", !name.hasSuffix(".xctest") else { return }
+            MainActor.assumeIsolated {
+                for space in Spaces.read() {
+                    Pins.forget(space.id)
+                    PinFolders.forget(space.id)
+                }
+                Pins.forget(Space.firstID)
+                PinFolders.forget(Space.firstID)
+                Pins.forgetShared(of: Profile.personalID)
+            }
             Disk.drain()
             if let entries = try? FileManager.default.contentsOfDirectory(atPath: Store.folder.path) {
-                for entry in entries where (entry.hasPrefix("session") && entry.hasSuffix(".json")) || entry == "windows.json" {
+                for entry in entries where (entry.hasPrefix("session") && entry.hasSuffix(".json"))
+                    || entry == "windows.json" || entry == "pins.json" || entry == "pin-folders.json" {
                     try? FileManager.default.removeItem(at: Store.folder.appendingPathComponent(entry))
                 }
             }
