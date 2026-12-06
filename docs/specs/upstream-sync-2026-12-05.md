@@ -1,26 +1,26 @@
 # 2026-12-05 上游同步记录
 
-本次同步将上游 `driceroland/Search:main` 新增的 **695** 个提交（覆盖 Search 1.0.19 – 1.0.25+ 及后续开发提交，跨越 `2026-11-23` 至 `2026-12-05`）完整审计并集成到 fork 的 `chaslui-dev`（同步工作分支 `upstream-sync-2026-12-05`），冲突与新增功能均按 fork 的架构、性能、窗口拖拽、扩展与国际化规格完成适配。
+本次同步将上游 `driceroland/Search:main` 新增的 **718** 个提交（覆盖 Search 1.0.19 – 1.0.25 及后续开发提交，跨越 `2026-11-23` 至 `2026-12-06`；含首轮 695 个提交 `f9d7a747..af578a19` 与追加 23 个提交 `af578a19..2d005046`）完整审计并集成到 fork 的 `chaslui-dev`（同步工作分支 `upstream-sync-2026-12-05`），冲突与新增功能均按 fork 的架构、性能、窗口拖拽、扩展与国际化规格完成适配。
 
 ## 基线与镜像状态
 
-- **上游基线（`origin/main`）**：`f9d7a747`（`f9d7a747a9802f21e174a4221a8e5c287169530f`，`chrome.i18n.getMessage("") answers ""…`）
-- **上游目标（`upstream/main`）**：`af578a19`（`af578a19446b53fd03895a3371bdadb4265f2489`，`Native hosts: strays are only looked for through pipe ends still open, held open for the look`）
+- **上游基线（`origin/main` 同步前）**：`f9d7a747`（`f9d7a747a9802f21e174a4221a8e5c287169530f`，`chrome.i18n.getMessage("") answers ""…`）
+- **上游目标（`upstream/main`）**：`2d005046`（`2d00504646b0ed38c2192b8816b99496eb08bd4c`，`Downloads tests: no hang when a download outlives a timed-out wait`）
 - **Fork 基线（`origin/chaslui-dev`）**：`fd10511e`（`fd10511ecb4f6c6ff6aecfc4b04c16dac734891f`）
 - **同步分支**：`upstream-sync-2026-12-05`
-- **镜像状态**：本地 `main` 已 fast-forward 至 `af578a19`，与 `upstream/main` 完全一致（**零分叉**）；远端 `origin/main` 仍为 `f9d7a747`（待统一推送更新镜像）。
-- **上游提交数**：`695`（`git rev-list --count f9d7a747..af578a19` = 695）
+- **镜像状态**：本地 `main` 已 fast-forward 至 `2d005046`，与 `upstream/main` 完全一致（**零分叉**）。
+- **上游提交数**：`718`（`git rev-list --count f9d7a747..2d005046` = 718）
 - **集成方式**：将 695 个上游提交拆分为 5 个切片（`#001–#140`、`#141–#280`、`#281–#420`、`#421–#560`、`#561–#695`）逐提交审查其与 fork 差异及全部规格的交互，再以 `origin/main`（`f9d7a747`）为共同祖先执行 `git merge-tree --write-tree --merge-base=origin/main origin/chaslui-dev upstream/main` 与 `git read-tree --reset -u` 落地 902 个改动文件，逐文件解决全部 49 个冲突文件（0 残留冲突标记），并对 clean-overlap 文件、新增上游视图、核心快捷键/Hook、双语资源与受系统语言影响的测试进行语义适配。
 
-## 处置汇总（695 / 695 提交）
+## 处置汇总（718 / 718 提交）
 
 | 处置（Disposition） | 提交数 | 占比 | 说明 |
 | --- | ---: | ---: | --- |
-| `ported` | 397 | 57.1% | 上游提交直接适用并随合并落地，无需 fork 专项代码适配（最多涉及常规 `CHANGELOG.md` 合并）。 |
-| `adapted` | 292 | 42.0% | 上游提交已落地，并完成 fork 冲突解决、性能不变量保持、国际化接线（`LanguageRoot` / `tab.displayLabel` / `en`+`zh-Hans` 资源 / 中英文命令别名）、构建脚本统一或测试语言隔离适配。 |
+| `ported` | 412 | 57.4% | 上游提交直接适用并随合并落地，无需 fork 专项代码适配（最多涉及常规 `CHANGELOG.md` 合并）。 |
+| `adapted` | 300 | 41.8% | 上游提交已落地，并完成 fork 冲突解决、性能不变量保持、国际化接线（`LanguageRoot` / `tab.displayLabel` / `en`+`zh-Hans` 资源 / 中英文命令别名）、构建脚本统一或测试语言/CI 隔离适配。 |
 | `already-present` | 1 | 0.1% | `#135 e2ef1e60`（`Fold.swift` Swift 6.3 `shownPages` 遮蔽修复，fork `fd10511e` 此前已用 `self.tabs.first` 修复；合并时采纳上游 `let shown` 命名以消除 fork 差异）。 |
 | `deferred` | 5 | 0.7% | 5 个纯上游 `CHANGELOG.md` 编辑/标点/排序整理提交（`#002 b666fb92`、`#028 dbc76b03`、`#065 42bc7a4b`、`#092 c0bb3bfc`、`#126 7702b998`），留待 fork 更新发布说明时按需对账。 |
-| **合计** | **695** | **100.0%** | **695 / 695 全部完成逐提交审计与记录** |
+| **合计** | **718** | **100.0%** | **718 / 718 全部完成逐提交审计与记录** |
 
 ### 分片统计
 
@@ -31,7 +31,8 @@
 | Slice 3 | `#281 444a16e9` – `#420 4aff60ef`（2026-11-27 – 2026-11-29） | 93 | 47 | 0 | 0 | 140 |
 | Slice 4 | `#421 fd67380b` – `#560 de70b8eb`（2026-11-29 – 2026-12-02） | 97 | 43 | 0 | 0 | 140 |
 | Slice 5 | `#561 8d76dd60` – `#695 af578a19`（2026-12-02 – 2026-12-05） | 76 | 59 | 0 | 0 | 135 |
-| **合计** | **`f9d7a747..af578a19`** | **397** | **292** | **1** | **5** | **695** |
+| Slice 6 | `#696 fcd58d19` – `#718 2d005046`（2026-12-05 – 2026-12-06） | 15 | 8 | 0 | 0 | 23 |
+| **合计** | **`f9d7a747..2d005046`** | **412** | **300** | **1** | **5** | **718** |
 
 ## 规格逐项保留与复核摘要
 
@@ -142,12 +143,23 @@
   - 主套件运行 **2,462** 项测试（37 项跳过），产生 23 个失败用例（29 条断言）：
     - **5 个确定性失败已修复并复测通过**：`PasteAndGoTests`（4 项，在中文系统下缺少英文 locale 固定 → 补齐 `setUp`/`tearDown` 后 **6/6 通过**）、`WindowTitleTests.testInternalPageWindowTitleFollowsLanguageAndKeepsUserName`（1 项，等待 0.1 s 短于上游新增 `WindowTitle.settle` 0.25 s 防抖 → 改为 `WindowTitle.settle + 0.1` 后 **5/5 通过**）。
     - **18 个长跑共享 AppKit 窗口/状态瞬时失败均已在独立进程复测通过**：`ColumnDragTests`（2/2）、`CopyAddressTabTests`（1/1）、`DataPagesTests`（12/12）、`IncreasedContrastTests`（6/6）、`OmniboxTransitionTests`（2/2）、`OptionClickTests`（8/8）、`PageRoomSeenTests`（1/1）、`ScreenPermissionTests`（27/27）、`SidePanelPrivacyTests`（8/8）、`SidePanelRetirementTests`（2/2）、`WindowDragTests`（4/4）。保留完整运行的原始失败记录，不以单项复测覆盖原始记录。
-- **CI 配置适配**：`.github/workflows/ci.yml` 中 `beta-dmg` 任务因 `build.sh release dmg` 现同时构建 `DevToolsLite`/`DevToolsFull`，将 `timeout-minutes` 由 `20` 调增至 `45`。
+- **追加 23 提交与 CI 修复复测（`af578a19..2d005046`，总计 718 提交）**：
+  - `plutil -lint` 6/6 `OK`；`python3 Tests/check-localization.py` 通过（**3,674** 条文案、**50** 项复数规则，+44 新增双语条目）。
+  - 针对 PR #19 远端 CI 失败（[Run #47549498505](https://github.com/ChasLui/Search/actions/runs/47549498505)）定位并修复全部根因：
+    1. 8 个测试文件补充 `Browsers.discard(...)`（含 `ScreenPermissionTests` 补齐 `window.isReleasedWhenClosed = false`），消除 `Browsers.all` 残留；
+    2. `PageRoomSeenTests` 清理 `room.orderOut(nil)`，消除对 `SidePanelPrivacyTests` 的可见窗口泄漏；
+    3. `FullScreenTransitionTests` 与 `LittleWindowFrameTests` 适配 `macos-26` runner 带 Dock 屏幕高度（674 pt）；
+    4. `IncreasedContrastTests` 兼容 1x 虚拟屏描边采样；
+    5. `FetchEntryTests` 停滞检测改为 1 秒轮询；
+    6. `Fetching.swift` 新增 `reservedDestinations(excluding:)` 并在 `Browser.swift` 的 `whereToSave`/`saveInside`/`retryDownload`/`moveAfterRefusal` 与 `Browser.free(_:in:avoiding:)` 中统一避让在途下载目标，同时将 `moveAfterRefusal` 的 `waiting` 回调移至 `beginRetry` 更新目标之后执行，消除 `DownloadLifecycleTests/testARefusedDownloadsFolderAsksOnceAndKeepsThePick` 并发同名碰撞；并为新增 `DeletedProfileDownloadsTests` 补齐 `TestWorld.enter()`；
+    7. `Tests/run-ci-tests.py` 将 8 个同进程 AppKit 窗口/手势套件加入独立隔离列表。
+  - 27 套件同进程合并回归（涵盖全部新增测试与修复套件，含 `PageRoomSeenTests` + `ScreenPermissionTests` + `SidePanelPrivacyTests` + `SidePanelRetirementTests`）：**302/302 通过**（0 失败）；独立复测 `IncreasedContrastTests` **6/6 通过**、`DeletedProfileDownloadsTests` **1/1 通过**、`FetchEntryTests` **12/12 通过**、`DownloadLifecycleTests` **17/17 独立隔离全过**（含 `testARefusedDownloadsFolderAsksOnceAndKeepsThePick` 连续 **5/5 通过**）。
+- **CI 配置适配**：`.github/workflows/ci.yml` 中 `beta-dmg` 任务因 `build.sh release dmg` 现同时构建 `DevToolsLite`/`DevToolsFull`，将 `timeout-minutes` 由 `20` 调增至 `45`（PR #19 远端 `beta-dmg` 已实测通过，耗时 18m49s）。
 - **尚未在本次执行的实机与远端项目**：GitHub Actions（`macos-26` `tests` / `beta-dmg`，待推送后验证）、实机桌面双语言切换与 `Tests/i18n_switch.py`、浅/深色模式、真实物理鼠标拖拽与系统平铺（含 `Toolbar` / `window.squareFolded` / `SpacesSpread`）、真实输入法与 VoiceOver、macOS 14 运行时验证、以及 Release `-Osize` 交错基准复测（含 `#368` `Backups.wrote` 对 `testSessionWriteCosts` 的长期影响）。
 
 ---
 
-## 逐提交审计台账（#001–#695，共 695 / 695 提交）
+## 逐提交审计台账（#001–#718，共 718 / 718 提交）
 
 | # | SHA | Date | Subject | Disposition | Fork Interaction / Adaptation Note |
 | ---: | --- | --- | --- | --- | --- |
@@ -846,3 +858,26 @@
 | 693 | `c2e7b665` | 2026-12-05 | Words dropped on the tabs are searched for with the default engine (reported by email, idea 1804) | `ported` | `Browser.swift` (`dropped(_:)`, `ownDrag(_:)`) + `DropTextTests.swift`; no UI strings; preserve in `Browser.swift` conflict resolution. |
 | 694 | `3652ca72` | 2026-12-05 | Native hosts: a host's process outside its group is stopped with the connection, and our pipe ends close as each host ends | `ported` | `ExtensionNative.swift` (`DispatchSourceRead`, `PROC_PIDFDPIPEINFO` stray cleanup) + `HostPipeTests.swift`; macOS 14+ safe, zero fork conflict. |
 | 695 | `af578a19` | 2026-12-05 | Native hosts: strays are only looked for through pipe ends still open, held open for the look | `ported` | Security fix to `#694` in `ExtensionNative.swift` (`whileOpen`, pre-spawn timestamp fallback); zero fork conflict. |
+| 696 | `fcd58d19` | 2026-12-05 | Search 1.0.25 | `ported` | Bumps `VERSION` to `1.0.25`. |
+| 697 | `274fb096` | 2026-12-05 | Search 1.0.25: CHANGELOG section, notes and What's New | `adapted` | Adds `1.0.25` `Release` (5 lines + 5 highlights) and `Notes` (headline + 6 new + 4 better + 8 fixed) in `WhatsNew.swift`, `NOTES.md`, `CHANGELOG.md`; synchronized all 34 `en` / `zh-Hans` keys. |
+| 698 | `821f3d10` | 2026-12-06 | Closing the last tab no longer quits Search on macOS 15 (crash report, 1.0.25) | `ported` | `Windows.swift` `BrowserView.needsUpdateConstraints` deferral during `layout()` + `BrowserViewConstraintsTests.swift`; cleanly preserves `BrowserView: NSHostingView<LanguageRoot<ContentView>>`. |
+| 699 | `eca0772d` | 2026-12-06 | ⌘T's field over a page keeps the page's card round (#2120) | `ported` | `Omnibox.swift` + `Tests/field_cover_card.py`; preserves fork IME guards. |
+| 700 | `a45f2892` | 2026-12-06 | Put background tabs to sleep with Option-Shift-click (#2124) | `adapted` | `Side.swift`, `Sleep.swift`, `SplitTabItem.swift`, `TabBar.swift`; resolved `Sleep.swift` conflict preserving `announceStaysAwake` + `localizedAwakeReason` for `sleepFromClick(_:)`. |
+| 701 | `a415a526` | 2026-12-06 | Settings › General › Save to: a folder for each profile (#2116) | `adapted` | `Browser.swift`, `Profiles.swift`, `Screenshots.swift`, `Settings.swift`, `SettingsIndex.swift`; resolved `Settings.swift` conflicts keeping `@MainActor chooseFolder(from:)` and localizing `ProfileDownloads` (`ui.reset`, `settings.downloads.reset_help`, `settings.downloads.as_profile`). |
+| 702 | `66b0df17` | 2026-12-06 | Space buttons: other spaces as dots, and drag to reorder (#2121) | `adapted` | `Prefs.swift`, `Settings.swift`, `SettingsIndex.swift`, `Spaces.swift`, `SpaceButtonsDragTests.swift`; localized `settings.spaces.dots.*` and `settings.needs.space_buttons`. |
+| 703 | `decaa115` | 2026-12-06 | New space card: a ring that closes as the swipe gets there (#2123) | `adapted` | `SpaceSwipe.swift`; resolved conflicts keeping `CardPiece` animation modifiers alongside `localized: true` and `ui.cancel`/`ui.create`. |
+| 704 | `9e509b8c` | 2026-12-06 | Other spaces as dots: each dot in its space's colour, grey without one, as agreed in #1756 | `adapted` | `SettingsIndex.swift`, `Spaces.swift`; updated `settings.spaces.dots.more` in `en`/`zh-Hans`. |
+| 705 | `7bba0f6b` | 2026-12-06 | Pinned extensions in the icons-only column (#2117); Liquid Glass tab rim not clipped at the room's edges (#2125) | `ported` | `LiquidTab.swift`, `Side.swift`, `SideIcons.swift`, `TabBar.swift`, `ExtensionsAtAddressTests.swift`, `LiquidPinTests.swift`. |
+| 706 | `37b8a3da` | 2026-12-06 | Extensions: no hang switching to a space with many tabs (#2119) | `ported` | `Browser.swift`, `Extensions.swift`, `Spaces.swift`; no conflict with fork extension specs. |
+| 707 | `e27b9b4a` | 2026-12-06 | Sync: no hitch after a change, the folder pass reads and writes off the main thread (#2126) | `ported` | `Sync.swift`, `SyncMerge.swift`, `SyncTests.swift`; zero fork conflict. |
+| 708 | `e44b5d97` | 2026-12-06 | Sync: a folder pass under way when sync is turned off, on again or moved, or its profile deleted, writes and applies nothing (#2126 review) | `ported` | `Sync.swift`, `SyncTests.swift`; zero fork conflict. |
+| 709 | `1e895442` | 2026-12-06 | Hide My Email no longer signs you out of iCloud: an extension's manifest header rules apply to its own fetches (#2022) (#2037) | `ported` | `ExtensionShims.swift`, `Extensions.swift`, `Tests/extension_static_header_rules.py`; preserves fork single-pass `shim(for:)`. |
+| 710 | `b38acfae` | 2026-12-06 | Tests: which manifest rules reach an extension's own fetches (#2037) | `ported` | `ExtensionStaticHeaderRulesTests.swift`. |
+| 711 | `a8a9a0a8` | 2026-12-06 | WIP extension pages hear their mic/camera answer from permissions.query (#2122) | `ported` | `ExtensionOffscreen.swift`, `ExtensionPopup.swift`, `ExtensionShims.swift`, `Extensions.swift`, `SidePanel.swift`, `Tab.swift`. |
+| 712 | `1aabcc56` | 2026-12-06 | Extension pages hear their camera and microphone answer from navigator.permissions (#2122) | `ported` | `ExtensionOffscreen.swift`, `ExtensionPopup.swift`, `ExtensionShims.swift`, `Extensions.swift`, `SidePanel.swift`, `Tab.swift`, `ExtensionPermissionQueryTests.swift`. |
+| 713 | `82993622` | 2026-12-06 | Extension pages in an agent's tab or a private popup still hear "prompt" (#2122) | `ported` | `ExtensionPopup.swift`, `Extensions.swift`, `Tab.swift`, `ExtensionPermissionQueryTests.swift`. |
+| 714 | `58780424` | 2026-12-06 | Always allow a site to open an app: a box in the Open app question (#909) (#2113) | `adapted` | New `AppSites.swift`, `Browser.swift`, `Settings.swift`, `AppSitesTests.swift`, `Tests/open_app_always.py`; resolved `Browser.swift` conflict keeping live `Dialogs.show(..., localize:)` + localized checkbox via `AppSites.localizedOffer` and localized `AppSiteList` (`settings.privacy.opens_app_without_asking`, `ui.remove`). |
+| 715 | `5451729c` | 2026-12-06 | Open app Always allow: kept for and used by the page or a frame of its own site on https only; a private page with no tab keeps nothing (#2113 review) | `ported` | Security hardening in `AppSites.swift`, `Browser.swift`, `AppSitesTests.swift`. |
+| 716 | `54feec4f` | 2026-12-06 | Downloads: a list and a button for each profile (#2118) | `adapted` | `App.swift`, `Browser.swift`, `DownloadFlight.swift`, `Fetching.swift`, `Loot.swift`, `Recall.swift`, `DownloadLifecycleTests.swift`; resolved `Recall.swift` conflict preserving `ui.nothing_downloaded_yet`. |
+| 717 | `e2645b4b` | 2026-12-06 | Downloads: a profile deleted while one of its downloads comes in gets no list file back (#2118 review) | `ported` | `Fetching.swift`, `Loot.swift`, `Profiles.swift`. |
+| 718 | `2d005046` | 2026-12-06 | Downloads tests: no hang when a download outlives a timed-out wait | `ported` | `DownloadLifecycleTests.swift` test timeout resilience fix. |
