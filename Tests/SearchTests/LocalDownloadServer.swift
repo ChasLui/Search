@@ -23,7 +23,7 @@ final class LocalDownloadServer {
     private let acceptQueue = DispatchQueue(label: "search.download-fixture.accept")
     private let clientsQueue = DispatchQueue(label: "search.download-fixture.clients", attributes: .concurrent)
 
-    init(size: Int = 1024 * 1024) throws {
+    init(size: Int = 4 * 1024 * 1024) throws {
         payload = Data((0..<size).map { index in
             UInt8(truncatingIfNeeded: (index &* 31) ^ (index >> 8) ^ (index >> 17))
         })
@@ -179,14 +179,6 @@ final class LocalDownloadServer {
         let chunkSize = 16 * 1024
         var offset = lower
         let end = lower + length
-        let sleepInterval: TimeInterval
-        if request.path == "/range.bin" && start == 0 {
-            sleepInterval = 0.005
-        } else if request.path == "/failure.bin" || request.path == "/retry.bin" || request.path == "/range.bin" {
-            sleepInterval = 0.002
-        } else {
-            sleepInterval = 0
-        }
         while offset < end {
             let next = min(offset + chunkSize, end)
             guard sendAll(client, payload.subdata(in: offset..<next)) else { return }
@@ -198,10 +190,8 @@ final class LocalDownloadServer {
             if request.path == "/cancel.bin", offset - lower == 256 * 1024 {
                 cancelTransferGate.wait()
             }
-            // Leave enough time for the test to observe downloading/pause state.
-            if sleepInterval > 0 {
-                Thread.sleep(forTimeInterval: sleepInterval)
-            }
+            // Leave enough time for the test to pause after real bytes arrive.
+            Thread.sleep(forTimeInterval: 0.008)
         }
         if !shouldTruncate {
             requestsLock.lock()
