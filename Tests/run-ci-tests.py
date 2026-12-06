@@ -41,9 +41,9 @@ isolated_set = set(isolated_suites)
 # WebKit data-store / cookie-store contention with earlier AppKit suites.
 dedicated_suites = {"NetExtOptTests", "SiteInteractionTests"}
 
-# Wall-clock timing-sensitive animation suites that run standalone after the
-# parallel pool drains so CPU contention cannot stretch sub-second assertions.
-quiet_suites = {"FullScreenTransitionTests"}
+# Wall-clock timing-sensitive animation/WebKit suites that run standalone after
+# the parallel pool drains so CPU contention cannot stretch sub-second/1.5s assertions.
+quiet_suites = {"FrameZoomTests", "FullScreenTransitionTests"}
 
 # Measured relative weights (seconds) for Longest-Processing-Time (LPT)
 # scheduling so slow suites start first and shards finish together.
