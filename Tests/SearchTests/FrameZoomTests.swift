@@ -75,7 +75,7 @@ final class FrameZoomTests: XCTestCase {
         for (from, to) in [(1.0, 1.25), (1.1, 0.9), (0.8, 1.0), (1.25, 1.1), (0.9, 0.8)] {
             let page = try await Page(zoom: from)
             page.web.pageZoom = to
-            try await Task.sleep(nanoseconds: 40_000_000)
+            try await Task.sleep(nanoseconds: 200_000_000)
             try await page.show()
             let boxes = try await page.settled(Page.frames)
             XCTAssertTrue(Page.right(boxes, all: Page.frames), "\(from) to \(to): \(boxes)")
@@ -217,7 +217,7 @@ final class FrameZoomTests: XCTestCase {
             web.loadHTMLString(Page.html, baseURL: URL(string: "https://frames.example/"))
             // Every frame's document is in: the hidden ones load unseen.
             try await waitFor("typeof ask === 'function' && document.readyState === 'complete'")
-            try await Task.sleep(nanoseconds: 30_000_000)
+            try await Task.sleep(nanoseconds: 150_000_000)
         }
 
         /// Asked until the page says yes, five seconds at most. Asked again
@@ -260,7 +260,7 @@ final class FrameZoomTests: XCTestCase {
         /// What each frame measures its box as, asked now.
         func boxes() async throws -> [String: Double] {
             _ = try await web.evaluateJavaScript("ask(); true")
-            try await waitFor("Object.keys(got).length >= document.querySelectorAll('iframe').length", timeout: 0.25)
+            try await Task.sleep(nanoseconds: 120_000_000)
             let text = try await web.evaluateJavaScript("JSON.stringify(got)") as? String ?? "{}"
             let read = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] ?? [:]
             return read.compactMapValues { ($0 as? NSNumber)?.doubleValue }

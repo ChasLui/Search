@@ -233,8 +233,9 @@ final class FloatUnseenTests: XCTestCase {
     /// page needs), then off again once the page has noted it.
     private func hearThenMute(_ tab: Tab) async throws {
         _ = try await inPage(tab, "document.querySelector('video').muted = false; true;")
-        try await waitFor { try await self.inPage(tab, "var v = document.querySelector('video'); !v.paused && !v.muted") as? Bool == true }
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitFor {
+            try await self.inPage(tab, "var v = document.querySelector('video'); !v.paused && !v.muted && window.__officeFloatHeard(v)") as? Bool == true
+        }
         _ = try await inPage(tab, "document.querySelector('video').muted = true; true;")
         try await waitFor { try await self.paused(tab) == false }
         let heard = try await inPage(tab, "var v = document.querySelector('video'); v.muted && window.__officeFloatHeard(v)") as? Bool

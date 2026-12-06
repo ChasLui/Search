@@ -76,7 +76,10 @@ final class PinLoadingCloseTests: XCTestCase {
         _ = NSApplication.shared
         let url = try await silent()
         let browser = Browser(record: WindowRecord())
-        defer { browser.closeAll() }
+        defer {
+            for pinned in browser.tabs where pinned.pin != nil { browser.unpin(pinned) }
+            browser.closeAll()
+        }
         browser.newTab()
         let tab = try XCTUnwrap(browser.tabs.last)
         browser.pin(tab, listed: true)

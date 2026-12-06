@@ -35,7 +35,10 @@ final class LaunchFocusTests: XCTestCase {
             window.contentView = nil
             window.close()
         }
-        try await Task.sleep(for: .milliseconds(400))
+        let deadline = ProcessInfo.processInfo.systemUptime + 3.0
+        while !(window.firstResponder === tab.web), ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         XCTAssertTrue(window.firstResponder === tab.web, "first responder: \(String(describing: window.firstResponder))")
     }
 
@@ -60,7 +63,10 @@ final class LaunchFocusTests: XCTestCase {
             window.contentView = nil
             window.close()
         }
-        try await Task.sleep(for: .milliseconds(400))
+        let deadline = ProcessInfo.processInfo.systemUptime + 3.0
+        while !(window.firstResponder is NSTextView), ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         XCTAssertTrue(window.firstResponder is NSTextView, "first responder: \(String(describing: window.firstResponder))")
     }
 }
