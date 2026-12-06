@@ -215,7 +215,7 @@ final class OptionClickTests: XCTestCase {
     }
 
     private func settle() async throws {
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(50))
     }
 
     /// Down and up, through NSApp as the hand's are, with ⌥ on both or not.
@@ -228,7 +228,7 @@ final class OptionClickTests: XCTestCase {
                 pressure: type == .leftMouseUp ? 0 : 1
             ))
             NSApp.sendEvent(event)
-            try await Task.sleep(for: .milliseconds(40))
+            try await Task.sleep(for: .milliseconds(15))
         }
         try await settle()
     }

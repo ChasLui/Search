@@ -2811,9 +2811,12 @@ final class Browser: NSObject, ObservableObject {
     func shareWindow() { answerDisplay(2) }
     func denyShare() { answerDisplay(0) }
 
+    /// Clickjacking guard delay before a newly shown permission prompt accepts clicks.
+    static var permissionGuardDelay: TimeInterval = 0.5
+
     private func answerDisplay(_ decision: Int) {
         guard decideDisplay != nil, let asking, asking.screen,
-              Date().timeIntervalSince(asking.shown) > 0.5 else { return }
+              Date().timeIntervalSince(asking.shown) > Self.permissionGuardDelay else { return }
         finishDisplay(decision)
     }
 
@@ -2898,7 +2901,7 @@ final class Browser: NSObject, ObservableObject {
     }
 
     private func answerCapture(_ decision: WKPermissionDecision, keep: Bool = true) {
-        guard let decide, let asking, Date().timeIntervalSince(asking.shown) > 0.5 else { return }
+        guard let decide, let asking, Date().timeIntervalSince(asking.shown) > Self.permissionGuardDelay else { return }
         if let revision = askedRevision, revision != CaptureChoices.revision(for: "capture." + askedAbout) {
             return cancelCapture()
         }

@@ -30,7 +30,7 @@ final class MovePickedTests: XCTestCase {
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         Browser.lastMove = nil
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(10))
         try await super.tearDown()
     }
 

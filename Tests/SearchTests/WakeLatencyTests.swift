@@ -87,12 +87,30 @@ final class WakeLatencyTests: XCTestCase {
         return tab
     }
 
+    /// Async equivalent of `asleep()` for async `@MainActor` tests: `RunLoop.main.run`
+    /// cannot drain main-queue GCD blocks while an async task occupies the main actor.
+    private func asleepAsync() async throws -> Tab {
+        let tab = browser.benchOpen(server.url("/page"))
+        attach(tab)
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while !(tab.built?.isLoading == false && tab.built?.url?.path == "/page"),
+              ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 30, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        tab.sleep(picture: rep.representation(using: .jpeg, properties: [:]))
+        XCTAssertTrue(tab.asleep)
+        return tab
+    }
+
     /// The load is asked for in the run loop's next turn after the view lands
     /// in a window. Waiting for a timer to look again, it was asked for at
     /// the timer's next tick, 20 ms after the wake, however soon the stage
     /// had the view in place.
     func testAWokenPageLoadsAsSoonAsItsViewIsInAWindow() async throws {
-        let tab = try asleep()
+        let tab = try await asleepAsync()
         tab.wake()
         attach(tab)
         XCTAssertFalse(tab.web.isLoading, "not in the very step the view lands (see PageView.viewDidMoveToWindow)")

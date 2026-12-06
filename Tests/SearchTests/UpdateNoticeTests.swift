@@ -26,7 +26,7 @@ final class UpdateNoticeTests: XCTestCase {
         Updater.shared.setStageForTest(.none)
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -165,6 +165,7 @@ final class UpdateNoticeTests: XCTestCase {
 
     private struct Picture {
         let rep: NSBitmapImageRep
+        let fast: FastBitmap
     }
 
     private func show<V: View>(_ view: V, width: CGFloat, height: CGFloat, dark: Bool) throws -> NSHostingView<V> {
@@ -187,15 +188,14 @@ final class UpdateNoticeTests: XCTestCase {
     }
 
     private func picture(_ host: NSView, _ name: String?) async throws -> Picture {
-        try await Task.sleep(for: .milliseconds(450))
-        host.layoutSubtreeIfNeeded()
+        try await TestRender.settle(host, milliseconds: 50)
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
         if let name, let folder = ProcessInfo.processInfo.environment["SEARCH_RENDER_DIR"] {
             try? rep.representation(using: .png, properties: [:])?
                 .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(name).png"))
         }
-        return Picture(rep: rep)
+        return Picture(rep: rep, fast: try XCTUnwrap(FastBitmap(rep, space: .deviceRGB)))
     }
 
     /// Pixels that differ between two pictures, within rows (points from the
@@ -203,16 +203,7 @@ final class UpdateNoticeTests: XCTestCase {
     private func differs(_ a: Picture, _ b: Picture, rows: Range<Int>? = nil) -> Int {
         guard a.rep.pixelsWide == b.rep.pixelsWide, a.rep.pixelsHigh == b.rep.pixelsHigh else { return Int.max }
         let scale = Int(a.rep.pixelsWide) / max(1, Int(a.rep.size.width))
-        let ys = rows.map { max(0, $0.lowerBound * scale)..<min(a.rep.pixelsHigh, $0.upperBound * scale) } ?? 0..<a.rep.pixelsHigh
-        var count = 0
-        for y in stride(from: ys.lowerBound, to: ys.upperBound, by: 1) {
-            for x in 0..<a.rep.pixelsWide {
-                guard let p = a.rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
-                      let q = b.rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
-                if abs(p.redComponent - q.redComponent) + abs(p.greenComponent - q.greenComponent)
-                    + abs(p.blueComponent - q.blueComponent) > 0.06 { count += 1 }
-            }
-        }
-        return count
+        let pixelRows = rows.map { max(0, $0.lowerBound * scale)..<min(a.rep.pixelsHigh, $0.upperBound * scale) }
+        return FastBitmap.differs(a.fast, b.fast, rows: pixelRows, threshold: 0.06)
     }
 }

@@ -30,7 +30,7 @@ final class PinSpeakerTests: XCTestCase {
         restore?()
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -122,7 +122,7 @@ final class PinSpeakerTests: XCTestCase {
         }
     }
 
-    private struct Picture { let rep: NSBitmapImageRep }
+    private struct Picture { let rep: NSBitmapImageRep; let fast: FastBitmap }
 
     private func show<V: View>(_ view: V, width: CGFloat, height: CGFloat, dark: Bool) throws -> NSHostingView<V> {
         let host = NSHostingView(rootView: view)
@@ -143,28 +143,17 @@ final class PinSpeakerTests: XCTestCase {
     }
 
     private func picture(_ host: NSView, _ name: String?) async throws -> Picture {
-        try await Task.sleep(for: .milliseconds(450))
-        host.layoutSubtreeIfNeeded()
+        try await TestRender.settle(host, milliseconds: 50)
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
         if let name, let folder = ProcessInfo.processInfo.environment["SEARCH_RENDER_DIR"] {
             try? rep.representation(using: .png, properties: [:])?
                 .write(to: URL(fileURLWithPath: folder).appendingPathComponent("pin-speaker-\(name).png"))
         }
-        return Picture(rep: rep)
+        return Picture(rep: rep, fast: try XCTUnwrap(FastBitmap(rep, space: .deviceRGB)))
     }
 
     private func differs(_ a: Picture, _ b: Picture) -> Int {
-        guard a.rep.pixelsWide == b.rep.pixelsWide, a.rep.pixelsHigh == b.rep.pixelsHigh else { return Int.max }
-        var count = 0
-        for y in 0..<a.rep.pixelsHigh {
-            for x in 0..<a.rep.pixelsWide {
-                guard let p = a.rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
-                      let q = b.rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
-                if abs(p.redComponent - q.redComponent) + abs(p.greenComponent - q.greenComponent)
-                    + abs(p.blueComponent - q.blueComponent) > 0.06 { count += 1 }
-            }
-        }
-        return count
+        FastBitmap.differs(a.fast, b.fast, threshold: 0.06)
     }
 }

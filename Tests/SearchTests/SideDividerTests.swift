@@ -26,6 +26,11 @@ final class SideDividerTests: XCTestCase {
         }
         restorePreferences?()
         browsers.removeAll()
+        Disk.drain()
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: Store.folder.path)) ?? []
+        where name.hasPrefix("session") && name.hasSuffix(".json") {
+            try? FileManager.default.removeItem(at: Store.folder.appendingPathComponent(name))
+        }
         try await super.tearDown()
     }
 
@@ -72,9 +77,8 @@ final class SideDividerTests: XCTestCase {
         let host = NSHostingView(rootView: SideBar(browser: browser, prefs: browser.prefs))
         host.appearance = NSAppearance(named: .aqua)
         host.frame = NSRect(x: 0, y: 0, width: width, height: 700)
-        for _ in 0..<6 {
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(60))
+        for _ in 0..<2 {
+            try await TestRender.settle(host, milliseconds: 25)
         }
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
@@ -97,24 +101,25 @@ final class SideDividerTests: XCTestCase {
     static func thinLines(_ rep: NSBitmapImageRep) -> [Int] {
         let w = rep.pixelsWide, h = rep.pixelsHigh
         let scale = CGFloat(w) / rep.size.width
-        func px(_ x: Int, _ y: Int) -> [CGFloat] {
-            let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) ?? .clear
-            return [c.redComponent * c.alphaComponent, c.greenComponent * c.alphaComponent,
-                    c.blueComponent * c.alphaComponent, c.alphaComponent]
-        }
+        guard let fast = FastBitmap(rep, space: .deviceRGB) else { return [] }
         let from = Int(24 * scale), to = w - Int(24 * scale)
-        var lineRows: [Bool] = []
+        let marginX = Int(3 * scale)
+        var lineRows = [Bool](repeating: false, count: h)
         for y in 0..<h {
-            let margin = px(Int(3 * scale), y)
-            let first = px(from, y)
+            let m = fast.premultiplied(marginX, y)
+            let f = fast.premultiplied(from, y)
             var off = 0, same = 0, total = 0
             for x in stride(from: from, to: to, by: 2) {
-                let p = px(x, y)
+                let p = fast.premultiplied(x, y)
                 total += 1
-                if zip(p, margin).contains(where: { abs($0 - $1) > 0.012 }) { off += 1 }
-                if !zip(p, first).contains(where: { abs($0 - $1) > 0.02 }) { same += 1 }
+                if abs(p.r - m.r) > 0.012 || abs(p.g - m.g) > 0.012 || abs(p.b - m.b) > 0.012 || abs(p.a - m.a) > 0.012 {
+                    off += 1
+                }
+                if abs(p.r - f.r) <= 0.02 && abs(p.g - f.g) <= 0.02 && abs(p.b - f.b) <= 0.02 && abs(p.a - f.a) <= 0.02 {
+                    same += 1
+                }
             }
-            lineRows.append(off * 10 >= total * 9 && same * 10 >= total * 9)
+            lineRows[y] = (off * 10 >= total * 9 && same * 10 >= total * 9)
         }
         var out: [Int] = []
         var y = 0

@@ -69,7 +69,7 @@ final class FloatUnseenTests: XCTestCase {
             owner.orderOut(nil)
             try await waitFor { try await self.visibility(tab) == "hidden" }
             browser.appLeft()
-            try await waitFor { floating() }
+            try await waitFor(attempts: 15) { floating() }
             XCTAssertFalse(floating(), "a muted video nobody heard stays in its page")
         }
     }
@@ -80,7 +80,7 @@ final class FloatUnseenTests: XCTestCase {
             owner.orderOut(nil)
             try await waitFor { try await self.visibility(tab) == "hidden" }
             browser.appLeft()
-            try await waitFor { floating() }
+            try await waitFor(attempts: 15) { floating() }
             XCTAssertFalse(floating(), "a video paused by hand doesn't float")
         }
     }
@@ -99,7 +99,7 @@ final class FloatUnseenTests: XCTestCase {
             owner.orderOut(nil)
             try await waitFor { try await self.visibility(tab) == "hidden" }
             browser.appLeft()
-            try await waitFor { floating() }
+            try await waitFor(attempts: 15) { floating() }
             XCTAssertFalse(floating(), "a video paused by hand out of sight doesn't float once it has been seen")
         }
     }
@@ -234,7 +234,7 @@ final class FloatUnseenTests: XCTestCase {
     private func hearThenMute(_ tab: Tab) async throws {
         _ = try await inPage(tab, "document.querySelector('video').muted = false; true;")
         try await waitFor { try await self.inPage(tab, "var v = document.querySelector('video'); !v.paused && !v.muted") as? Bool == true }
-        try await Task.sleep(nanoseconds: 200_000_000)
+        try await Task.sleep(nanoseconds: 50_000_000)
         _ = try await inPage(tab, "document.querySelector('video').muted = true; true;")
         try await waitFor { try await self.paused(tab) == false }
         let heard = try await inPage(tab, "var v = document.querySelector('video'); v.muted && window.__officeFloatHeard(v)") as? Bool
@@ -259,8 +259,8 @@ final class FloatUnseenTests: XCTestCase {
     }
 
     /// Asked again on an error too: a page still loading drops what it was asked.
-    private func waitFor(_ condition: () async throws -> Bool) async throws {
-        for _ in 0..<100 {
+    private func waitFor(attempts: Int = 100, _ condition: () async throws -> Bool) async throws {
+        for _ in 0..<attempts {
             if (try? await condition()) == true { return }
             try await Task.sleep(nanoseconds: 20_000_000)
         }

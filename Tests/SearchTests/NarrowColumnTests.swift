@@ -28,7 +28,7 @@ final class NarrowColumnTests: XCTestCase {
         if let activationPolicy { NSApp.setActivationPolicy(activationPolicy) }
         windows.removeAll()
         browsers.removeAll()
-        try await Task.sleep(for: .milliseconds(250))
+        try await Task.sleep(for: .milliseconds(30))
         try await super.tearDown()
     }
 
@@ -108,7 +108,7 @@ final class NarrowColumnTests: XCTestCase {
                     NotificationCenter.default.post(name: Bench.edgeHeld, object: width)
                 }
                 window.setFrame(NSRect(x: -20_000, y: -20_000, width: width, height: Self.height), display: false)
-                try await Task.sleep(for: .milliseconds(500))
+                try await TestRender.settle(host, milliseconds: 40)
                 let shot = try picture(host, width: width)
                 let label = "space buttons \(buttons), fold door \(fold), width \(Int(width))\(letGo ? " let go" : "")"
                 // Under about 176, back, forward and reload go down to a row
@@ -240,20 +240,19 @@ final class NarrowColumnTests: XCTestCase {
         for width in stride(from: Metrics.side, through: Metrics.sideMin, by: -12) {
             prefs.sideWidth = width
             window.setFrame(NSRect(x: -20_000, y: -20_000, width: width, height: Self.height), display: false)
-            try await Task.sleep(for: .milliseconds(400))
+            try await TestRender.settle(host, milliseconds: 40)
             let shot = try picture(host, width: width)
             // Back, forward and reload gone down under the lights, the row
             // with them.
             let down = SideBar.helmBelow(width, lightsAway: false, prefs: prefs) ? SideBar.helmRow : 0
             let pill = try XCTUnwrap(shot.span(56 + down), "width \(Int(width)): the tab's row is drawn")
             // The title's ink: what is far darker than the row's grey.
-            let ground = shot.colour(Int((pill.lowerBound + 3) * shot.scale), 66 + down)
+            let ground = shot.rgb(Int((pill.lowerBound + 3) * shot.scale), 66 + down)
             var last = -1
             for y in stride(from: 58.0 + down, through: 74.0 + down, by: 0.5) {
                 for x in Int((pill.lowerBound + 30) * shot.scale)..<Int((pill.upperBound - 1) * shot.scale) {
-                    let c = shot.colour(x, CGFloat(y))
-                    if abs(c.redComponent - ground.redComponent) + abs(c.greenComponent - ground.greenComponent)
-                        + abs(c.blueComponent - ground.blueComponent) > 0.9 { last = max(last, x) }
+                    let c = shot.rgb(x, CGFloat(y))
+                    if abs(c.r - ground.r) + abs(c.g - ground.g) + abs(c.b - ground.b) > 0.9 { last = max(last, x) }
                 }
             }
             XCTAssertGreaterThan(last, 0, "width \(Int(width)): the title is drawn")
@@ -283,21 +282,31 @@ final class NarrowColumnTests: XCTestCase {
 
     struct Shot {
         let rep: NSBitmapImageRep
+        let fast: FastBitmap
         let scale: CGFloat
-        let ground: NSColor
+        let ground: (r: CGFloat, g: CGFloat, b: CGFloat)
 
-        func colour(_ x: Int, _ y: CGFloat) -> NSColor {
-            rep.colorAt(x: x, y: Int(y * scale))?.usingColorSpace(.deviceRGB) ?? ground
+        func rgb(_ x: Int, _ y: CGFloat) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+            let py = Int(y * scale)
+            guard x >= 0, x < fast.width, py >= 0, py < fast.height else { return ground }
+            let c = fast.rgba(x, py)
+            return (c.r, c.g, c.b)
         }
         /// Where anything but the column's ground is drawn along a line,
         /// short of the edge's own line at the far end.
         func span(_ y: CGFloat) -> ClosedRange<CGFloat>? {
-            let xs = (0..<(rep.pixelsWide - Int(3 * scale))).filter { x in
-                let c = colour(x, y)
-                return abs(c.redComponent - ground.redComponent) + abs(c.greenComponent - ground.greenComponent)
-                    + abs(c.blueComponent - ground.blueComponent) > 0.02
+            let py = Int(y * scale)
+            guard py >= 0, py < fast.height else { return nil }
+            let limit = fast.width - Int(3 * scale)
+            var first = -1, last = -1
+            for x in 0..<max(0, limit) {
+                let c = fast.rgba(x, py)
+                if abs(c.r - ground.r) + abs(c.g - ground.g) + abs(c.b - ground.b) > 0.02 {
+                    if first < 0 { first = x }
+                    last = x
+                }
             }
-            guard let first = xs.first, let last = xs.last else { return nil }
+            guard first >= 0 else { return nil }
             return CGFloat(first) / scale...CGFloat(last + 1) / scale
         }
     }
@@ -306,8 +315,9 @@ final class NarrowColumnTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
+        let fast = try XCTUnwrap(FastBitmap(rep, space: .deviceRGB))
         let scale = CGFloat(rep.pixelsWide) / width
-        let ground = rep.colorAt(x: rep.pixelsWide / 2, y: Int(300 * scale))?.usingColorSpace(.deviceRGB) ?? .white
-        return Shot(rep: rep, scale: scale, ground: ground)
+        let g = fast.rgba(rep.pixelsWide / 2, Int(300 * scale))
+        return Shot(rep: rep, fast: fast, scale: scale, ground: (g.r, g.g, g.b))
     }
 }

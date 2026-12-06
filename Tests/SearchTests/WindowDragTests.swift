@@ -30,7 +30,7 @@ final class WindowDragTests: XCTestCase {
 
     func testDragLetsTheSystemMoveTheWindowThenRestoresTheHoverGuard() async throws {
         let (window, strip) = try await makeWindow()
-        try enterTitleBand(strip, in: window)
+        try await enterTitleBand(strip, in: window)
         XCTAssertFalse(window.isMovable)
 
         let down = try mouse(.leftMouseDown, at: NSPoint(x: 20, y: 20), window: window)
@@ -47,8 +47,8 @@ final class WindowDragTests: XCTestCase {
     func testModifiedShortcutsCanMoveTheHoveredWindow() async throws {
         let (window, strip) = try await makeWindow()
         let (other, otherStrip) = try await makeWindow()
-        try enterTitleBand(strip, in: window)
-        try enterTitleBand(otherStrip, in: other)
+        try await enterTitleBand(strip, in: window)
+        try await enterTitleBand(otherStrip, in: other)
         XCTAssertFalse(window.isMovable)
         XCTAssertFalse(other.isMovable)
         let moveLeft = NSMenuItem(title: "", action: NSSelectorFromString("_zoomLeft:"), keyEquivalent: "")
@@ -122,7 +122,7 @@ final class WindowDragTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         let strip = try XCTUnwrap(findStrip(host))
-        try enterTitleBand(strip, in: window)
+        try await enterTitleBand(strip, in: window)
         XCTAssertFalse(window.isMovable)
         let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
                                                  modifierFlags: [.command, .option],
@@ -164,14 +164,20 @@ final class WindowDragTests: XCTestCase {
     /// pointer crossing there would be. The empty strip and the lights leave
     /// the window movable (#1257), and where the tabs sit depends on the
     /// window and its saved session, so the band is tried along its length.
-    private func enterTitleBand(_ strip: NSView, in window: NSWindow) throws {
-        let y = window.frame.height - 5
-        var x = 120.0
-        while x < window.frame.width - 20 {
-            strip.mouseEntered(with: try crossing(.mouseEntered, at: NSPoint(x: x, y: y), window: window))
-            if !window.isMovable { return }
-            strip.mouseExited(with: try crossing(.mouseExited, window: window))
-            x += 8
+    private func enterTitleBand(_ strip: NSView, in window: NSWindow) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 1.0
+        while true {
+            window.layoutIfNeeded()
+            let y = window.frame.height - 5
+            var x = 120.0
+            while x < window.frame.width - 20 {
+                strip.mouseEntered(with: try crossing(.mouseEntered, at: NSPoint(x: x, y: y), window: window))
+                if !window.isMovable { return }
+                strip.mouseExited(with: try crossing(.mouseExited, window: window))
+                x += 8
+            }
+            if ProcessInfo.processInfo.systemUptime >= deadline { break }
+            try await Task.sleep(for: .milliseconds(25))
         }
         XCTFail("No point in the title band holds the window")
     }

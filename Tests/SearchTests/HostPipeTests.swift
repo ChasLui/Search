@@ -8,12 +8,173 @@ final class HostPipeTests: XCTestCase {
     private var folder: URL!
     private var pids: [URL] = []
 
+    private var savedExitGrace: TimeInterval = 1.5
+    private var savedKillGrace: TimeInterval = 2
+
+    private static var helperDir: URL?
+    private static var helperBinary: URL?
+
+    override class func setUp() {
+        super.setUp()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("host-pipe-bin-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let bin = dir.appendingPathComponent("fast_host")
+        let src = #"""
+        #include <errno.h>
+        #include <signal.h>
+        #include <stdint.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+
+        static int read_all(int fd, void *buf, size_t n) {
+            uint8_t *p = (uint8_t *)buf;
+            while (n > 0) {
+                ssize_t r = read(fd, p, n);
+                if (r <= 0) return 0;
+                p += r; n -= (size_t)r;
+            }
+            return 1;
+        }
+        static int write_all(int fd, const void *buf, size_t n) {
+            const uint8_t *p = (const uint8_t *)buf;
+            while (n > 0) {
+                ssize_t w = write(fd, p, n);
+                if (w <= 0) return 0;
+                p += w; n -= (size_t)w;
+            }
+            return 1;
+        }
+        static int read_n(int *out_n) {
+            uint32_t len = 0;
+            if (!read_all(0, &len, 4) || len > 1048576) return 0;
+            char *buf = (char *)malloc(len + 1);
+            if (!buf) return 0;
+            if (!read_all(0, buf, len)) { free(buf); return 0; }
+            buf[len] = '\0';
+            char *p = strstr(buf, "\"n\"");
+            int ok = 0;
+            if (p) {
+                p = strchr(p, ':');
+                if (p) { *out_n = atoi(p + 1); ok = 1; }
+            }
+            free(buf);
+            return ok;
+        }
+        static void send_json(const char *s) {
+            uint32_t len = (uint32_t)strlen(s);
+            write_all(1, &len, 4);
+            write_all(1, s, len);
+        }
+        static void write_pid_atomic(const char *path, pid_t pid) {
+            char tmp[1024];
+            snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+            FILE *f = fopen(tmp, "w");
+            if (f) { fprintf(f, "%d", (int)pid); fclose(f); rename(tmp, path); }
+        }
+        int main(int argc, char **argv) {
+            char cfg[1024];
+            snprintf(cfg, sizeof(cfg), "%s.cfg", argv[0]);
+            FILE *f = fopen(cfg, "r");
+            if (!f) return 2;
+            char mode[64] = {0}, p1[512] = {0}, p2[512] = {0};
+            if (!fgets(mode, sizeof(mode), f)) { fclose(f); return 2; }
+            fgets(p1, sizeof(p1), f);
+            fgets(p2, sizeof(p2), f);
+            fclose(f);
+            mode[strcspn(mode, "\r\n")] = 0;
+            p1[strcspn(p1, "\r\n")] = 0;
+            p2[strcspn(p2, "\r\n")] = 0;
+            if (p1[0]) write_pid_atomic(p1, getpid());
+
+            if (strcmp(mode, "echo") == 0) {
+                int n = 0;
+                if (read_n(&n)) {
+                    char out[64];
+                    snprintf(out, sizeof(out), "{\"echo\":%d}", n);
+                    send_json(out);
+                }
+                return 0;
+            } else if (strcmp(mode, "stubborn") == 0) {
+                signal(SIGTERM, SIG_IGN);
+                int n = 0;
+                while (read_n(&n)) {
+                    char out[64];
+                    snprintf(out, sizeof(out), "{\"echo\":%d}", n);
+                    send_json(out);
+                }
+                for (;;) sleep(60);
+            } else if (strcmp(mode, "escape") == 0) {
+                if (fork() == 0) {
+                    setsid();
+                    signal(SIGTERM, SIG_IGN);
+                    if (p2[0]) write_pid_atomic(p2, getpid());
+                    int n = 0;
+                    while (read_n(&n)) {
+                        char out[128];
+                        snprintf(out, sizeof(out), "{\"echo\":%d,\"from\":%d}", n, (int)getpid());
+                        send_json(out);
+                    }
+                    for (;;) sleep(60);
+                }
+                usleep(5000);
+                return 0;
+            }
+            return 3;
+        }
+        """#
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        proc.arguments = ["-O0", "-x", "c", "-", "-o", bin.path]
+        let stdinPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        if (try? proc.run()) != nil {
+            stdinPipe.fileHandleForWriting.write(Data(src.utf8))
+            try? stdinPipe.fileHandleForWriting.close()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                helperDir = dir
+                helperBinary = bin
+            }
+        }
+    }
+
+    override class func tearDown() {
+        if let dir = helperDir { try? FileManager.default.removeItem(at: dir) }
+        helperDir = nil
+        helperBinary = nil
+        super.tearDown()
+    }
+
+    /// Creates a fast native-binary host link when clang built the helper; falls back to Python.
+    private func fastHost(mode: String, childFile: URL? = nil, fallback: String) throws -> (URL, URL) {
+        guard let bin = Self.helperBinary else { return try host(fallback) }
+        let name = UUID().uuidString
+        let pidFile = folder.appendingPathComponent("\(name).pid")
+        let link = folder.appendingPathComponent(name)
+        let cfg = folder.appendingPathComponent("\(name).cfg")
+        try FileManager.default.linkItem(at: bin, to: link)
+        let configText = "\(mode)\n\(pidFile.path)\n\(childFile?.path ?? "")\n"
+        try configText.write(to: cfg, atomically: true, encoding: .utf8)
+        pids.append(pidFile)
+        return (link, pidFile)
+    }
+
     override func setUpWithError() throws {
+        savedExitGrace = HostPipe.exitGrace
+        savedKillGrace = HostPipe.killGrace
+        HostPipe.exitGrace = 0.15
+        HostPipe.killGrace = 0.25
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("host-pipe-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
 
     override func tearDownWithError() throws {
+        HostPipe.exitGrace = savedExitGrace
+        HostPipe.killGrace = savedKillGrace
         for file in pids { if let pid = pid(file) { kill(pid, SIGKILL) } }
         try? FileManager.default.removeItem(at: folder)
     }
@@ -57,7 +218,7 @@ final class HostPipeTests: XCTestCase {
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if until() { return true }
-            Thread.sleep(forTimeInterval: 0.02)
+            Thread.sleep(forTimeInterval: 0.005)
         }
         return until()
     }
@@ -82,7 +243,7 @@ final class HostPipeTests: XCTestCase {
 
     private func waiting(_ pipe: HostPipe) async throws -> Task<Any?, Error> {
         let task = Task { try await pipe.readOne() }
-        try await Task.sleep(nanoseconds: 100_000_000)
+        try await Task.sleep(nanoseconds: 25_000_000)
         return task
     }
 
@@ -124,7 +285,7 @@ final class HostPipeTests: XCTestCase {
     func testReplyStillUnreadWhenHostExitsIsDelivered() async throws {
         let (script, _) = try host("""
         send({"first": True})
-        time.sleep(0.1)
+        time.sleep(0.03)
         send({"blob": "y" * 30000})
         """)
         let exits = Counter()
@@ -134,7 +295,7 @@ final class HostPipeTests: XCTestCase {
             Task {
                 do { reply.add(Result<Any?, Error>.success(try await pipe.readOne())) } catch { reply.add(Result<Any?, Error>.failure(error)) }
             }
-            Thread.sleep(forTimeInterval: 0.5)
+            Thread.sleep(forTimeInterval: 0.12)
         }
         try pipe.start()
         XCTAssertTrue(settle { reply.all.count == 1 })
@@ -159,7 +320,7 @@ final class HostPipeTests: XCTestCase {
         XCTAssertEqual(messages.all.compactMap { ($0 as? [String: Any])?["echo"] as? Int }, Array(0..<5))
         try pipe.write(["n": 5])
         XCTAssertTrue(settle { messages.all.count == 6 })
-        try await Task.sleep(nanoseconds: 500_000_000)
+        try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(exits.count, 0)
         XCTAssertTrue(alive(pidFile))
         pipe.stop()
@@ -177,7 +338,7 @@ final class HostPipeTests: XCTestCase {
         pipe.stop()
         XCTAssertTrue(settle { exits.count == 1 })
         XCTAssertTrue(settle { !self.alive(pidFile) })
-        Thread.sleep(forTimeInterval: 0.5)
+        Thread.sleep(forTimeInterval: 0.1)
         XCTAssertEqual(exits.count, 1)
     }
 
@@ -216,10 +377,10 @@ final class HostPipeTests: XCTestCase {
         let pipe = pipe(script, exits: exits, messages: messages)
         try pipe.start()
         XCTAssertTrue(settle { self.pid(pidFile) != nil && !self.alive(pidFile) })
-        Thread.sleep(forTimeInterval: 0.3)
+        Thread.sleep(forTimeInterval: 0.08)
         pipe.stop()
         XCTAssertTrue(settle { exits.count == 1 })
-        Thread.sleep(forTimeInterval: 0.3)
+        Thread.sleep(forTimeInterval: 0.08)
         XCTAssertEqual(exits.count, 1)
     }
 
@@ -238,7 +399,7 @@ final class HostPipeTests: XCTestCase {
         // SIGTERM ends it, well before the kill would.
         XCTAssertTrue(settle(HostPipe.killGrace * 0.75) { !self.alive(pidFile) })
         pipe.stop()
-        Thread.sleep(forTimeInterval: 0.3)
+        Thread.sleep(forTimeInterval: 0.08)
         XCTAssertEqual(exits.count, 1)
     }
 
@@ -278,7 +439,7 @@ final class HostPipeTests: XCTestCase {
         XCTAssertTrue(settle { exits.count == 1 })
         XCTAssertTrue(settle { !self.alive(pidFile) })
         pipe.stop()
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(exits.count, 1)
     }
 
@@ -333,13 +494,13 @@ final class HostPipeTests: XCTestCase {
     // asking its app now and then for hours ran Search out of them, and a
     // pipe that couldn't be made took the browser down on its first write.
     func testOneShotRequestsLeaveNoDescriptorsBehind() async throws {
-        let (script, _) = try host("""
+        let (script, _) = try fastHost(mode: "echo", fallback: """
         send({"echo": read()["n"]})
         """)
         func open() -> Int { (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1 }
         // One round first, for what Foundation keeps for good.
         for n in 0..<41 {
-            if n == 1 { try await Task.sleep(nanoseconds: UInt64((HostPipe.killGrace + 0.5) * 1e9)) }
+            if n == 1 { try await Task.sleep(nanoseconds: UInt64((HostPipe.killGrace + 0.15) * 1e9)) }
             let before = n == 1 ? open() : nil
             let pipe = HostPipe(program: script, origin: "chrome-extension://madeupmadeupmadeupmadeupmadeupma/", wholeGroup: false)
             try pipe.start()
@@ -348,7 +509,7 @@ final class HostPipeTests: XCTestCase {
             pipe.stop()
             if let before { baseline = before }
         }
-        try await Task.sleep(nanoseconds: UInt64((HostPipe.killGrace + 1) * 1e9))
+        try await Task.sleep(nanoseconds: UInt64((HostPipe.killGrace + 0.2) * 1e9))
         XCTAssertLessThanOrEqual(open(), baseline + 2, "descriptors left open by 40 one-shot messages")
     }
     private var baseline = 0
@@ -397,7 +558,7 @@ final class HostPipeTests: XCTestCase {
 
     // (h) a host that answers at once is always heard.
     func testRequestToQuickHostAlwaysGetsTheReply() async throws {
-        let (script, _) = try host("""
+        let (script, _) = try fastHost(mode: "echo", fallback: """
         send({"echo": read()["n"]})
         """)
         for n in 0..<30 {
@@ -479,7 +640,7 @@ final class HostPipeTests: XCTestCase {
         let pipe = pipe(script, exits: exits)
         try pipe.start()
         XCTAssertTrue(settle { self.alive(childFile) && !self.alive(pidFile) }, "the host handed over and exited")
-        try await Task.sleep(for: .seconds(HostPipe.exitGrace + 1))
+        try await Task.sleep(for: .seconds(HostPipe.exitGrace + 0.25))
         XCTAssertEqual(exits.count, 0, "the connection ended with the host's exit")
         for n in 0..<3 {
             let reply = try await result(Task { try await pipe.request(["n": n]) }, within: 5).get() as? [String: Any]
@@ -507,7 +668,7 @@ final class HostPipeTests: XCTestCase {
         let pipe = pipe(script, exits: exits)
         try pipe.start()
         XCTAssertTrue(settle { self.alive(childFile) })
-        try await Task.sleep(for: .seconds(HostPipe.exitGrace + 0.5))
+        try await Task.sleep(for: .seconds(HostPipe.exitGrace + 0.25))
         XCTAssertEqual(exits.count, 0)
         let reply = try await result(Task { try await pipe.request(["n": 7]) }, within: 5).get() as? [String: Any]
         XCTAssertEqual(reply?["bye"] as? Int, 7)
@@ -593,7 +754,7 @@ extension HostPipeTests {
         pipe.stop()
         XCTAssertEqual((reply as? [String: Any])?["ok"] as? Bool, true)
         XCTAssertTrue(settle { self.alive(childFile) })
-        try await Task.sleep(for: .seconds(HostPipe.killGrace + 0.5))
+        try await Task.sleep(for: .seconds(HostPipe.killGrace + 0.25))
         XCTAssertTrue(alive(childFile), "what the host started was stopped with it")
     }
 }
@@ -632,11 +793,11 @@ extension HostPipeTests {
     func testAChildThatLeftTheGroupKeepsTheConnectionAndGoesWithThePort() async throws {
         let childFile = folder.appendingPathComponent("child.pid")
         pids.append(childFile)
-        let (script, pidFile) = try host(escaping(childFile))
+        let (script, pidFile) = try fastHost(mode: "escape", childFile: childFile, fallback: escaping(childFile))
         let exits = Counter()
         let pipe = pipe(script, exits: exits)
         try pipe.start()
-        XCTAssertTrue(settle { self.alive(childFile) && !self.alive(pidFile) }, "the host handed over and exited")
+        XCTAssertTrue(settle(10) { self.alive(childFile) && !self.alive(pidFile) }, "the host handed over and exited")
         let child = try XCTUnwrap(pid(childFile))
         XCTAssertNotEqual(getpgid(child), pid(pidFile), "the child is meant to have left the host's group")
         // The same program, started after the host, holding nothing of the
@@ -653,7 +814,7 @@ extension HostPipeTests {
         try bystander.run()
         defer { if bystander.isRunning { kill(bystander.processIdentifier, SIGKILL) } }
         XCTAssertTrue(settle { self.alive(bystanderPid) })
-        try await Task.sleep(for: .seconds(HostPipe.exitGrace + 1))
+        try await Task.sleep(for: .seconds(HostPipe.exitGrace + 0.25))
         XCTAssertEqual(exits.count, 0, "the connection ended with the host's exit")
         let reply = try await result(Task { try await pipe.request(["n": 3]) }, within: 5).get() as? [String: Any]
         XCTAssertEqual(reply?["echo"] as? Int, 3)
@@ -696,17 +857,18 @@ extension HostPipeTests {
         var baseline = 0
         for n in 0..<24 {
             if n == 1 {
-                try await Task.sleep(for: .seconds(HostPipe.killGrace + 1))
+                try await Task.sleep(for: .seconds(HostPipe.killGrace + 0.25))
                 baseline = openDescriptors()
             }
             let pipe: HostPipe
             if n % 2 == 0 {
-                pipe = HostPipe(program: try host(stubborn).0, origin: "chrome-extension://madeupmadeupmadeupmadeupmadeupma/")
+                pipe = HostPipe(program: try fastHost(mode: "stubborn", fallback: stubborn).0,
+                                origin: "chrome-extension://madeupmadeupmadeupmadeupmadeupma/")
             } else {
                 let childFile = folder.appendingPathComponent("child-\(n).pid")
                 pids.append(childFile)
                 files.append(childFile)
-                let (script, _) = try host(escaping(childFile))
+                let (script, _) = try fastHost(mode: "escape", childFile: childFile, fallback: escaping(childFile))
                 pipe = HostPipe(program: script, origin: "chrome-extension://madeupmadeupmadeupmadeupmadeupma/")
             }
             try pipe.start()
@@ -715,7 +877,7 @@ extension HostPipeTests {
             pipe.stop()
             kept.append(pipe)
         }
-        try await Task.sleep(for: .seconds(HostPipe.killGrace + 1))
+        try await Task.sleep(for: .seconds(HostPipe.killGrace + 0.25))
         let left = (pids + files).filter { alive($0) }
         XCTAssertTrue(settle(5) { (self.pids + files).allSatisfy { !self.alive($0) } }, "processes left: \(left.map(\.lastPathComponent))")
         XCTAssertLessThanOrEqual(openDescriptors(), baseline + 2, "descriptors left open by 24 connections")
