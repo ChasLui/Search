@@ -257,12 +257,74 @@ enum Feed {
         }
     }
 
+    private final class ConditionalCache: @unchecked Sendable {
+        struct Entry {
+            var validator: Validator
+            var read: Read
+        }
+
+        private let lock = NSLock()
+        private let limit = 64
+        private var entries: [URL: Entry] = [:]
+        private var order: [URL] = []
+
+        func get(_ url: URL) -> Entry? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[url]
+        }
+
+        func set(_ url: URL, validator: Validator, read: Read) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[url] == nil {
+                order.append(url)
+                if order.count > limit {
+                    let dropped = order.removeFirst()
+                    entries.removeValue(forKey: dropped)
+                }
+            }
+            entries[url] = Entry(validator: validator, read: read)
+        }
+
+        func remove(_ url: URL) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.removeValue(forKey: url) != nil {
+                order.removeAll { $0 == url }
+            }
+        }
+
+        func clear() {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.removeAll()
+            order.removeAll()
+        }
+    }
+
+    private static let loadCache = ConditionalCache()
+
+    static func clearLoadCache() {
+        loadCache.clear()
+    }
+
     /// The feed at `url`, or, for a page, the feed the page points to.
     static func load(_ url: URL) async -> Result<Read, Problem> {
-        switch await refresh(url, validator: nil) {
-        case .updated(let read, _): return .success(read)
-        case .notModified: return .failure(.network)
-        case .failure(let problem): return .failure(problem)
+        let cached = loadCache.get(url)
+        switch await refresh(url, validator: cached?.validator) {
+        case .updated(let read, let validator):
+            if let validator {
+                loadCache.set(url, validator: validator, read: read)
+            } else {
+                loadCache.remove(url)
+            }
+            return .success(read)
+        case .notModified:
+            if let cached { return .success(cached.read) }
+            return .failure(.network)
+        case .failure(let problem):
+            return .failure(problem)
         }
     }
 

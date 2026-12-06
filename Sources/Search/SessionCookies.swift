@@ -96,9 +96,91 @@ struct SavedCookies: Codable, Equatable {
     /// `example.com`, `www.example.com` under `.example.com`, `/app` under
     /// `/`, are the same cookie to the site, and the jar's own stays alone.
     static func missing(_ back: [HTTPCookie], from present: [HTTPCookie]) -> [HTTPCookie] {
-        let there = Dictionary(grouping: present, by: \.name)
+        guard !back.isEmpty, !present.isEmpty else { return back }
+
+        struct PathSet {
+            var hasRoot = false
+            var paths: [String] = []
+
+            mutating func insert(_ path: String) {
+                if path == "/" {
+                    hasRoot = true
+                } else {
+                    paths.append(path)
+                }
+            }
+
+            func overlaps(_ pb: String) -> Bool {
+                if hasRoot && (pb.hasPrefix("/") || pb.isEmpty) { return true }
+                for pa in paths where pa.hasPrefix(pb) || pb.hasPrefix(pa) {
+                    return true
+                }
+                return false
+            }
+        }
+
+        struct NameBucket {
+            var exact: [String: PathSet] = [:]
+            var descendants: [String: PathSet] = [:]
+            var special: [HTTPCookie] = []
+            var all: [HTTPCookie] = []
+        }
+
+        @inline(__always)
+        func normalizeHost(_ raw: String) -> String {
+            let d = raw.lowercased()
+            return d.hasPrefix(".") ? String(d.dropFirst()) : d
+        }
+
+        @inline(__always)
+        func normalizePath(_ raw: String) -> String {
+            raw.hasSuffix("/") ? raw : raw + "/"
+        }
+
+        var buckets: [String: NameBucket] = [:]
+        buckets.reserveCapacity(min(present.count, 512))
+        for cookie in present {
+            let h = normalizeHost(cookie.domain)
+            let p = normalizePath(cookie.path)
+            var bucket = buckets.removeValue(forKey: cookie.name) ?? NameBucket()
+            bucket.all.append(cookie)
+            if h.isEmpty || h.hasSuffix(".") {
+                bucket.special.append(cookie)
+            } else {
+                bucket.exact[h, default: PathSet()].insert(p)
+                var idx = h.startIndex
+                while let dot = h[idx...].firstIndex(of: ".") {
+                    let next = h.index(after: dot)
+                    if next < h.endIndex {
+                        bucket.descendants[String(h[next...]), default: PathSet()].insert(p)
+                    }
+                    idx = next
+                }
+            }
+            buckets[cookie.name] = bucket
+        }
+
         return back.filter { cookie in
-            !(there[cookie.name] ?? []).contains { sentTogether($0, cookie) }
+            guard let bucket = buckets[cookie.name] else { return true }
+            let hb = normalizeHost(cookie.domain)
+            if hb.isEmpty || hb.hasSuffix(".") {
+                return !bucket.all.contains { sentTogether($0, cookie) }
+            }
+            let pb = normalizePath(cookie.path)
+            if let ps = bucket.exact[hb], ps.overlaps(pb) { return false }
+            if let ps = bucket.descendants[hb], ps.overlaps(pb) { return false }
+            var idx = hb.startIndex
+            while let dot = hb[idx...].firstIndex(of: ".") {
+                let next = hb.index(after: dot)
+                if next < hb.endIndex, let ps = bucket.exact[String(hb[next...])], ps.overlaps(pb) {
+                    return false
+                }
+                idx = next
+            }
+            if !bucket.special.isEmpty && bucket.special.contains(where: { sentTogether($0, cookie) }) {
+                return false
+            }
+            return true
         }
     }
 

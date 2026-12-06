@@ -409,6 +409,49 @@ final class NetWebKitOptTests: XCTestCase {
         LoadTurns.shared.shown(bg2)
     }
 
+    func testSavedCookiesMissingMatchesNaiveSentTogether() {
+        let names = ["sid", "SIDCC", "pref", "_ga", "auth"]
+        let domains = [
+            "example.com", ".example.com", "EXAMPLE.COM", "sub.example.com", ".sub.example.com",
+            "deep.sub.example.com", "otherexample.com", "com", "api.other.test", ".other.test",
+            "a.b.c.d.test", ".c.d.test",
+        ]
+        let paths = ["/", "/app", "/app/", "/app/v1", "/app/v1/", "/app2", "/admin", "/a/b/c"]
+
+        func make(_ name: String, _ domain: String, _ path: String, _ val: String) -> HTTPCookie? {
+            HTTPCookie(properties: [
+                .name: name,
+                .value: val,
+                .domain: domain,
+                .path: path,
+            ])
+        }
+
+        var present: [HTTPCookie] = []
+        var back: [HTTPCookie] = []
+        var seed = 42
+        func next(_ bound: Int) -> Int {
+            seed = (seed &* 1103515245 &+ 12345) & 0x7fffffff
+            return seed % bound
+        }
+        for i in 0..<240 {
+            if let c = make(names[next(names.count)], domains[next(domains.count)], paths[next(paths.count)], "p\(i)") {
+                present.append(c)
+            }
+        }
+        for i in 0..<240 {
+            if let c = make(names[next(names.count)], domains[next(domains.count)], paths[next(paths.count)], "b\(i)") {
+                back.append(c)
+            }
+        }
+
+        let fast = SavedCookies.missing(back, from: present)
+        let naive = back.filter { b in
+            !present.contains { p in p.name == b.name && SavedCookies.sentTogether(p, b) }
+        }
+        XCTAssertEqual(fast.map(\.value), naive.map(\.value))
+    }
+
     private func waitFor(_ condition: () -> Bool) async throws {
         for _ in 0..<1_000 {
             if condition() { return }

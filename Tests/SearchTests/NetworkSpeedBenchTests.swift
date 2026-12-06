@@ -802,6 +802,24 @@ final class NetworkSpeedBenchTests: XCTestCase {
             "matchedChanges": Double(totalChanges),
         ])
 
+        let compiledRules = ExtensionFetch.CompiledHeaderRules.compile(rules)
+        let compiledStart = CACurrentMediaTime()
+        var compiledChanges = 0
+        for u in testURLs {
+            if let changes = compiledRules.evaluate(url: u, method: "GET") {
+                compiledChanges += changes.count
+            }
+        }
+        let compiledTotalMs = (CACurrentMediaTime() - compiledStart) * 1000
+        XCTAssertEqual(compiledChanges, totalChanges)
+        record("extFetch.compiledHeaderRules", [
+            "rules": 200,
+            "urls": 200,
+            "totalMs": compiledTotalMs,
+            "usPerEval": (compiledTotalMs * 1000.0) / 200.0,
+            "matchedChanges": Double(compiledChanges),
+        ])
+
         // 3. ExtensionFetch.within lane burst (16 concurrent tasks on one lane)
         let laneID = "netbench-lane-\(UUID().uuidString)"
         let laneStart = CACurrentMediaTime()
@@ -976,18 +994,27 @@ final class NetworkSpeedBenchTests: XCTestCase {
 
         let prompt = [AIMessage(role: .user, text: "Summarize this page.")]
 
+        func countTokens(_ text: String) -> Int {
+            var count = 0
+            var search = text.startIndex..<text.endIndex
+            while let range = text.range(of: "tok_", range: search) {
+                count += 1
+                search = range.upperBound..<text.endIndex
+            }
+            return count
+        }
+
         func runSSE(
             label: String,
             provider: AIProvider,
             expectedTokens: Int,
             runs: Int = 3
         ) async throws {
-            // Warmup
-            var warmCount = 0
-            for try await _ in AIClient.shared.stream(provider, model: provider.defaultModel, system: "Brief.", messages: prompt, key: "bench-key") {
-                warmCount += 1
+            var warmAnswer = ""
+            for try await piece in AIClient.shared.stream(provider, model: provider.defaultModel, system: "Brief.", messages: prompt, key: "bench-key") {
+                warmAnswer += piece
             }
-            XCTAssertEqual(warmCount, expectedTokens)
+            XCTAssertEqual(countTokens(warmAnswer), expectedTokens)
             server.resetMetrics()
 
             let clock = LoopClock()
@@ -1006,8 +1033,9 @@ final class NetworkSpeedBenchTests: XCTestCase {
                 }
                 samples.append((CACurrentMediaTime() - start) * 1000)
                 hops += pieces
-                XCTAssertEqual(pieces, expectedTokens)
-                XCTAssertFalse(answer.isEmpty)
+                XCTAssertEqual(countTokens(answer), expectedTokens)
+                XCTAssertTrue(answer.contains("tok_0 "))
+                XCTAssertTrue(answer.contains("tok_\(expectedTokens - 1) "))
             }
 
             let loop = LoopClock.summary(clock.marked + clock.unmarked)
@@ -1051,11 +1079,11 @@ final class NetworkSpeedBenchTests: XCTestCase {
 
         let reuseStart = CACurrentMediaTime()
         for _ in 0..<5 {
-            var count = 0
-            for try await _ in AIClient.shared.stream(.openAI, model: AIProvider.openAI.defaultModel, system: "Brief.", messages: prompt, key: "bench-key") {
-                count += 1
+            var answer = ""
+            for try await piece in AIClient.shared.stream(.openAI, model: AIProvider.openAI.defaultModel, system: "Brief.", messages: prompt, key: "bench-key") {
+                answer += piece
             }
-            XCTAssertEqual(count, 200)
+            XCTAssertEqual(countTokens(answer), 200)
         }
         let reuseMs = (CACurrentMediaTime() - reuseStart) * 1000
         let rm = reuseServer.metrics

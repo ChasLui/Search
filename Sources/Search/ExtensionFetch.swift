@@ -644,16 +644,34 @@ enum ExtensionFetch {
     /// Matching stops at `deadline` (nothing is changed then); nil if so.
     nonisolated static func headerChanges(_ rules: [[String: Any]], url: URL, method: String,
                                           deadline: Date = .distantFuture) -> [HeaderChange]? {
+        let checkDeadline = deadline != .distantFuture
+        guard !rules.isEmpty else {
+            return checkDeadline && Date() >= deadline ? nil : []
+        }
+        guard let host = url.host?.lowercased() else {
+            return checkDeadline && Date() >= deadline ? nil : []
+        }
+        let lowerMethod = method.lowercased()
+        let address = url.absoluteString
         var matching: [(priority: Int, id: Int, type: String, rule: [String: Any])] = []
-        for rule in rules {
-            guard Date() < deadline else { return nil }
-            guard let type = (rule["action"] as? [String: Any])?["type"] as? String, type == "modifyHeaders" || type == "allow",
-                  let verdict = ruleMatches(rule["condition"] as? [String: Any] ?? [:], url: url, method: method, deadline: deadline)
+        for (index, rule) in rules.enumerated() {
+            if checkDeadline && (index & 15) == 0 && Date() >= deadline { return nil }
+            guard let action = rule["action"] as? [String: Any],
+                  let type = action["type"] as? String,
+                  type == "modifyHeaders" || type == "allow",
+                  let verdict = ruleMatchesPreparsed(
+                      rule["condition"] as? [String: Any] ?? [:],
+                      host: host,
+                      address: address,
+                      lowerMethod: lowerMethod,
+                      deadline: deadline
+                  )
             else { continue }
             guard verdict else { continue }
             matching.append(((rule["priority"] as? Int) ?? 1, (rule["id"] as? Int) ?? 0, type, rule))
         }
-        guard Date() < deadline else { return nil }
+        if checkDeadline && Date() >= deadline { return nil }
+        guard !matching.isEmpty else { return [] }
         let allowedAbove = matching.filter { $0.type == "allow" }.map(\.priority).max()
         let ordered = matching.filter { item in item.type == "modifyHeaders" && (allowedAbove.map { item.priority > $0 } ?? true) }
             .sorted { $0.priority != $1.priority ? $0.priority > $1.priority : $0.id < $1.id }
@@ -694,23 +712,64 @@ enum ExtensionFetch {
     /// wouldn't take, doesn't match. Nil if the deadline passed.
     nonisolated static func ruleMatches(_ c: [String: Any], url: URL, method: String, deadline: Date = .distantFuture) -> Bool? {
         guard let host = url.host?.lowercased() else { return false }
-        let strings = { (key: String) in (c[key] as? [Any])?.compactMap { ($0 as? String)?.lowercased() } }
-        let ints = { (key: String) in (c[key] as? [Any])?.compactMap { $0 as? Int } }
-        let under = { (domains: [String]) in domains.contains { host == $0 || host.hasSuffix("." + $0) } }
+        return ruleMatchesPreparsed(c, host: host, address: url.absoluteString, lowerMethod: method.lowercased(), deadline: deadline)
+    }
+
+    private nonisolated static func anyStringMatches(_ raw: Any?, equals target: String) -> Bool? {
+        guard let list = raw as? [Any] else { return nil }
+        for item in list {
+            if let s = item as? String, s.caseInsensitiveCompare(target) == .orderedSame {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func anyDomainMatches(_ raw: Any?, host: String) -> Bool? {
+        guard let list = raw as? [Any] else { return nil }
+        let hostCount = host.utf8.count
+        for item in list {
+            guard let rawDomain = item as? String else { continue }
+            let d = rawDomain.lowercased()
+            let dCount = d.utf8.count
+            if hostCount == dCount {
+                if host == d { return true }
+            } else if hostCount > dCount {
+                if host.hasSuffix(d) {
+                    let dotIdx = host.utf8.index(host.utf8.endIndex, offsetBy: -(dCount + 1))
+                    if host.utf8[dotIdx] == 0x2E { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func anyIntMatches(_ raw: Any?, equals target: Int) -> Bool? {
+        guard let list = raw as? [Any] else { return nil }
+        for item in list {
+            if let v = item as? Int, v == target { return true }
+        }
+        return false
+    }
+
+    private nonisolated static func ruleMatchesPreparsed(
+        _ c: [String: Any],
+        host: String,
+        address: String,
+        lowerMethod: String,
+        deadline: Date
+    ) -> Bool? {
         if c["domainType"] != nil || c["initiatorDomains"] != nil || c["domains"] != nil { return false }
-        if let types = strings("resourceTypes"), !types.contains("xmlhttprequest") { return false }
-        if let types = strings("excludedResourceTypes"), types.contains("xmlhttprequest") { return false }
-        if let methods = strings("requestMethods"), !methods.contains(method.lowercased()) { return false }
-        if let methods = strings("excludedRequestMethods"), methods.contains(method.lowercased()) { return false }
-        if let domains = strings("requestDomains"), !under(domains) { return false }
-        if let domains = strings("excludedRequestDomains"), under(domains) { return false }
-        if let tabs = ints("tabIds"), !tabs.contains(-1) { return false }
-        if let tabs = ints("excludedTabIds"), tabs.contains(-1) { return false }
+        if let matched = anyDomainMatches(c["requestDomains"], host: host), !matched { return false }
+        if let matched = anyDomainMatches(c["excludedRequestDomains"], host: host), matched { return false }
+        if let matched = anyStringMatches(c["resourceTypes"], equals: "xmlhttprequest"), !matched { return false }
+        if let matched = anyStringMatches(c["excludedResourceTypes"], equals: "xmlhttprequest"), matched { return false }
+        if let matched = anyStringMatches(c["requestMethods"], equals: lowerMethod), !matched { return false }
+        if let matched = anyStringMatches(c["excludedRequestMethods"], equals: lowerMethod), matched { return false }
+        if let matched = anyIntMatches(c["tabIds"], equals: -1), !matched { return false }
+        if let matched = anyIntMatches(c["excludedTabIds"], equals: -1), matched { return false }
         let sensitive = c["isUrlFilterCaseSensitive"] as? Bool ?? false
-        let address = url.absoluteString
         if let filter = c["urlFilter"] as? String {
-            // Over 8 KB of address a filter isn't tried, nor one that once
-            // took too long; and it stops at the deadline.
             guard filter.utf8.count <= 4096, address.utf8.count <= 8192, !tooSlow("url:" + filter) else { return false }
             let started = Date()
             let found = urlFilterMatches(filter, address, caseSensitive: sensitive, deadline: deadline)
@@ -719,8 +778,6 @@ enum ExtensionFetch {
             guard found else { return false }
         }
         if let source = c["regexFilter"] as? String {
-            // Over 2 KB of address, a regex isn't tried: the work grows with
-            // it. Nor one that has once taken too long.
             guard address.utf16.count <= 2048, !tooSlow(source), let regex = compiled(source, caseSensitive: sensitive) else { return false }
             let started = Date()
             let found = regexMatches(regex, address, deadline: deadline)
