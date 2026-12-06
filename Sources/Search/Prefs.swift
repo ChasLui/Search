@@ -708,6 +708,13 @@ final class Preferences: ObservableObject {
     @Published var popupSites: Set<String> {
         didSet { store.set(Array(popupSites).sorted(), forKey: "privacy.popupSites") }
     }
+    /// Sites that may open an app without asking (AppSites.swift): each a
+    /// registrable domain, with the bundle ids of the apps it may open.
+    /// Empty until you tick the box in the Open app question; Settings ›
+    /// Privacy lists them.
+    @Published var appSites: [String: Set<String>] {
+        didSet { store.set(appSites.mapValues { Array($0).sorted() }, forKey: "privacy.appSites") }
+    }
     /// Tabs nobody has looked at for half an hour give their page back and
     /// keep where they were. On unless turned off.
     @Published var sleepsTabs: Bool {
@@ -1443,6 +1450,12 @@ final class Preferences: ObservableObject {
         didSet { store.set(spaceButtons, forKey: Preferences.spaceButtonsKey) }
     }
     nonisolated static let spaceButtonsKey = "spaces.buttons"
+    /// With a button per space, the spaces you aren't in as small dots
+    /// in their colour; the one on screen keeps its icon (#1756). Off unless asked for.
+    @Published var spaceDots: Bool {
+        didSet { store.set(spaceDots, forKey: Preferences.spaceDotsKey) }
+    }
+    nonisolated static let spaceDotsKey = "spaces.dots"
     /// Whether the space buttons stand in for the dot: asked for, with spaces on.
     var showsSpaceButtons: Bool { spaceButtons && usesSpaces }
     /// A button at the column's foot that lays every space's column out
@@ -2018,6 +2031,8 @@ final class Preferences: ObservableObject {
         // Built in, with no switch since 27 Nov 2026; a choice made before stands (see Retired).
         popupWindows = Retired.on("tabs.popupWindows", store)
         popupSites = Set(store.stringArray(forKey: "privacy.popupSites") ?? [])
+        appSites = (store.dictionary(forKey: "privacy.appSites") as? [String: [String]])?
+            .mapValues { Set($0) }.filter { !$0.value.isEmpty } ?? [:]
         sleepsTabs = store.object(forKey: "tabs.sleep") as? Bool ?? true
         dimsSleepingTabs = store.bool(forKey: "tabs.sleep.dim")
         sleepsSelfSaving = store.bool(forKey: "tabs.sleep.selfSaving")
@@ -2231,6 +2246,7 @@ final class Preferences: ObservableObject {
         webmail = store.string(forKey: "mail.webmail").flatMap(Webmail.init(rawValue:)) ?? .none
         sendsLinksToSpaces = store.bool(forKey: SpaceRoutes.key)
         spaceButtons = store.bool(forKey: Preferences.spaceButtonsKey)
+        spaceDots = store.bool(forKey: Preferences.spaceDotsKey)
         spreadDoor = store.bool(forKey: Preferences.spreadDoorKey)
         spreadPages = store.bool(forKey: Preferences.spreadPagesKey)
         spaceRoutes = (store.array(forKey: SpaceRoutes.rulesKey) ?? []).compactMap(SpaceRoute.init(plist:))

@@ -105,7 +105,7 @@ final class TabCaptureTests: XCTestCase {
     func testRefusingMicrophoneStopsMatchingTabsAcrossWindows() async throws {
         let otherBrowser = Browser(record: WindowRecord())
         Browsers.register(otherBrowser)
-        defer { otherBrowser.closeAll() }
+        defer { Browsers.discard(otherBrowser); otherBrowser.closeAll() }
         let first = try await capture(shy: false)
         let second = try await capture(shy: false, owner: otherBrowser)
         let firstWeb = first.web, secondWeb = second.web

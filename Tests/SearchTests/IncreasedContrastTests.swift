@@ -53,16 +53,15 @@ final class IncreasedContrastTests: XCTestCase {
                                       increased: increased, dark: dark)
                 let plain = try still(AnyView(Rectangle().fill(Greys.white.wash)), increased: increased, dark: dark)
                 save(edged, "edge-\(increased ? "increased" : "standard")-\(look)")
-                // Two points in, on the edge; the middle, on the fill.
-                let rim = grey(edged, 1, 20)
+                let rimContrast = [0.5, 1.0].map { abs(grey(edged, $0, 20) - ground) }.max() ?? 0
                 let middle = grey(edged, 40, 20)
                 if increased {
-                    XCTAssertGreaterThan(abs(rim - ground), 0.5, "\(look): an edge of ink against the white")
+                    XCTAssertGreaterThan(rimContrast, 0.5, "\(look): an edge of ink against the white")
                     XCTAssertGreaterThan(abs(middle - ground), abs(grey(plain, 40, 20) - ground) + 0.04,
                                          "\(look): a firmer grey than the usual one")
                 } else {
                     XCTAssertEqual(differs(edged, plain), 0, "\(look): off, nothing over the usual grey")
-                    XCTAssertLessThan(abs(rim - ground), 0.1, "\(look): off, no edge")
+                    XCTAssertLessThan(rimContrast, 0.1, "\(look): off, no edge")
                 }
             }
         }

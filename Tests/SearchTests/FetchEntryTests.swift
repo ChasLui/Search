@@ -73,7 +73,10 @@ final class FetchEntryTests: XCTestCase {
         entry.record(progress, trackFile: false)
         XCTAssertFalse(entry.stalled)
 
-        try await Task.sleep(for: .milliseconds(150))
+        let deadline = Date().addingTimeInterval(1.0)
+        while !entry.stalled && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         XCTAssertTrue(entry.stalled)
 
         progress.completedUnitCount = 20

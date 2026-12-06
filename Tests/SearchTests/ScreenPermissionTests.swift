@@ -200,9 +200,10 @@ final class ScreenPermissionTests: XCTestCase {
     func testClosingTheLastWindowCancelsWithoutDiscardingItsTabs() async throws {
         let (browser, tab, frame) = try await fixture()
         let window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         browser.window = window
         Browsers.register(browser)
-        defer { browser.closeAll(); browser.window = nil }
+        defer { Browsers.discard(browser); browser.closeAll(); browser.window = nil }
         var replies: [Int] = []
         ask(browser, tab, frame) { replies.append($0) }
         Browsers.closing(window)
@@ -400,7 +401,7 @@ final class ScreenPermissionTests: XCTestCase {
         let (second, tab, frame) = try await fixture()
         Browsers.register(first)
         Browsers.register(second)
-        defer { first.forgetCaptureChoices(); first.closeAll(); second.closeAll() }
+        defer { Browsers.discard(first); Browsers.discard(second); first.forgetCaptureChoices(); first.closeAll(); second.closeAll() }
         var replies: [WKPermissionDecision] = []
         second.askedForCapture(tab.web, origin: frame.securityOrigin, frame: frame, type: .camera) { replies.append($0) }
         XCTAssertNotNil(second.asking)
@@ -415,7 +416,7 @@ final class ScreenPermissionTests: XCTestCase {
         let (second, secondTab, secondFrame) = try await fixture()
         Browsers.register(first)
         Browsers.register(second)
-        defer { first.forgetCaptureChoices(); first.closeAll(); second.closeAll() }
+        defer { Browsers.discard(first); Browsers.discard(second); first.forgetCaptureChoices(); first.closeAll(); second.closeAll() }
         var combined: [WKPermissionDecision] = []
         var camera: [WKPermissionDecision] = []
         first.askedForCapture(firstTab.web, origin: firstFrame.securityOrigin, frame: firstFrame, type: .cameraAndMicrophone) { combined.append($0) }
@@ -448,7 +449,7 @@ final class ScreenPermissionTests: XCTestCase {
         let (second, secondTab, secondFrame) = try await fixture()
         Browsers.register(first)
         Browsers.register(second)
-        defer { first.forgetCaptureChoices(); first.closeAll(); second.closeAll() }
+        defer { Browsers.discard(first); Browsers.discard(second); first.forgetCaptureChoices(); first.closeAll(); second.closeAll() }
         first.prefs.siteNotifications = true
         second.prefs.siteNotifications = true
         second.newTab()
@@ -470,7 +471,7 @@ final class ScreenPermissionTests: XCTestCase {
         let (second, secondTab, secondFrame) = try await fixture()
         Browsers.register(first)
         Browsers.register(second)
-        defer { first.forgetCaptureChoices(); first.closeAll(); second.closeAll() }
+        defer { Browsers.discard(first); Browsers.discard(second); first.forgetCaptureChoices(); first.closeAll(); second.closeAll() }
         var other: [WKPermissionDecision] = []
         first.askedForLocation(firstTab.web, origin: firstFrame.securityOrigin, frame: firstFrame) { _ in }
         second.askedForLocation(secondTab.web, origin: secondFrame.securityOrigin, frame: secondFrame) { other.append($0) }

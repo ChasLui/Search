@@ -20,6 +20,7 @@ final class NewTabFieldFocusTests: XCTestCase {
 
     override func tearDown() async throws {
         for browser in browsers {
+            Browsers.discard(browser)
             browser.window = nil
             browser.closeAll()
             Session.write(now: true, space: browser.spaceID, Session.Shape(tabs: [], active: -1))

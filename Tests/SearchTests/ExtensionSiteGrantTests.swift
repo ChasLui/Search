@@ -53,7 +53,7 @@ final class ExtensionSiteGrantTests: XCTestCase {
         XCTAssertTrue(compact.hasAccess(to: URL(string: "https://news.example.com/article")!))
         let browser = Browser(record: WindowRecord())
         Browsers.register(browser)
-        defer { browser.closeAll() }
+        defer { Browsers.discard(browser); browser.closeAll() }
         Extensions.clicked[compact.uniqueIdentifier] = Date()
         let reply = try await ExtensionShims.answer([
             "api": "permissions.afterClick", "args": [[], [named.string]],
@@ -84,7 +84,7 @@ final class ExtensionSiteGrantTests: XCTestCase {
         let context = WKWebExtensionContext(for: ext)
         let browser = Browser(record: WindowRecord())
         Browsers.register(browser)
-        defer { browser.closeAll() }
+        defer { Browsers.discard(browser); browser.closeAll() }
         let previousAnswer = Extensions.shared.answerForTests
         Extensions.shared.answerForTests = true
         defer { Extensions.shared.answerForTests = previousAnswer }
@@ -108,7 +108,7 @@ final class ExtensionSiteGrantTests: XCTestCase {
         let context = WKWebExtensionContext(for: ext)
         let browser = Browser(record: WindowRecord())
         Browsers.register(browser)
-        defer { browser.closeAll() }
+        defer { Browsers.discard(browser); browser.closeAll() }
         let previousAnswer = Extensions.shared.answerForTests
         Extensions.shared.answerForTests = true
         defer { Extensions.shared.answerForTests = previousAnswer }
@@ -141,7 +141,7 @@ final class ExtensionSiteGrantTests: XCTestCase {
         let context = WKWebExtensionContext(for: ext)
         let browser = Browser(record: WindowRecord())
         Browsers.register(browser)
-        defer { browser.closeAll() }
+        defer { Browsers.discard(browser); browser.closeAll() }
         let owner = Extensions.shared
         let previousAnswer = owner.answerForTests
         defer { owner.answerForTests = previousAnswer }

@@ -402,18 +402,22 @@ struct DownloadsPanel: View {
         }
     }
 
+    /// The downloads under way from this window's profile.
+    private var current: [FetchEntry] { fetches.entries.filter { $0.profile == browser.profileID } }
+
     @ViewBuilder
     private var list: some View {
-        if fetches.entries.isEmpty && loot.kept.isEmpty {
+        let current = current
+        if current.isEmpty && loot.kept.isEmpty {
             Card { Nothing("ui.nothing_downloaded_yet") }
         } else {
             FadingScroll {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    if !fetches.entries.isEmpty {
+                    if !current.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Caption("ui.current_downloads", localized: true)
                             Card {
-                                ForEach(Array(fetches.entries.enumerated()), id: \.element.id) { index, entry in
+                                ForEach(Array(current.enumerated()), id: \.element.id) { index, entry in
                                     if index > 0 { Rule() }
                                     FetchRow(
                                         entry: entry,

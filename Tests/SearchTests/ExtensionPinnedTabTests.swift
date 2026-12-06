@@ -29,6 +29,7 @@ final class ExtensionPinnedTabTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let browser = Browser(record: WindowRecord())
         Browsers.register(browser)
+        defer { Browsers.discard(browser) }
         let prefs = browser.prefs
         let groups = prefs.usesTabGroups
         prefs.usesTabGroups = false

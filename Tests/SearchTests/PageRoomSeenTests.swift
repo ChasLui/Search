@@ -23,7 +23,7 @@ final class PageRoomSeenTests: XCTestCase {
         let room = PageRoom.shared.made()
         let page = PageView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: WKWebViewConfiguration())
         room.contentView?.addSubview(page)
-        defer { page.removeFromSuperview() }
+        defer { page.removeFromSuperview(); room.orderOut(nil) }
         try await Task.sleep(nanoseconds: 1_500_000_000)
         let inRoom = try await visibility(page)
         XCTAssertEqual(inRoom, "visible")
