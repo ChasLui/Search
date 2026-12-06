@@ -699,9 +699,13 @@ enum AIDownload {
         guard url.scheme?.lowercased() == "https" else { throw Failure("Not a secure address.") }
         let folder = Store.folder.appendingPathComponent("AI/Downloads", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        if let free = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-           free < size + size / 10 {
-            throw Failure("There isn't enough free space on this Mac (\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) needed).")
+        if let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            let important = values.volumeAvailableCapacityForImportantUsage ?? 0
+            let available = values.volumeAvailableCapacity.map(Int64.init) ?? 0
+            let free = max(important, available)
+            if free > 0 && free < size + size / 10 {
+                throw Failure("There isn't enough free space on this Mac (\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) needed).")
+            }
         }
         let file = folder.appendingPathComponent(UUID().uuidString)
         let configuration: URLSessionConfiguration
