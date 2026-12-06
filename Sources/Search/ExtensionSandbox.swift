@@ -24,11 +24,16 @@ final class ExtensionSandbox: NSObject, WKURLSchemeHandler {
     let id: String
     let folder: URL
     let pages: Set<String>
+    private let standardizedFolderPath: String
+    private let resolvedFolderPath: String
+    private var activeTasks: Set<ObjectIdentifier> = []
 
     init(id: String, folder: URL, pages: Set<String>) {
         self.id = id
         self.folder = folder
         self.pages = pages
+        self.standardizedFolderPath = folder.standardizedFileURL.path
+        self.resolvedFolderPath = folder.resolvingSymlinksInPath().path
     }
 
     /// Put on each view Search makes for the extension's pages (a tab, a
@@ -82,32 +87,75 @@ final class ExtensionSandbox: NSObject, WKURLSchemeHandler {
     }
 
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
-        guard let url = task.request.url, let (response, body) = serve(url, for: task.request.mainDocumentURL) else {
+        guard let url = task.request.url else {
             task.didFailWithError(URLError(.fileDoesNotExist))
             return
         }
-        task.didReceive(response)
-        task.didReceive(body)
-        task.didFinish()
+        let document = task.request.mainDocumentURL
+        let taskID = ObjectIdentifier(task)
+        activeTasks.insert(taskID)
+        let id = self.id
+        let folder = self.folder
+        let standardizedFolderPath = self.standardizedFolderPath
+        let resolvedFolderPath = self.resolvedFolderPath
+        let pages = self.pages
+        let extensionScheme = Extensions.scheme
+        Task { @MainActor [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) {
+                Self.loadPayload(url, for: document, id: id, folder: folder,
+                                 standardizedFolderPath: standardizedFolderPath,
+                                 resolvedFolderPath: resolvedFolderPath, pages: pages,
+                                 extensionScheme: extensionScheme)
+            }.value
+            guard let self, self.activeTasks.remove(taskID) != nil else { return }
+            guard let loaded,
+                  let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: loaded.headers)
+            else {
+                task.didFailWithError(URLError(.fileDoesNotExist))
+                return
+            }
+            task.didReceive(response)
+            task.didReceive(loaded.body)
+            task.didFinish()
+        }
     }
 
-    func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
+    func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {
+        activeTasks.remove(ObjectIdentifier(task))
+    }
 
-    /// One of the extension's files, asked for by one of its own pages; an
-    /// HTML page only if the manifest lists it. Only the top document is
-    /// known, so a website one of its pages frames can load the package's
-    /// files from here (not read them: no CORS); never another extension's.
     func serve(_ url: URL, for document: URL?) -> (HTTPURLResponse, Data)? {
+        guard let loaded = Self.loadPayload(url, for: document, id: id, folder: folder,
+                                            standardizedFolderPath: standardizedFolderPath,
+                                            resolvedFolderPath: resolvedFolderPath, pages: pages,
+                                            extensionScheme: Extensions.scheme),
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: loaded.headers)
+        else { return nil }
+        return (response, loaded.body)
+    }
+
+    private struct Payload: Sendable {
+        let headers: [String: String]
+        let body: Data
+    }
+
+    nonisolated private static func loadPayload(_ url: URL, for document: URL?, id: String, folder: URL,
+                                                standardizedFolderPath: String, resolvedFolderPath: String,
+                                                pages: Set<String>, extensionScheme: String) -> Payload? {
         guard url.scheme == Self.scheme, url.host() == id,
-              let document, document.scheme == Extensions.scheme, document.host() == id,
-              let file = ExtensionShims.inside(url.path(percentEncoded: false), of: folder),
+              let document, document.scheme == extensionScheme, document.host() == id
+        else { return nil }
+        let name = url.path(percentEncoded: false).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let file = folder.appendingPathComponent(name).standardizedFileURL
+        guard file.path.hasPrefix(standardizedFolderPath + "/"),
+              (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
+              file.resolvingSymlinksInPath().path.hasPrefix(resolvedFolderPath + "/"),
               var body = try? Data(contentsOf: file)
         else { return nil }
         let script = ["js", "mjs"].contains(file.pathExtension.lowercased())
         let type = script ? "text/javascript; charset=utf-8" : UTType(filenameExtension: file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         if type == "text/html" {
-            guard pages.contains(String(file.path.dropFirst(folder.standardizedFileURL.path.count + 1))) else { return nil }
-            // A sandbox page has no extension APIs for Search's shim to fill in.
+            guard pages.contains(String(file.path.dropFirst(standardizedFolderPath.count + 1))) else { return nil }
             if let html = String(data: body, encoding: .utf8) {
                 body = Data(html.replacingOccurrences(of: "<script src=\"/\(ExtensionShims.file)\"></script>", with: "").utf8)
             }
@@ -117,7 +165,6 @@ final class ExtensionSandbox: NSObject, WKURLSchemeHandler {
             "Content-Security-Policy": Self.policy,
             "X-Content-Type-Options": "nosniff",
         ]
-        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) else { return nil }
-        return (response, body)
+        return Payload(headers: headers, body: body)
     }
 }

@@ -1273,14 +1273,16 @@ final class Extensions: NSObject, ObservableObject {
             return
         }
         let staged = Extensions.stagingFolder(for: id)
+        let extensionsFolder = Extensions.folder
         Task {
             defer { try? FileManager.default.removeItem(at: staged) }
             do {
-                try FileManager.default.createDirectory(at: Extensions.folder, withIntermediateDirectories: true)
-                // The folder itself, wherever a link to it leads.
-                try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: staged)
-                try Extensions.unlinkOutside(staged)
-                try ExtensionShims.prepare(staged, fresh: true)
+                try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.createDirectory(at: extensionsFolder, withIntermediateDirectories: true)
+                    try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: staged)
+                    try Extensions.unlinkOutside(staged)
+                    try ExtensionShims.prepare(staged, fresh: true)
+                }.value
                 try await admit(staged, as: id, fromStore: false, finalFolder: Extensions.folder(for: id), confirm: confirm || !Store.testing, source: source, fromApp: fromApp)
             } catch {
                 browser?.announce("Couldn't install the extension: \(error.localizedDescription)", localizedKey: "announcement.extension_install_failed", arguments: [error.localizedDescription])
@@ -1319,9 +1321,11 @@ final class Extensions: NSObject, ObservableObject {
                     }
                 }
                 do {
-                    try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: staged)
-                    try Extensions.unlinkOutside(staged)
-                    try ExtensionShims.prepare(staged, fresh: true)
+                    try await Task.detached(priority: .userInitiated) {
+                        try FileManager.default.copyItem(at: source.resolvingSymlinksInPath(), to: staged)
+                        try Extensions.unlinkOutside(staged)
+                        try ExtensionShims.prepare(staged, fresh: true)
+                    }.value
                 } catch {
                     browser?.announce("Couldn't copy \(original.name) again: \(error.localizedDescription)", localizedKey: "announcement.extension_copy_failed", arguments: [original.name, error.localizedDescription])
                     return
@@ -1357,6 +1361,7 @@ final class Extensions: NSObject, ObservableObject {
                 }
             }
             unload(id)
+            ExtensionShims.clearStaticHeaders(for: id)
             errors[id] = nil
             workersChanged()
             if let found, let index = installed.firstIndex(where: { $0.id == id }), let wants {
@@ -1978,8 +1983,7 @@ final class Extensions: NSObject, ObservableObject {
     /// answered and whatever followed is done or, waiting on a question
     /// about more access, handed on.
     @discardableResult
-    func update(_ item: Installed) async -> Bool {
-        // Permission approval can wait past the next check; its staging folder must stay its own.
+    func update(_ item: Installed, manual: Bool = false) async -> Bool {
         guard updating.insert(item.id).inserted else { return true }
         var handedOn = false
         defer { if !handedOn { updating.remove(item.id) } }
@@ -1987,15 +1991,9 @@ final class Extensions: NSObject, ObservableObject {
               let (data, response) = try? await ProxyNetwork.session.data(for: request),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
               let xml = String(data: data, encoding: .utf8),
-              // The answer is the <updatecheck> element alone: status="ok"
-              // with a version when there is a newer one, "noupdate" when
-              // not. Read across the whole reply, the first version="" is
-              // the XML declaration's "1.0", and status="ok" is on <app>
-              // either way — which took every reply for an update.
               let check = xml.range(of: #"<updatecheck\b[^>]*>"#, options: .regularExpression)
                 .map({ String(xml[$0]) })
         else { return false }
-        // noupdate, or an error about this one (gone from the store): an answer.
         guard check.contains("status=\"ok\""),
               let version = check.range(of: #"\bversion="([^"]+)""#, options: .regularExpression)
                 .map({ String(check[$0].dropFirst(9).dropLast()) }),
@@ -2004,11 +2002,17 @@ final class Extensions: NSObject, ObservableObject {
             setHeld(item.id, nil)
             return true
         }
+        if !manual && item.heldUpdate == version {
+            return true
+        }
+        let codebaseURL = check.range(of: #"\bcodebase="([^"]+)""#, options: .regularExpression)
+            .map { String(check[$0].dropFirst(10).dropLast()) }
+            .flatMap { Crx.validatedCodebaseURL($0) }
         let staged = Extensions.stagingFolder(for: item.id)
         var keepStaged = false
         defer { if !keepStaged { try? FileManager.default.removeItem(at: staged) } }
         do {
-            try await Extensions.prepareStorePackage(Crx.fetch(item.id), id: item.id, in: staged)
+            try await Extensions.prepareStorePackage(Crx.fetch(item.id, from: codebaseURL), id: item.id, in: staged)
             let found = try await WKWebExtension(resourceBaseURL: staged)
             guard let current = installed.first(where: { $0.id == item.id }), current.fromStore,
                   current.version == item.version else { return true }
@@ -2052,7 +2056,7 @@ final class Extensions: NSObject, ObservableObject {
     /// Settings › Extensions' Review Update…: asks again now, with a window there to ask on.
     func reviewUpdate(_ id: String) {
         guard let item = installed.first(where: { $0.id == id }), item.fromStore else { return }
-        Task { await update(item) }
+        Task { await update(item, manual: true) }
     }
 
     private func swapIn(_ item: Installed, staged: URL, found: WKWebExtension, version: String, wants: Set<String>, permissions: [String]) async throws {
@@ -2062,6 +2066,7 @@ final class Extensions: NSObject, ObservableObject {
         let target = Extensions.folder(for: item.id)
         try ExtensionFiles.replace(staged, at: target)
         unload(item.id)
+        ExtensionShims.clearStaticHeaders(for: item.id)
         errors[item.id] = nil
         workersChanged()
         installed[index].version = found.version ?? version

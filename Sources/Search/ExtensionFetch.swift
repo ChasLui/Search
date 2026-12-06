@@ -42,22 +42,20 @@ enum ExtensionFetch {
     static let key = "extensions.credentialedFetch"
     static var on: Bool { Store.settings.object(forKey: key) as? Bool ?? true }
 
-    /// Test runs only: what went through here, for Tests/panel_lax.py —
-    /// addresses, statuses and cookie names, never a value.
     static var trace: [[String: Any]] = []
-    static func note(_ entry: [String: Any]) {
-        guard Store.testing else { return }
-        trace.append(entry)
+    static func note(_ entry: @autoclosure () -> [String: Any], enabled: Bool = Store.testing) {
+        guard enabled else { return }
+        trace.append(entry())
         if trace.count > 200 { trace.removeFirst(trace.count - 200) }
     }
 
-    private static var open: [ObjectIdentifier: Exchange] = [:]
+    private static var open: [ObjectIdentifier: PortSession] = [:]
 
     static func connect(_ port: WKWebExtension.MessagePort, from context: WKWebExtensionContext) {
-        let exchange = Exchange(port: port, context: context)
-        let key = ObjectIdentifier(exchange)
-        open[key] = exchange
-        exchange.onEnd = { open[key] = nil }
+        let session = PortSession(port: port, context: context)
+        let key = ObjectIdentifier(session)
+        open[key] = session
+        session.onEnd = { open[key] = nil }
     }
 
     /// The extension's own grant for this address, as Chrome's same-site
@@ -89,18 +87,18 @@ enum ExtensionFetch {
     private nonisolated static let delegateQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "search.extension-fetch.delegate"
-        queue.maxConcurrentOperationCount = 1
+        queue.maxConcurrentOperationCount = 4
         queue.qualityOfService = .userInitiated
         return queue
     }()
 
     private final class SessionRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private let lock = NSLock()
-        private var active: [ObjectIdentifier: Exchange] = [:]
+        private var active: [ObjectIdentifier: FetchTask] = [:]
 
-        nonisolated func register(_ exchange: Exchange, for task: URLSessionTask) {
+        nonisolated func register(_ fetchTask: FetchTask, for task: URLSessionTask) {
             lock.lock()
-            active[ObjectIdentifier(task)] = exchange
+            active[ObjectIdentifier(task)] = fetchTask
             lock.unlock()
         }
 
@@ -110,13 +108,13 @@ enum ExtensionFetch {
             lock.unlock()
         }
 
-        nonisolated private func exchange(for task: URLSessionTask) -> Exchange? {
+        nonisolated private func fetchTask(for task: URLSessionTask) -> FetchTask? {
             lock.lock()
             defer { lock.unlock() }
             return active[ObjectIdentifier(task)]
         }
 
-        nonisolated private func takeExchange(for task: URLSessionTask) -> Exchange? {
+        nonisolated private func takeFetchTask(for task: URLSessionTask) -> FetchTask? {
             lock.lock()
             defer { lock.unlock() }
             return active.removeValue(forKey: ObjectIdentifier(task))
@@ -124,47 +122,38 @@ enum ExtensionFetch {
 
         nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            guard let exchange = exchange(for: task) else {
+            guard let fetchTask = fetchTask(for: task) else {
                 completionHandler(nil)
                 return
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    exchange.handleRedirect(response: response, newRequest: request, completionHandler: completionHandler)
+                    fetchTask.handleRedirect(response: response, newRequest: request, completionHandler: completionHandler)
                 }
             }
         }
 
         nonisolated func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-            guard let exchange = exchange(for: dataTask) else {
+            guard let fetchTask = fetchTask(for: dataTask) else {
                 completionHandler(.cancel)
                 return
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    exchange.handleResponse(response, completionHandler: completionHandler)
+                    fetchTask.handleResponse(response, completionHandler: completionHandler)
                 }
             }
         }
 
         nonisolated func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            guard let exchange = exchange(for: dataTask) else { return }
-            let encoded = data.base64EncodedString()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    exchange.handleChunk(encoded)
-                }
-            }
+            guard !data.isEmpty, let fetchTask = fetchTask(for: dataTask) else { return }
+            fetchTask.streamBuffer.append(data, task: dataTask)
         }
 
         nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            guard let exchange = takeExchange(for: task) else { return }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    exchange.handleComplete(error)
-                }
-            }
+            guard let fetchTask = takeFetchTask(for: task) else { return }
+            fetchTask.streamBuffer.complete(error: error)
         }
     }
 
@@ -177,6 +166,7 @@ enum ExtensionFetch {
             configuration.httpCookieAcceptPolicy = .never
             configuration.httpCookieStorage = nil
             configuration.urlCache = nil
+            configuration.httpMaximumConnectionsPerHost = 16
             configuration.timeoutIntervalForRequest = 24 * 3600
             ProxyNetwork.stamp(configuration)
             return URLSession(configuration: configuration, delegate: router, delegateQueue: delegateQueue)
@@ -387,36 +377,176 @@ enum ExtensionFetch {
         return true
     }
 
+    private struct CookieSnapshot: @unchecked Sendable {
+        let hostOnly: [String: [HTTPCookie]]
+        let domainSuffix: [String: [HTTPCookie]]
+        let byName: [String: [HTTPCookie]]
+        let builtAt: ContinuousClock.Instant
+
+        nonisolated static func build(_ cookies: [HTTPCookie]) -> CookieSnapshot {
+            var hostOnly: [String: [HTTPCookie]] = [:]
+            var domainSuffix: [String: [HTTPCookie]] = [:]
+            var byName: [String: [HTTPCookie]] = [:]
+            for cookie in cookies where !ExtensionFetch.partitioned(cookie) {
+                byName[cookie.name, default: []].append(cookie)
+                let domain = cookie.domain.lowercased()
+                if domain.hasPrefix(".") {
+                    let bare = String(domain.dropFirst())
+                    if !bare.isEmpty {
+                        domainSuffix[bare, default: []].append(cookie)
+                    }
+                } else {
+                    hostOnly[domain, default: []].append(cookie)
+                }
+            }
+            return CookieSnapshot(hostOnly: hostOnly, domainSuffix: domainSuffix, byName: byName, builtAt: .now)
+        }
+
+        nonisolated func matching(host: String, path: String, isHTTPS: Bool, now: Date) -> [HTTPCookie] {
+            var matched: [HTTPCookie] = []
+            func collect(_ candidates: [HTTPCookie]) {
+                for cookie in candidates {
+                    if let expires = cookie.expiresDate, expires <= now { continue }
+                    if cookie.isSecure && !isHTTPS { continue }
+                    guard ExtensionFetch.pathMatches(path, cookie.path) else { continue }
+                    matched.append(cookie)
+                }
+            }
+            if let exact = hostOnly[host] {
+                collect(exact)
+            }
+            var suffix = Substring(host)
+            while !suffix.isEmpty {
+                if let list = domainSuffix[String(suffix)] {
+                    collect(list)
+                }
+                guard let dot = suffix.firstIndex(of: ".") else { break }
+                suffix = suffix[suffix.index(after: dot)...]
+            }
+            return matched
+        }
+    }
+
+    private struct CookieBox: @unchecked Sendable {
+        let cookies: [HTTPCookie]
+    }
+
+    @MainActor
+    private final class CookieStoreCache: NSObject, WKHTTPCookieStoreObserver {
+        private static let ttl: Duration = .seconds(5)
+        weak var store: WKWebsiteDataStore?
+        private var generation: UInt64 = 0
+        private var cached: CookieSnapshot?
+        private var inFlight: (generation: UInt64, task: Task<CookieSnapshot, Never>)?
+        var fetchCount = 0
+        var hitCount = 0
+
+        init(store: WKWebsiteDataStore) {
+            self.store = store
+            super.init()
+            store.httpCookieStore.add(self)
+        }
+
+        nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self.invalidate() }
+            } else {
+                Task { @MainActor [weak self] in self?.invalidate() }
+            }
+        }
+
+        func invalidate() {
+            generation &+= 1
+            cached = nil
+            inFlight = nil
+        }
+
+        func snapshot(for store: WKWebsiteDataStore) async -> CookieSnapshot {
+            if let cached, ContinuousClock.now - cached.builtAt < Self.ttl {
+                hitCount += 1
+                return cached
+            }
+            if let flight = inFlight, flight.generation == generation {
+                hitCount += 1
+                return await flight.task.value
+            }
+            let startGen = generation
+            fetchCount += 1
+            let jar = store.httpCookieStore
+            let task = Task<CookieSnapshot, Never> { @MainActor in
+                let all = await jar.allCookies()
+                if all.count >= 256 {
+                    let box = CookieBox(cookies: all)
+                    return await Task.detached(priority: .userInitiated) {
+                        CookieSnapshot.build(box.cookies)
+                    }.value
+                }
+                return CookieSnapshot.build(all)
+            }
+            inFlight = (startGen, task)
+            let built = await task.value
+            if generation == startGen {
+                cached = built
+                if inFlight?.generation == startGen {
+                    inFlight = nil
+                }
+            }
+            return built
+        }
+    }
+
+    private static var cookieCaches: [ObjectIdentifier: CookieStoreCache] = [:]
+
+    private static func cookieCache(for store: WKWebsiteDataStore) -> CookieStoreCache {
+        if cookieCaches.count > 16 {
+            cookieCaches = cookieCaches.filter { $0.value.store != nil }
+        }
+        let id = ObjectIdentifier(store)
+        if let existing = cookieCaches[id], existing.store === store {
+            return existing
+        }
+        let created = CookieStoreCache(store: store)
+        cookieCaches[id] = created
+        return created
+    }
+
+    static func invalidateCookieCache(for store: WKWebsiteDataStore) {
+        cookieCaches[ObjectIdentifier(store)]?.invalidate()
+    }
+
+    static func cookieCacheStats(for store: WKWebsiteDataStore) -> (fetches: Int, hits: Int) {
+        guard let cache = cookieCaches[ObjectIdentifier(store)], cache.store === store else { return (0, 0) }
+        return (cache.fetchCount, cache.hitCount)
+    }
+
     static func cookies(for url: URL, in store: WKWebsiteDataStore) async -> [HTTPCookie] {
         guard let host = url.host?.lowercased(), !host.isEmpty else { return [] }
         let isHTTPS = url.scheme?.lowercased() == "https"
         let path = rawPath(url)
         let now = Date()
-        return await store.httpCookieStore.allCookies().filter { cookie in
-            guard domainMatches(host, cookie.domain) else { return false }
-            if let expires = cookie.expiresDate, expires <= now { return false }
-            if cookie.isSecure && !isHTTPS { return false }
-            guard pathMatches(path, cookie.path) else { return false }
-            return !partitioned(cookie)
-        }
+        let snapshot = await cookieCache(for: store).snapshot(for: store)
+        return snapshot.matching(host: host, path: path, isHTTPS: isHTTPS, now: now)
     }
 
-    /// What a response from a granted address sets, into the store; each
-    /// cookie, and each removal, only as `accepts` allows.
     static func keep(_ response: HTTPURLResponse, in store: WKWebsiteDataStore, for context: WKWebExtensionContext?) async {
         guard let url = response.url, let context, granted(url, to: context),
               let header = response.value(forHTTPHeaderField: "Set-Cookie") else { return }
         let sets = setCookies(header, for: url)
         guard !sets.isEmpty else { return }
-        let jar = store.httpCookieStore
-        let all = await jar.allCookies()
-        let wantedNames = Set(sets.map(\.cookie.name))
-        var byName: [String: [HTTPCookie]] = [:]
-        for existing in all where wantedNames.contains(existing.name) && !partitioned(existing) {
-            byName[existing.name, default: []].append(existing)
-        }
-        let isSuffix = Passkeys.publicSuffix.map { test in { (name: String) in test(name as CFString) } }
         let now = Date()
+        let secureResponse = url.scheme?.lowercased() == "https"
+        let needsExisting = !secureResponse || sets.contains { ($0.cookie.expiresDate ?? .distantFuture) <= now }
+        let cache = cookieCache(for: store)
+        let byName: [String: [HTTPCookie]] = needsExisting ? (await cache.snapshot(for: store)).byName : [:]
+        let isSuffix = Passkeys.publicSuffix.map { test in { (name: String) in test(name as CFString) } }
+
+        enum CookieOp {
+            case delete(HTTPCookie)
+            case set(HTTPCookie)
+        }
+        var ops: [(key: String, op: CookieOp)] = []
+        var seenKeys: Set<String> = []
+        var hasDuplicateKey = false
         for set in sets {
             let cookie = set.cookie
             let named = byName[cookie.name] ?? []
@@ -424,14 +554,46 @@ enum ExtensionFetch {
                 note(["refused": cookie.name, "from": url.host ?? ""])
                 continue
             }
+            let targetDomain = cookie.domain.lowercased()
+            let opKey = "\(cookie.name)\u{0}\(targetDomain)\u{0}\(cookie.path)"
+            if !seenKeys.insert(opKey).inserted { hasDuplicateKey = true }
             if let expires = cookie.expiresDate, expires <= now {
-                for old in named where old.domain.lowercased() == cookie.domain.lowercased() && old.path == cookie.path {
-                    await jar.deleteCookie(old)
+                for old in named where old.domain.lowercased() == targetDomain && old.path == cookie.path {
+                    ops.append((opKey, .delete(old)))
                 }
             } else {
-                await jar.setCookie(cookie)
+                ops.append((opKey, .set(cookie)))
             }
         }
+        guard !ops.isEmpty else { return }
+        let jar = store.httpCookieStore
+        if ops.count == 1 {
+            switch ops[0].op {
+            case .delete(let old): await jar.deleteCookie(old)
+            case .set(let cookie): await jar.setCookie(cookie)
+            }
+        } else if hasDuplicateKey {
+            for entry in ops {
+                switch entry.op {
+                case .delete(let old): await jar.deleteCookie(old)
+                case .set(let cookie): await jar.setCookie(cookie)
+                }
+            }
+        } else {
+            await withTaskGroup(of: Void.self) { group in
+                for entry in ops {
+                    switch entry.op {
+                    case .delete(let old):
+                        let box = CookieBox(cookies: [old])
+                        group.addTask { @MainActor in await jar.deleteCookie(box.cookies[0]) }
+                    case .set(let cookie):
+                        let box = CookieBox(cookies: [cookie])
+                        group.addTask { @MainActor in await jar.setCookie(box.cookies[0]) }
+                    }
+                }
+            }
+        }
+        cache.invalidate()
     }
 
     // MARK: - its own header rules
@@ -753,7 +915,7 @@ enum ExtensionFetch {
         var count: Int { lock.lock(); defer { lock.unlock() }; return waiting }
     }
     nonisolated(unsafe) private static var lanes: [String: Lane] = [:]
-    private static let lanesLock = NSLock()
+    nonisolated private static let lanesLock = NSLock()
     nonisolated private static func lane(_ id: String) -> Lane {
         lanesLock.lock(); defer { lanesLock.unlock() }
         if let lane = lanes[id] { return lane }
@@ -764,20 +926,423 @@ enum ExtensionFetch {
     /// Test runs: how many of an extension's matchings are queued or running.
     nonisolated static func waiting(for id: String) -> Int { lane(id).count }
 
+    private final class WorkItemBox: @unchecked Sendable {
+        let item: DispatchWorkItem
+        init(_ item: DispatchWorkItem) { self.item = item }
+    }
+
     nonisolated static func within<T: Sendable>(_ seconds: TimeInterval, lane id: String,
                                                 _ work: @escaping @Sendable () -> T) async -> T? {
         let lane = lane(id)
         guard lane.enter() else { return nil }
         return await withCheckedContinuation { (finished: CheckedContinuation<T?, Never>) in
             let once = Once()
+            let timeoutBox = WorkItemBox(DispatchWorkItem {
+                if once.first() { finished.resume(returning: nil) }
+            })
             lane.queue.async {
                 let value = work()
                 lane.leave()
+                timeoutBox.item.cancel()
                 if once.first() { finished.resume(returning: value) }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
-                if once.first() { finished.resume(returning: nil) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: timeoutBox.item)
+        }
+    }
+
+    private nonisolated static let asciiSeparatorTable: [Bool] = {
+        var table = [Bool](repeating: true, count: 256)
+        for byte in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.%".utf8 {
+            table[Int(byte)] = false
+        }
+        return table
+    }()
+
+    struct CompiledURLFilter: Sendable {
+        let raw: String
+        let caseSensitive: Bool
+        let domainAnchor: Bool
+        let startAnchor: Bool
+        let endAnchor: Bool
+        let isASCII: Bool
+        let asciiPattern: [UInt8]
+        let scalarPattern: [Unicode.Scalar]
+        let hasWildcard: Bool
+        let hasSeparator: Bool
+
+        nonisolated init(_ raw: String, caseSensitive: Bool) {
+            self.raw = raw
+            self.caseSensitive = caseSensitive
+            let normalized = caseSensitive ? raw : raw.lowercased()
+            var scalars = Array(normalized.unicodeScalars)
+            var dAnchor = false
+            var sAnchor = false
+            var eAnchor = false
+            if scalars.count >= 2, scalars[0] == "|", scalars[1] == "|" {
+                dAnchor = true
+                scalars.removeFirst(2)
+            } else if scalars.first == "|" {
+                sAnchor = true
+                scalars.removeFirst()
             }
+            if scalars.last == "|" {
+                eAnchor = true
+                scalars.removeLast()
+            }
+            self.domainAnchor = dAnchor
+            self.startAnchor = sAnchor
+            self.endAnchor = eAnchor
+            let ascii = scalars.allSatisfy { $0.value < 128 }
+            self.isASCII = ascii
+            self.asciiPattern = ascii ? scalars.map { UInt8($0.value) } : []
+            self.scalarPattern = scalars
+            self.hasWildcard = scalars.contains("*")
+            self.hasSeparator = scalars.contains("^")
+        }
+
+        nonisolated func matches(_ address: String, lowercasedASCII: [UInt8]?, rawASCII: [UInt8]?, deadline: Date) -> Bool? {
+            guard raw.utf8.count <= 4096, address.utf8.count <= 8192, !ExtensionFetch.tooSlow("url:" + raw) else { return false }
+            let started = Date()
+            let found: Bool?
+            if isASCII, let textBytes = caseSensitive ? rawASCII : lowercasedASCII {
+                found = matchASCII(textBytes, deadline: deadline)
+            } else {
+                found = ExtensionFetch.urlFilterMatches(raw, address, caseSensitive: caseSensitive, deadline: deadline)
+            }
+            if Date().timeIntervalSince(started) > 0.02 { ExtensionFetch.markTooSlow("url:" + raw) }
+            return found
+        }
+
+        nonisolated private func matchASCII(_ text: [UInt8], deadline: Date) -> Bool? {
+            if !hasWildcard && !hasSeparator {
+                return matchLiteralASCII(text)
+            }
+            let starts = asciiStarts(in: text)
+            if starts.isEmpty { return false }
+            for start in starts {
+                guard let matched = wildcardASCII(asciiPattern, text, textStart: start < 0 ? 0 : start,
+                                                  leadingStar: start < 0, toEnd: endAnchor, deadline: deadline)
+                else { return nil }
+                if matched { return true }
+            }
+            return false
+        }
+
+        nonisolated private func matchLiteralASCII(_ text: [UInt8]) -> Bool {
+            let pLen = asciiPattern.count
+            let tLen = text.count
+            if pLen == 0 {
+                if startAnchor && endAnchor { return tLen == 0 }
+                return true
+            }
+            if startAnchor {
+                if endAnchor { return tLen == pLen && text == asciiPattern }
+                guard tLen >= pLen else { return false }
+                for i in 0..<pLen where text[i] != asciiPattern[i] { return false }
+                return true
+            }
+            if domainAnchor {
+                let starts = asciiStarts(in: text)
+                for start in starts {
+                    if endAnchor {
+                        guard tLen - start == pLen else { continue }
+                    } else {
+                        guard tLen - start >= pLen else { continue }
+                    }
+                    var ok = true
+                    for i in 0..<pLen where text[start + i] != asciiPattern[i] { ok = false; break }
+                    if ok { return true }
+                }
+                return false
+            }
+            if endAnchor {
+                guard tLen >= pLen else { return false }
+                let offset = tLen - pLen
+                for i in 0..<pLen where text[offset + i] != asciiPattern[i] { return false }
+                return true
+            }
+            guard tLen >= pLen else { return false }
+            let firstByte = asciiPattern[0]
+            let limit = tLen - pLen
+            var pos = 0
+            while pos <= limit {
+                if text[pos] == firstByte {
+                    var ok = true
+                    for i in 1..<pLen where text[pos + i] != asciiPattern[i] { ok = false; break }
+                    if ok { return true }
+                }
+                pos += 1
+            }
+            return false
+        }
+
+        nonisolated private func asciiStarts(in text: [UInt8]) -> [Int] {
+            if domainAnchor {
+                var colon: Int?
+                let limit = max(text.count - 2, 0)
+                var idx = 0
+                while idx < limit {
+                    if text[idx] == 58, text[idx + 1] == 47, text[idx + 2] == 47 {
+                        colon = idx
+                        break
+                    }
+                    idx += 1
+                }
+                guard let colon else { return [] }
+                let hostStart = colon + 3
+                var hostEnd = hostStart
+                while hostEnd < text.count {
+                    let b = text[hostEnd]
+                    if b == 47 || b == 63 || b == 35 { break }
+                    hostEnd += 1
+                }
+                var starts = [hostStart]
+                for k in hostStart..<hostEnd where text[k] == 46 {
+                    starts.append(k + 1)
+                }
+                return starts
+            } else if startAnchor {
+                return [0]
+            } else {
+                return [-1]
+            }
+        }
+
+        nonisolated private func wildcardASCII(_ p: [UInt8], _ t: [UInt8], textStart: Int, leadingStar: Bool,
+                                               toEnd: Bool, deadline: Date) -> Bool? {
+            var i = 0, j = textStart, star = leadingStar ? -1 : Int.min, mark = textStart, steps = 0
+            let sep = ExtensionFetch.asciiSeparatorTable
+            while j < t.count {
+                steps += 1
+                if steps & 0xFFF == 0, Date() >= deadline { return nil }
+                if i < p.count, p[i] == 42 { star = i; mark = j; i += 1; continue }
+                if i < p.count, p[i] == 94 ? sep[Int(t[j])] : p[i] == t[j] { i += 1; j += 1; continue }
+                if !toEnd, i == p.count { return true }
+                if star >= -1 { i = star + 1; mark += 1; j = mark; continue }
+                return false
+            }
+            while i < p.count, p[i] == 42 || p[i] == 94 { i += 1 }
+            return i == p.count
+        }
+    }
+
+    struct CompiledHeaderOp: Sendable {
+        let name: String
+        let lowerName: String
+        let operation: String
+        let value: String?
+        let isLocalProtected: Bool
+    }
+
+    struct CompiledRule: Sendable {
+        let id: Int
+        let priority: Int
+        let isAllow: Bool
+        let requestMethods: Set<String>?
+        let excludedRequestMethods: Set<String>?
+        let requestDomains: [String]?
+        let excludedRequestDomains: [String]?
+        let urlFilter: CompiledURLFilter?
+        let regexSource: String?
+        let regex: NSRegularExpression?
+        let needsSlowLane: Bool
+        let headers: [CompiledHeaderOp]
+    }
+
+    struct CompiledHeaderRules: Sendable {
+        nonisolated static let empty = CompiledHeaderRules(rules: [], byDomain: [:], global: [])
+
+        let rules: [CompiledRule]
+        let byDomain: [String: [Int]]
+        let global: [Int]
+
+        nonisolated var isEmpty: Bool { rules.isEmpty }
+
+        nonisolated static func compile(_ rawRules: [[String: Any]]) -> CompiledHeaderRules {
+            var compiledList: [CompiledRule] = []
+            compiledList.reserveCapacity(rawRules.count)
+            for rule in rawRules {
+                guard let action = rule["action"] as? [String: Any],
+                      let type = action["type"] as? String,
+                      type == "modifyHeaders" || type == "allow"
+                else { continue }
+                let c = rule["condition"] as? [String: Any] ?? [:]
+                if c["domainType"] != nil || c["initiatorDomains"] != nil || c["domains"] != nil { continue }
+                let strings = { (key: String) in (c[key] as? [Any])?.compactMap { ($0 as? String)?.lowercased() } }
+                let ints = { (key: String) in (c[key] as? [Any])?.compactMap { $0 as? Int } }
+                if let types = strings("resourceTypes"), !types.contains("xmlhttprequest") { continue }
+                if let types = strings("excludedResourceTypes"), types.contains("xmlhttprequest") { continue }
+                if let tabs = ints("tabIds"), !tabs.contains(-1) { continue }
+                if let tabs = ints("excludedTabIds"), tabs.contains(-1) { continue }
+
+                let sensitive = c["isUrlFilterCaseSensitive"] as? Bool ?? false
+                var compiledFilter: CompiledURLFilter?
+                if let filter = c["urlFilter"] as? String {
+                    guard filter.utf8.count <= 4096 else { continue }
+                    compiledFilter = CompiledURLFilter(filter, caseSensitive: sensitive)
+                }
+                var regexSource: String?
+                var compiledRegex: NSRegularExpression?
+                if let source = c["regexFilter"] as? String {
+                    guard let regex = ExtensionFetch.compiled(source, caseSensitive: sensitive) else { continue }
+                    regexSource = source
+                    compiledRegex = regex
+                }
+
+                let isAllow = type == "allow"
+                var headerOps: [CompiledHeaderOp] = []
+                if !isAllow {
+                    for entry in (action["requestHeaders"] as? [[String: Any]]) ?? [] {
+                        guard let name = entry["header"] as? String, ExtensionFetch.ruleMayChange(name),
+                              let operation = entry["operation"] as? String,
+                              operation == "set" || operation == "remove" || operation == "append"
+                        else { continue }
+                        let value = entry["value"] as? String
+                        if operation != "remove" {
+                            guard let value, !ExtensionFetch.breaksLine(value) else { continue }
+                        }
+                        let lower = name.lowercased()
+                        let protected = lower == "origin" || lower.hasPrefix("sec-")
+                        headerOps.append(CompiledHeaderOp(name: name, lowerName: lower, operation: operation,
+                                                          value: value, isLocalProtected: protected))
+                    }
+                    if headerOps.isEmpty { continue }
+                }
+
+                let reqMethods = strings("requestMethods").map(Set.init)
+                let excMethods = strings("excludedRequestMethods").map(Set.init)
+                let reqDomains = strings("requestDomains")
+                if let reqDomains, reqDomains.isEmpty { continue }
+                let excDomains = strings("excludedRequestDomains")
+                let needsSlow = compiledRegex != nil || (compiledFilter?.hasWildcard == true)
+
+                compiledList.append(CompiledRule(
+                    id: (rule["id"] as? Int) ?? 0,
+                    priority: (rule["priority"] as? Int) ?? 1,
+                    isAllow: isAllow,
+                    requestMethods: reqMethods,
+                    excludedRequestMethods: excMethods,
+                    requestDomains: reqDomains,
+                    excludedRequestDomains: excDomains,
+                    urlFilter: compiledFilter,
+                    regexSource: regexSource,
+                    regex: compiledRegex,
+                    needsSlowLane: needsSlow,
+                    headers: headerOps
+                ))
+            }
+
+            compiledList.sort {
+                if $0.priority != $1.priority { return $0.priority > $1.priority }
+                if $0.isAllow != $1.isAllow { return $0.isAllow }
+                return $0.id < $1.id
+            }
+
+            var byDomain: [String: [Int]] = [:]
+            var global: [Int] = []
+            for (index, rule) in compiledList.enumerated() {
+                if let domains = rule.requestDomains {
+                    for domain in domains {
+                        byDomain[domain, default: []].append(index)
+                    }
+                } else {
+                    global.append(index)
+                }
+            }
+            return CompiledHeaderRules(rules: compiledList, byDomain: byDomain, global: global)
+        }
+
+        nonisolated func candidatePlan(forHost host: String) -> (indices: [Int], needsSlowLane: Bool) {
+            var indices = global
+            var suffix = Substring(host)
+            var matchedDomain = false
+            while !suffix.isEmpty {
+                if let bucket = byDomain[String(suffix)] {
+                    matchedDomain = true
+                    indices.append(contentsOf: bucket)
+                }
+                guard let dot = suffix.firstIndex(of: ".") else { break }
+                suffix = suffix[suffix.index(after: dot)...]
+            }
+            if matchedDomain {
+                indices.sort()
+                if indices.count > 1 {
+                    var write = 1
+                    for read in 1..<indices.count where indices[read] != indices[write - 1] {
+                        indices[write] = indices[read]
+                        write += 1
+                    }
+                    indices.removeSubrange(write..<indices.count)
+                }
+            }
+            var slow = false
+            for idx in indices where rules[idx].needsSlowLane {
+                slow = true
+                break
+            }
+            return (indices, slow)
+        }
+
+        nonisolated func evaluate(url: URL, method: String, indices: [Int]? = nil, deadline: Date = .distantFuture) -> [HeaderChange]? {
+            guard let host = url.host?.lowercased(), !host.isEmpty else { return [] }
+            let candidateIndices = indices ?? candidatePlan(forHost: host).indices
+            guard !candidateIndices.isEmpty else { return [] }
+
+            let lowerMethod = method.lowercased()
+            let address = url.absoluteString
+            var rawASCII: [UInt8]?
+            var lowerASCII: [UInt8]?
+            var computedASCII = false
+            func ensureASCII() {
+                if computedASCII { return }
+                computedASCII = true
+                let utf8 = Array(address.utf8)
+                if utf8.allSatisfy({ $0 < 128 }) {
+                    rawASCII = utf8
+                    lowerASCII = utf8.map { ($0 >= 65 && $0 <= 90) ? ($0 + 32) : $0 }
+                }
+            }
+
+            let local = ExtensionFetch.loopback(url)
+            var first: [String: String] = [:]
+            var changes: [HeaderChange] = []
+
+            for idx in candidateIndices {
+                guard Date() < deadline else { return nil }
+                let rule = rules[idx]
+                if let methods = rule.requestMethods, !methods.contains(lowerMethod) { continue }
+                if let excluded = rule.excludedRequestMethods, excluded.contains(lowerMethod) { continue }
+                if let excludedDomains = rule.excludedRequestDomains,
+                   excludedDomains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) { continue }
+                if let filter = rule.urlFilter {
+                    if filter.isASCII { ensureASCII() }
+                    guard let matched = filter.matches(address, lowercasedASCII: lowerASCII, rawASCII: rawASCII, deadline: deadline) else {
+                        return nil
+                    }
+                    guard matched else { continue }
+                }
+                if let regex = rule.regex, let source = rule.regexSource {
+                    guard address.utf16.count <= 2048, !ExtensionFetch.tooSlow(source) else { continue }
+                    let started = Date()
+                    guard let matched = ExtensionFetch.regexMatches(regex, address, deadline: deadline) else {
+                        if Date().timeIntervalSince(started) > 0.02 { ExtensionFetch.markTooSlow(source) }
+                        return nil
+                    }
+                    if Date().timeIntervalSince(started) > 0.02 { ExtensionFetch.markTooSlow(source) }
+                    guard matched else { continue }
+                }
+                if rule.isAllow {
+                    break
+                }
+                for op in rule.headers {
+                    if local && op.isLocalProtected { continue }
+                    if let decided = first[op.lowerName], decided != "append" || op.operation != "append" { continue }
+                    if first[op.lowerName] == nil { first[op.lowerName] = op.operation }
+                    changes.append(HeaderChange(name: op.name, operation: op.operation, value: op.value))
+                }
+            }
+            guard Date() < deadline else { return nil }
+            return changes
         }
     }
 
@@ -842,25 +1407,269 @@ enum ExtensionFetch {
         return request
     }
 
+    nonisolated static func splitCompleteUTF8Prefix(_ data: Data) -> Int {
+        let count = data.count
+        guard count > 0 else { return 0 }
+        return data.withUnsafeBytes { raw in
+            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return count }
+            let last = bytes[count - 1]
+            if (last & 0x80) == 0 { return count }
+            var cont = 0
+            while cont < 3 && (count - 1 - cont) >= 0 && (bytes[count - 1 - cont] & 0xC0) == 0x80 {
+                cont += 1
+            }
+            let leadIdx = count - 1 - cont
+            guard leadIdx >= 0 else { return count }
+            let lead = bytes[leadIdx]
+            let expected: Int
+            if lead >= 0xC2 && lead <= 0xDF { expected = 2 }
+            else if lead >= 0xE0 && lead <= 0xEF { expected = 3 }
+            else if lead >= 0xF0 && lead <= 0xF4 { expected = 4 }
+            else { return count }
+            let actual = cont + 1
+            if actual < expected {
+                return leadIdx
+            }
+            return count
+        }
+    }
+
+    nonisolated static func isLikelyBinary(mimeType: String?) -> Bool {
+        guard let mime = mimeType?.lowercased() else { return false }
+        if mime.hasPrefix("image/") || mime.hasPrefix("audio/") || mime.hasPrefix("video/") || mime.hasPrefix("font/") {
+            return true
+        }
+        return mime == "application/octet-stream" || mime == "application/wasm"
+            || mime == "application/zip" || mime == "application/gzip" || mime == "application/pdf"
+    }
+
+    fileprivate struct StreamPayload: Sendable {
+        let text: String?
+        let base64: String?
+        let isEnd: Bool
+    }
+
+    fileprivate final class StreamBuffer: @unchecked Sendable {
+        private static let flushChunkSize = 256 * 1024
+        private static let highWaterBytes = 2 * 1024 * 1024
+        private static let lowWaterBytes = 512 * 1024
+
+        private let lock = NSLock()
+        private var headSent = false
+        private var inFlight = false
+        private var suspended = false
+        private var completed = false
+        private var closed = false
+        private var preferBinary = false
+        private var pending = Data()
+        private weak var dataTask: URLSessionDataTask?
+        private weak var owner: FetchTask?
+
+        nonisolated init(owner: FetchTask) {
+            self.owner = owner
+        }
+
+        nonisolated func markHeadSent(task: URLSessionDataTask, preferBinary: Bool) {
+            var slice: (Data, Bool, Bool)?
+            var sendEndOnly = false
+            lock.lock()
+            guard !closed else { lock.unlock(); return }
+            self.dataTask = task
+            self.headSent = true
+            self.preferBinary = preferBinary
+            if !inFlight {
+                if !pending.isEmpty {
+                    inFlight = true
+                    slice = popChunkLocked()
+                } else if completed {
+                    closed = true
+                    sendEndOnly = true
+                }
+            }
+            lock.unlock()
+
+            if let slice {
+                dispatchPayload(encodeSlice(slice.0, isFinal: slice.1, binaryHint: slice.2))
+            } else if sendEndOnly {
+                dispatchEndOnly()
+            }
+        }
+
+        nonisolated func append(_ data: Data, task: URLSessionDataTask) {
+            var shouldSuspend = false
+            var slice: (Data, Bool, Bool)?
+            lock.lock()
+            guard !closed else { lock.unlock(); return }
+            if dataTask == nil { dataTask = task }
+            pending.append(data)
+            if !suspended && pending.count >= Self.highWaterBytes {
+                suspended = true
+                shouldSuspend = true
+            }
+            if !inFlight && headSent {
+                inFlight = true
+                slice = popChunkLocked()
+            }
+            lock.unlock()
+
+            if shouldSuspend {
+                task.suspend()
+            }
+            if let slice {
+                dispatchPayload(encodeSlice(slice.0, isFinal: slice.1, binaryHint: slice.2))
+            }
+        }
+
+        nonisolated func complete(error: Error?) {
+            var slice: (Data, Bool, Bool)?
+            var sendEndOnly = false
+            var sendError = false
+            lock.lock()
+            guard !closed else { lock.unlock(); return }
+            if error != nil {
+                closed = true
+                pending.removeAll()
+                dataTask = nil
+                sendError = true
+            } else {
+                completed = true
+                if !inFlight && headSent {
+                    if !pending.isEmpty {
+                        inFlight = true
+                        slice = popChunkLocked()
+                    } else {
+                        closed = true
+                        sendEndOnly = true
+                    }
+                }
+            }
+            lock.unlock()
+
+            if sendError {
+                dispatchError()
+            } else if let slice {
+                dispatchPayload(encodeSlice(slice.0, isFinal: slice.1, binaryHint: slice.2))
+            } else if sendEndOnly {
+                dispatchEndOnly()
+            }
+        }
+
+        nonisolated func onSendComplete() {
+            var taskToResume: URLSessionDataTask?
+            var slice: (Data, Bool, Bool)?
+            var sendEndOnly = false
+            lock.lock()
+            guard !closed else { lock.unlock(); return }
+            if suspended && pending.count <= Self.lowWaterBytes {
+                suspended = false
+                taskToResume = dataTask
+            }
+            if !pending.isEmpty {
+                slice = popChunkLocked()
+            } else if completed {
+                inFlight = false
+                closed = true
+                sendEndOnly = true
+            } else {
+                inFlight = false
+            }
+            lock.unlock()
+
+            taskToResume?.resume()
+            if let slice {
+                dispatchPayload(encodeSlice(slice.0, isFinal: slice.1, binaryHint: slice.2))
+            } else if sendEndOnly {
+                dispatchEndOnly()
+            }
+        }
+
+        nonisolated func stop() {
+            lock.lock()
+            closed = true
+            pending.removeAll()
+            dataTask = nil
+            lock.unlock()
+        }
+
+        nonisolated private func popChunkLocked() -> (Data, Bool, Bool) {
+            let available = pending.count
+            var take = min(available, Self.flushChunkSize)
+            let binaryHint = preferBinary
+            let willComplete = completed && take == available
+            if !willComplete && !binaryHint {
+                let candidate = pending.prefix(take)
+                let prefixLen = ExtensionFetch.splitCompleteUTF8Prefix(candidate)
+                if prefixLen > 0 && prefixLen < take {
+                    take = prefixLen
+                }
+            }
+            let chunk: Data
+            if take == available {
+                chunk = pending
+                pending = Data()
+            } else {
+                chunk = Data(pending.prefix(take))
+                pending.removeFirst(take)
+            }
+            let isFinal = completed && pending.isEmpty
+            if isFinal {
+                closed = true
+            }
+            return (chunk, isFinal, binaryHint)
+        }
+
+        nonisolated private func encodeSlice(_ chunk: Data, isFinal: Bool, binaryHint: Bool) -> StreamPayload {
+            if !binaryHint {
+                if let text = String(data: chunk, encoding: .utf8) {
+                    return StreamPayload(text: text, base64: nil, isEnd: isFinal)
+                }
+                lock.lock()
+                preferBinary = true
+                lock.unlock()
+            }
+            return StreamPayload(text: nil, base64: chunk.base64EncodedString(), isEnd: isFinal)
+        }
+
+        nonisolated private func dispatchPayload(_ payload: StreamPayload) {
+            guard let owner else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    owner.deliverPayload(payload)
+                }
+            }
+        }
+
+        nonisolated private func dispatchEndOnly() {
+            guard let owner else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    owner.deliverEndOnly()
+                }
+            }
+        }
+
+        nonisolated private func dispatchError() {
+            guard let owner else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    owner.deliverError()
+                }
+            }
+        }
+    }
+
     @MainActor
-    final class Exchange: NSObject {
+    final class PortSession: NSObject {
         private let port: WKWebExtension.MessagePort
         private weak var context: WKWebExtensionContext?
         private let origin: String
-        private var task: URLSessionDataTask?
-        private var store: WKWebsiteDataStore?
-        private var id: String?
-        private var mode = "follow"
-        private var headerRules: [[String: Any]] = []
-        /// What the shim asked to be told of the request as it goes out,
-        /// for the extension's own webRequest listeners: "sent", "headers",
-        /// or "extra", the Cookie header with them. Nil: nothing.
-        private var tell: String?
-        /// Sent from the extension's popup page, which says so (the shim).
-        private var popup = false
-        private var redirected = false
-        private var stopped = false
-        private var ended = false
+        private var rulesVersion = 0
+        private var compiledRules: CompiledHeaderRules = .empty
+        private var tasks: [String: FetchTask] = [:]
+        private var finishedIDs: [String] = []
+        private var finishedSet: Set<String> = []
+        private var legacyTask: FetchTask?
+        private var disconnected = false
         var onEnd: (() -> Void)?
 
         init(port: WKWebExtension.MessagePort, context: WKWebExtensionContext) {
@@ -872,27 +1681,156 @@ enum ExtensionFetch {
                 MainActor.assumeIsolated { self?.take(message) }
             }
             port.disconnectHandler = { [weak self] _ in
-                MainActor.assumeIsolated { self?.end(tellingPort: false) }
+                MainActor.assumeIsolated { self?.closeAll() }
             }
         }
 
         private func take(_ message: Any?) {
-            guard let message = message as? [String: Any] else { return }
-            // A worker's shim asks every port to an app whether it has
-            // arrived (see ExtensionNative).
+            guard !disconnected, let message = message as? [String: Any] else { return }
             if let word = message["__searchNative"] {
-                if (word as? String) == "here?" { post(["__searchNative": "here"]) }
+                if (word as? String) == "here?" { send(["__searchNative": "here"]) }
+                return
+            }
+            if message["ping"] != nil {
+                send(["ready": true])
+                return
+            }
+            if let version = message["syncRules"] as? Int {
+                if let context, ExtensionFetch.mayUseHeaderRules(context),
+                   let rawRules = message["rules"] as? [[String: Any]] {
+                    compiledRules = CompiledHeaderRules.compile(Array(rawRules.prefix(500)))
+                    rulesVersion = version
+                } else {
+                    compiledRules = .empty
+                    rulesVersion = version
+                }
+                send(["rulesSynced": version])
+                return
+            }
+            if let cancelID = message["cancel"] as? String {
+                tasks.removeValue(forKey: cancelID)?.cancel()
                 return
             }
             guard let asked = message["fetch"] as? String else { return }
-            // The shim says it again until it hears back: a repeat is only
-            // acknowledged, never sent twice.
-            post(["accepted": asked])
-            guard id == nil else { return }
-            id = asked
+            let multiplexed = message["mux"] as? Bool == true
+            if multiplexed {
+                send(["id": asked, "accepted": asked])
+                guard tasks[asked] == nil, !finishedSet.contains(asked) else { return }
+                let rules = resolveRules(for: message)
+                let task = FetchTask(id: asked, multiplexed: true, session: self, context: context, origin: origin, compiledRules: rules)
+                tasks[asked] = task
+                task.start(with: message)
+            } else {
+                send(["accepted": asked])
+                guard legacyTask == nil else { return }
+                let rules = resolveRules(for: message)
+                let task = FetchTask(id: asked, multiplexed: false, session: self, context: context, origin: origin, compiledRules: rules)
+                legacyTask = task
+                task.start(with: message)
+            }
+        }
+
+        private func resolveRules(for message: [String: Any]) -> CompiledHeaderRules {
+            guard let context, ExtensionFetch.mayUseHeaderRules(context) else { return .empty }
+            if let rawRules = message["headerRules"] as? [[String: Any]] {
+                let compiled = CompiledHeaderRules.compile(Array(rawRules.prefix(500)))
+                if let version = message["rulesVersion"] as? Int, version > 0 {
+                    compiledRules = compiled
+                    rulesVersion = version
+                }
+                return compiled
+            }
+            if let version = message["rulesVersion"] as? Int {
+                if version == 0 { return .empty }
+                if version == rulesVersion { return compiledRules }
+            }
+            return compiledRules
+        }
+
+        fileprivate func send(_ message: [String: Any], completion: (@Sendable () -> Void)? = nil) {
+            guard !disconnected, !port.isDisconnected else {
+                if let completion { completion() }
+                return
+            }
+            if let completion {
+                port.sendMessage(message) { _ in
+                    completion()
+                }
+            } else {
+                port.sendMessage(message, completionHandler: nil)
+            }
+        }
+
+        fileprivate var isPortDisconnected: Bool {
+            disconnected || port.isDisconnected
+        }
+
+        fileprivate func taskFinished(_ task: FetchTask) {
+            if task.multiplexed {
+                tasks.removeValue(forKey: task.id)
+                if finishedSet.insert(task.id).inserted {
+                    finishedIDs.append(task.id)
+                    if finishedIDs.count > 128 {
+                        let evicted = finishedIDs.removeFirst()
+                        finishedSet.remove(evicted)
+                    }
+                }
+            } else {
+                if legacyTask === task {
+                    legacyTask = nil
+                }
+                closeAll()
+            }
+        }
+
+        private func closeAll() {
+            guard !disconnected else { return }
+            disconnected = true
+            let activeTasks = Array(tasks.values)
+            tasks.removeAll()
+            for task in activeTasks {
+                task.cancel()
+            }
+            legacyTask?.cancel()
+            legacyTask = nil
+            onEnd?()
+        }
+    }
+
+    @MainActor
+    final class FetchTask: NSObject {
+        let id: String
+        let multiplexed: Bool
+        private weak var session: PortSession?
+        private weak var context: WKWebExtensionContext?
+        private let origin: String
+        private let compiledRules: CompiledHeaderRules
+        private var task: URLSessionDataTask?
+        private var store: WKWebsiteDataStore?
+        private var mode = "follow"
+        private var tell: String?
+        private var popup = false
+        private var redirected = false
+        private var stopped = false
+        private var ended = false
+        nonisolated(unsafe) fileprivate var streamBuffer: StreamBuffer!
+
+        init(id: String, multiplexed: Bool, session: PortSession, context: WKWebExtensionContext?,
+             origin: String, compiledRules: CompiledHeaderRules) {
+            self.id = id
+            self.multiplexed = multiplexed
+            self.session = session
+            self.context = context
+            self.origin = origin
+            self.compiledRules = compiledRules
+            super.init()
+            self.streamBuffer = StreamBuffer(owner: self)
+        }
+
+        func start(with message: [String: Any]) {
             mode = message["redirect"] as? String ?? "follow"
             let method = message["method"] as? String ?? "GET"
-            guard allowed(method: method) else { return fail() }
+            guard ExtensionFetch.allowed(method: method) else { return fail() }
             guard ExtensionFetch.on, let context,
                   let address = message["url"] as? String, let url = URL(string: address),
                   ExtensionFetch.granted(url, to: context),
@@ -901,9 +1839,6 @@ enum ExtensionFetch {
                 ExtensionFetch.note(["pass": message["url"] as? String ?? "", "extension": context?.uniqueIdentifier ?? ""])
                 return pass()
             }
-            // An app on this Mac is reached without a store: a worker's fetch
-            // there comes here for CORS (see the shim), not for cookies, and
-            // then goes with none when it isn't known whose to send.
             popup = message["popup"] as? Bool == true
             let store = ExtensionFetch.store(for: context, popup: popup)
             guard store != nil || ExtensionFetch.loopback(url) else {
@@ -913,44 +1848,58 @@ enum ExtensionFetch {
             self.store = message["credentials"] as? String == "omit" ? nil : store
             var request = URLRequest(url: url)
             request.httpMethod = method
-            for pair in message["headers"] as? [[String]] ?? [] where pair.count == 2 && sendable(pair[0])
+            for pair in message["headers"] as? [[String]] ?? [] where pair.count == 2 && ExtensionFetch.sendable(pair[0])
                 && !ExtensionFetch.breaksLine(pair[1]) {
                 request.addValue(pair[1], forHTTPHeaderField: pair[0])
             }
             request.setValue(origin, forHTTPHeaderField: "Origin")
             if let agent = message["userAgent"] as? String { request.setValue(agent, forHTTPHeaderField: "User-Agent") }
-            if let body = message["body"] as? String { request.httpBody = Data(base64Encoded: body) }
-            if ExtensionFetch.mayUseHeaderRules(context), let rules = message["headerRules"] as? [[String: Any]] {
-                headerRules = Array(rules.prefix(500))
-            }
+            let bodyText = message["bodyText"] as? String
+            let bodyBase64 = bodyText == nil ? (message["body"] as? String) : nil
             if context.hasPermission(.webRequest), let tell = message["tell"] as? String, ["sent", "headers", "extra"].contains(tell) {
                 self.tell = tell
             }
             let unsigned = request
             Task { @MainActor in
                 var request = unsigned
+                if let bodyText {
+                    if bodyText.utf8.count > 64 * 1024 {
+                        request.httpBody = await Task.detached(priority: .userInitiated) { Data(bodyText.utf8) }.value
+                    } else {
+                        request.httpBody = Data(bodyText.utf8)
+                    }
+                } else if let bodyBase64 {
+                    request.httpBody = await Task.detached(priority: .userInitiated) { Data(base64Encoded: bodyBase64) }.value
+                }
+                guard !self.ended else { return }
                 await self.applyHeaderRules(to: &request)
                 await self.sign(&request)
                 guard !self.ended else { return }
                 self.tellSent(request)
-                let session = ExtensionFetch.sharedSession()
-                let task = session.dataTask(with: request)
-                self.task = task
-                ExtensionFetch.router.register(self, for: task)
-                task.resume()
+                let urlSession = ExtensionFetch.sharedSession()
+                let dataTask = urlSession.dataTask(with: request)
+                self.task = dataTask
+                ExtensionFetch.router.register(self, for: dataTask)
+                dataTask.resume()
             }
         }
 
-        /// The extension's header rules that match, worked out off the main
-        /// actor and given a deadline; past it, none are applied.
         private func applyHeaderRules(to request: inout URLRequest) async {
-            guard !headerRules.isEmpty, let url = request.url else { return }
-            nonisolated(unsafe) let rules = headerRules
+            guard !compiledRules.isEmpty, let url = request.url, let host = url.host?.lowercased(), !host.isEmpty else { return }
+            let plan = compiledRules.candidatePlan(forHost: host)
+            guard !plan.indices.isEmpty else { return }
             let method = request.httpMethod ?? "GET"
-            let deadline = Date().addingTimeInterval(0.05)
-            let changes = await ExtensionFetch.within(0.1, lane: context?.uniqueIdentifier ?? "") {
-                ExtensionFetch.headerChanges(rules, url: url, method: method, deadline: deadline)
-            } ?? nil
+            let changes: [HeaderChange]?
+            if !plan.needsSlowLane {
+                changes = compiledRules.evaluate(url: url, method: method, indices: plan.indices)
+            } else {
+                let rules = compiledRules
+                let indices = plan.indices
+                let deadline = Date().addingTimeInterval(0.05)
+                changes = await ExtensionFetch.within(0.1, lane: context?.uniqueIdentifier ?? "") {
+                    rules.evaluate(url: url, method: method, indices: indices, deadline: deadline)
+                } ?? nil
+            }
             guard let changes else {
                 ExtensionFetch.note(["ruleHeadersTimedOut": url.absoluteString])
                 if let id = context?.uniqueIdentifier {
@@ -959,15 +1908,11 @@ enum ExtensionFetch {
                 return
             }
             ExtensionFetch.apply(changes, to: &request)
-            if !changes.isEmpty { ExtensionFetch.note(["ruleHeaders": changes.map { "\($0.operation) \($0.name)" }, "for": url.absoluteString]) }
+            if !changes.isEmpty {
+                ExtensionFetch.note(["ruleHeaders": changes.map { "\($0.operation) \($0.name)" }, "for": url.absoluteString])
+            }
         }
 
-        /// The request as it goes out, said to the shim that asked: Chrome
-        /// tells an extension's webRequest listeners of the extension's own
-        /// requests, and this one nothing else sees (see ownRequests in the
-        /// shim). Only to an extension that holds webRequest, only for an
-        /// address it is granted (nothing else is sent from here), and the
-        /// Cookie header only when asked for with "extraHeaders".
         private func tellSent(_ request: URLRequest) {
             guard let tell, let url = request.url else { return }
             var headers: [[String]] = []
@@ -979,8 +1924,6 @@ enum ExtensionFetch {
             post(["sent": ["url": url.absoluteString, "method": request.httpMethod ?? "GET", "headers": headers]])
         }
 
-        /// The cookies for the request's address (granted: sign is only
-        /// reached for one).
         private func sign(_ request: inout URLRequest) async {
             request.setValue(nil, forHTTPHeaderField: "Cookie")
             guard let url = request.url, let context, let store, ExtensionFetch.granted(url, to: context) else { return }
@@ -995,7 +1938,7 @@ enum ExtensionFetch {
         fileprivate func handleRedirect(response: HTTPURLResponse, newRequest request: URLRequest,
                                         completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
             guard !ended else { completionHandler(nil); return }
-            nonisolated(unsafe) let handler = completionHandler
+            let handler = completionHandler
             Task { @MainActor in
                 if let store = self.store { await ExtensionFetch.keep(response, in: store, for: self.context) }
                 guard !self.ended else { return handler(nil) }
@@ -1003,7 +1946,7 @@ enum ExtensionFetch {
                     self.stopped = true
                     if self.mode == "manual" {
                         self.post(["head": ["opaqueRedirect": true, "url": response.url?.absoluteString ?? ""]])
-                        self.end(tellingPort: false)
+                        self.finish()
                     } else {
                         self.fail()
                     }
@@ -1028,7 +1971,7 @@ enum ExtensionFetch {
         fileprivate func handleResponse(_ response: URLResponse,
                                         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
             guard !ended, !stopped else { completionHandler(.cancel); return }
-            nonisolated(unsafe) let handler = completionHandler
+            let handler = completionHandler
             Task { @MainActor in
                 guard !self.ended, !self.stopped else { return handler(.cancel) }
                 guard let http = response as? HTTPURLResponse else { self.fail(); return handler(.cancel) }
@@ -1044,45 +1987,85 @@ enum ExtensionFetch {
                 }
                 self.post(["head": ["status": http.statusCode, "statusText": HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
                                     "headers": headers, "url": http.url?.absoluteString ?? "", "redirected": self.redirected]])
+                if let dataTask = self.task {
+                    self.streamBuffer.markHeadSent(task: dataTask, preferBinary: ExtensionFetch.isLikelyBinary(mimeType: http.mimeType))
+                }
                 handler(.allow)
             }
         }
 
-        fileprivate func handleChunk(_ encoded: String) {
+        fileprivate func deliverPayload(_ payload: StreamPayload) {
             guard !ended, !stopped else { return }
-            post(["chunk": encoded])
+            guard let session, !session.isPortDisconnected else {
+                cancel()
+                return
+            }
+            var message: [String: Any] = [:]
+            if let text = payload.text {
+                message["text"] = text
+            } else if let base64 = payload.base64 {
+                message["chunk"] = base64
+            }
+            if payload.isEnd {
+                message["end"] = true
+                post(message)
+                finish()
+                return
+            }
+            let buffer = streamBuffer!
+            post(message) {
+                ExtensionFetch.delegateQueue.addOperation {
+                    buffer.onSendComplete()
+                }
+            }
         }
 
-        fileprivate func handleComplete(_ error: Error?) {
+        fileprivate func deliverEndOnly() {
+            guard !ended, !stopped else { return }
+            post(["end": true])
+            finish()
+        }
+
+        fileprivate func deliverError() {
             guard !ended else { return }
-            if error == nil { post(["end": true]); end(tellingPort: false) } else { fail() }
+            fail()
         }
 
         private func pass() {
             post(["pass": true])
-            end(tellingPort: false)
+            finish()
         }
 
-        private func post(_ message: [String: Any]) {
-            guard !port.isDisconnected else { return }
-            port.sendMessage(message, completionHandler: nil)
+        private func post(_ message: [String: Any], completion: (@Sendable () -> Void)? = nil) {
+            guard let session else { return }
+            if multiplexed {
+                var tagged = message
+                tagged["id"] = id
+                session.send(tagged, completion: completion)
+            } else {
+                session.send(message, completion: completion)
+            }
         }
 
         private func fail() {
             post(["failed": true])
-            end(tellingPort: false)
+            finish()
         }
 
-        private func end(tellingPort: Bool) {
+        func cancel() {
+            finish()
+        }
+
+        private func finish() {
             guard !ended else { return }
             ended = true
+            streamBuffer.stop()
             if let task {
                 ExtensionFetch.router.unregister(task)
                 task.cancel()
             }
             task = nil
-            if tellingPort, !port.isDisconnected { port.disconnect() }
-            onEnd?()
+            session?.taskFinished(self)
         }
     }
 }

@@ -1,38 +1,83 @@
 import Foundation
 import WebKit
 
-// A WebSocket for an extension's worker.
-//
-// WebKit runs an extension's service worker on the main thread of its web
-// process, and a worker's WebSocket waits there, synchronously, for the main
-// thread to set up its channel: the worker waits on itself, for ever, and
-// every page of the extension freezes with it. 1Password opens one the moment
-// a sign-in succeeds — the account was never added, the popup stopped
-// answering, and nothing was offered on any page again.
-//
-// So in a worker the shim's WebSocket is made here instead, with URLSession,
-// and its frames carried over a native port: text as it is, binary as
-// base64. The Origin and the user agent are the ones Chrome would send.
-
 @available(macOS 15.4, *)
 @MainActor
 enum ExtensionSocket {
-    /// The native application the shim connects to for a socket.
     static let name = ExtensionShims.application + ".socket"
 
-    /// One session for every socket; each task has its connection as its
-    /// own delegate. Made again when the proxy changes: a session holds the
-    /// configuration it was born with.
+    private nonisolated static let delegateQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "search.extension-socket.delegate"
+        queue.maxConcurrentOperationCount = 4
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    private final class SessionRouter: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var active: [ObjectIdentifier: Connection] = [:]
+
+        nonisolated func register(_ connection: Connection, for task: URLSessionWebSocketTask) {
+            lock.lock()
+            active[ObjectIdentifier(task)] = connection
+            lock.unlock()
+        }
+
+        nonisolated func unregister(_ task: URLSessionWebSocketTask) {
+            lock.lock()
+            active.removeValue(forKey: ObjectIdentifier(task))
+            lock.unlock()
+        }
+
+        nonisolated private func connection(for task: URLSessionTask) -> Connection? {
+            lock.lock()
+            defer { lock.unlock() }
+            return active[ObjectIdentifier(task)]
+        }
+
+        nonisolated private func takeConnection(for task: URLSessionTask) -> Connection? {
+            lock.lock()
+            defer { lock.unlock() }
+            return active.removeValue(forKey: ObjectIdentifier(task))
+        }
+
+        nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol chosen: String?) {
+            guard let connection = connection(for: webSocketTask) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    connection.handleOpen(chosen: chosen, task: webSocketTask)
+                }
+            }
+        }
+
+        nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+            guard let connection = connection(for: webSocketTask) else { return }
+            let reasonText = reason.map { String(decoding: $0, as: UTF8.self) } ?? ""
+            connection.pump.enqueueClose(CloseEvent(code: closeCode.rawValue, reason: reasonText, clean: true, failed: false))
+        }
+
+        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard let connection = takeConnection(for: task) else { return }
+            if error != nil {
+                connection.pump.enqueueClose(CloseEvent(code: 1006, reason: "", clean: false, failed: true))
+            } else {
+                connection.pump.enqueueClose(CloseEvent(code: 1005, reason: "", clean: true, failed: false))
+            }
+        }
+    }
+
+    private nonisolated static let router = SessionRouter()
+
     private static var session: URLSession {
         ProxyNetwork.kept("extension-socket") {
             let configuration = Self.configuration
             ProxyNetwork.stamp(configuration)
-            return URLSession(configuration: configuration, delegate: nil, delegateQueue: .main)
+            return URLSession(configuration: configuration, delegate: router, delegateQueue: delegateQueue)
         }
     }
 
-    /// Nothing kept between sockets: no cookies, no cache, no saved
-    /// sign-ins. One session serves every extension and profile.
     static var configuration: URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
@@ -43,7 +88,6 @@ enum ExtensionSocket {
         return configuration
     }
 
-    /// Held from the port's opening until either end lets go.
     private static var open: [ObjectIdentifier: Connection] = [:]
 
     static func connect(_ port: WKWebExtension.MessagePort, from extensionID: String) {
@@ -53,57 +97,286 @@ enum ExtensionSocket {
         connection.onEnd = { open[key] = nil }
     }
 
+    fileprivate struct CloseEvent: Sendable {
+        let code: Int
+        let reason: String
+        let clean: Bool
+        let failed: Bool
+    }
+
+    fileprivate final class ReceivePump: @unchecked Sendable {
+        private static let maxBatchFrames = 64
+        private static let maxBatchBytes = 256 * 1024
+        private static let highWaterBytes = 4 * 1024 * 1024
+        private static let lowWaterBytes = 1 * 1024 * 1024
+
+        private let lock = NSLock()
+        private var pendingFrames: [(frame: [String], bytes: Int)] = []
+        private var pendingBytes = 0
+        private var inFlight = false
+        private var closed = false
+        private var pendingClose: CloseEvent?
+        private var pauseContinuation: CheckedContinuation<Void, Never>?
+        private var receiveTask: Task<Void, Never>?
+        private weak var connection: Connection?
+
+        nonisolated init(connection: Connection) {
+            self.connection = connection
+        }
+
+        nonisolated func start(task: URLSessionWebSocketTask) {
+            let pump = self
+            let loop = Task.detached(priority: .userInitiated) {
+                while !Task.isCancelled {
+                    guard let message = try? await task.receive() else { break }
+                    let encoded: ([String], Int)
+                    switch message {
+                    case .string(let text):
+                        encoded = (["t", text], text.utf8.count)
+                    case .data(let data):
+                        encoded = (["b", data.base64EncodedString()], data.count)
+                    @unknown default:
+                        continue
+                    }
+                    let shouldPause = pump.enqueue(frame: encoded.0, bytes: encoded.1)
+                    if shouldPause == nil { break }
+                    if shouldPause == true {
+                        await pump.waitForDrain()
+                    }
+                }
+            }
+            lock.lock()
+            if closed {
+                lock.unlock()
+                loop.cancel()
+                return
+            }
+            receiveTask = loop
+            lock.unlock()
+        }
+
+        nonisolated private func enqueue(frame: [String], bytes: Int) -> Bool? {
+            var batchToSend: [[String]]?
+            var shouldPause = false
+            lock.lock()
+            if closed {
+                lock.unlock()
+                return nil
+            }
+            pendingFrames.append((frame, bytes))
+            pendingBytes += bytes
+            if !inFlight {
+                inFlight = true
+                batchToSend = popBatchLocked()
+            }
+            shouldPause = pendingBytes >= Self.highWaterBytes
+            lock.unlock()
+
+            if let batchToSend {
+                dispatchBatch(batchToSend)
+            }
+            return shouldPause
+        }
+
+        nonisolated private func waitForDrain() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if closed || pendingBytes <= Self.lowWaterBytes {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                let previous = pauseContinuation
+                pauseContinuation = continuation
+                lock.unlock()
+                previous?.resume()
+            }
+        }
+
+        nonisolated private func popBatchLocked() -> [[String]] {
+            var batch: [[String]] = []
+            var totalBytes = 0
+            var count = 0
+            while count < pendingFrames.count && count < Self.maxBatchFrames {
+                let next = pendingFrames[count]
+                if count > 0 && totalBytes + next.bytes > Self.maxBatchBytes { break }
+                batch.append(next.frame)
+                totalBytes += next.bytes
+                count += 1
+            }
+            if count > 0 {
+                pendingFrames.removeFirst(count)
+                pendingBytes = max(0, pendingBytes - totalBytes)
+            }
+            return batch
+        }
+
+        nonisolated func onBatchSent() {
+            var batchToSend: [[String]]?
+            var closeToDeliver: CloseEvent?
+            var toResume: CheckedContinuation<Void, Never>?
+
+            lock.lock()
+            if closed {
+                toResume = pauseContinuation
+                pauseContinuation = nil
+                lock.unlock()
+                toResume?.resume()
+                return
+            }
+            if pendingBytes <= Self.lowWaterBytes {
+                toResume = pauseContinuation
+                pauseContinuation = nil
+            }
+            if !pendingFrames.isEmpty {
+                batchToSend = popBatchLocked()
+            } else {
+                inFlight = false
+                if let event = pendingClose {
+                    pendingClose = nil
+                    closed = true
+                    if toResume == nil {
+                        toResume = pauseContinuation
+                        pauseContinuation = nil
+                    }
+                    closeToDeliver = event
+                }
+            }
+            lock.unlock()
+
+            toResume?.resume()
+            if let batchToSend {
+                dispatchBatch(batchToSend)
+            } else if let closeToDeliver {
+                dispatchClose(closeToDeliver)
+            }
+        }
+
+        nonisolated func enqueueClose(_ event: CloseEvent) {
+            var closeToDeliver: CloseEvent?
+            var toResume: CheckedContinuation<Void, Never>?
+            var taskToCancel: Task<Void, Never>?
+
+            lock.lock()
+            if closed {
+                lock.unlock()
+                return
+            }
+            if !inFlight && pendingFrames.isEmpty {
+                closed = true
+                toResume = pauseContinuation
+                pauseContinuation = nil
+                taskToCancel = receiveTask
+                receiveTask = nil
+                closeToDeliver = event
+            } else if pendingClose == nil {
+                pendingClose = event
+            }
+            lock.unlock()
+
+            taskToCancel?.cancel()
+            toResume?.resume()
+            if let closeToDeliver {
+                dispatchClose(closeToDeliver)
+            }
+        }
+
+        nonisolated func stop() {
+            lock.lock()
+            closed = true
+            pendingFrames.removeAll()
+            pendingBytes = 0
+            pendingClose = nil
+            let toResume = pauseContinuation
+            pauseContinuation = nil
+            let taskToCancel = receiveTask
+            receiveTask = nil
+            lock.unlock()
+
+            taskToCancel?.cancel()
+            toResume?.resume()
+        }
+
+        nonisolated private func dispatchBatch(_ batch: [[String]]) {
+            guard let connection else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    connection.sendBatch(batch)
+                }
+            }
+        }
+
+        nonisolated private func dispatchClose(_ event: CloseEvent) {
+            guard let connection else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    connection.deliverClose(event)
+                }
+            }
+        }
+    }
+
     @MainActor
-    final class Connection: NSObject, URLSessionWebSocketDelegate {
+    final class Connection: NSObject {
         private let port: WKWebExtension.MessagePort
         private let origin: String
+        private let sendQueue = DispatchQueue(label: "search.extension-socket.send", qos: .userInitiated)
         private var task: URLSessionWebSocketTask?
         private var ended = false
+        nonisolated(unsafe) fileprivate var pump: ReceivePump!
         var onEnd: (() -> Void)?
 
         init(port: WKWebExtension.MessagePort, origin: String) {
             self.port = port
             self.origin = origin
             super.init()
+            self.pump = ReceivePump(connection: self)
             port.messageHandler = { [weak self] message, _ in
                 MainActor.assumeIsolated { self?.take(message) }
             }
             port.disconnectHandler = { [weak self] _ in
                 MainActor.assumeIsolated { self?.end(tellingPort: false) }
             }
-            // WebKit loses a port a worker opens in its first moments; the
-            // shim takes this for the sign that this one arrived.
             post(["ready": true])
         }
 
         private func take(_ message: Any?) {
             guard let message = message as? [String: Any] else { return }
-            // The worker's shim asks every port to an app whether it has
-            // arrived before sending on it (see ExtensionNative): this one
-            // answers too, so the socket is never held waiting.
             if let word = message["__searchNative"] {
                 if (word as? String) == "here?" { post(["__searchNative": "here"]) }
                 return
             }
             if let address = message["open"] as? String {
-                // Said again now that the worker is surely listening: the
-                // first one, sent as the port opened, is often lost. The
-                // worker says "open" until it hears back, so a repeat is
-                // only answered.
                 post(["ready": true])
                 guard task == nil, !ended else { return }
                 start(address, protocols: message["protocols"] as? [String] ?? [], userAgent: message["userAgent"] as? String)
-            } else if let text = message["send"] as? String {
-                task?.send(.string(text)) { _ in }
-            } else if let encoded = message["sendBinary"] as? String, let data = Data(base64Encoded: encoded) {
-                task?.send(.data(data)) { _ in }
+            } else if let batch = message["sendBatch"] as? [[String]], let task {
+                sendQueue.async {
+                    for entry in batch where entry.count >= 2 {
+                        if entry[0] == "t" {
+                            task.send(.string(entry[1])) { _ in }
+                        } else if entry[0] == "b", let data = Data(base64Encoded: entry[1]) {
+                            task.send(.data(data)) { _ in }
+                        }
+                    }
+                }
+            } else if let text = message["send"] as? String, let task {
+                sendQueue.async {
+                    task.send(.string(text)) { _ in }
+                }
+            } else if let encoded = message["sendBinary"] as? String, let task {
+                sendQueue.async {
+                    if let data = Data(base64Encoded: encoded) {
+                        task.send(.data(data)) { _ in }
+                    }
+                }
             } else if message["close"] != nil {
                 let code = (message["close"] as? Int).flatMap(URLSessionWebSocketTask.CloseCode.init(rawValue:)) ?? .normalClosure
                 let reason = (message["reason"] as? String).map { Data($0.utf8) }
-                // Closed before the opening arrived: a WebSocket closed while
-                // connecting fails, and this one is never started.
                 guard let task else { return fail() }
-                task.cancel(with: code, reason: reason)
+                sendQueue.async {
+                    task.cancel(with: code, reason: reason)
+                }
             }
         }
 
@@ -119,23 +392,37 @@ enum ExtensionSocket {
                 request.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
             }
             let task = ExtensionSocket.session.webSocketTask(with: request)
-            task.delegate = self
             self.task = task
+            ExtensionSocket.router.register(self, for: task)
             task.resume()
         }
 
-        /// Frames as they come, until the socket ends; how it ended is the
-        /// delegate's to say.
-        private func receive(from task: URLSessionWebSocketTask) {
-            Task { [weak self] in
-                while let message = try? await task.receive() {
-                    guard let self, !self.ended else { return }
-                    switch message {
-                    case .string(let text): self.post(["text": text])
-                    case .data(let data): self.post(["binary": data.base64EncodedString()])
-                    @unknown default: break
-                    }
+        fileprivate func handleOpen(chosen: String?, task: URLSessionWebSocketTask) {
+            guard !ended else { return }
+            post(["opened": chosen ?? ""])
+            pump.start(task: task)
+        }
+
+        fileprivate func sendBatch(_ batch: [[String]]) {
+            guard !ended, !port.isDisconnected else {
+                pump.stop()
+                return
+            }
+            let pump = self.pump!
+            port.sendMessage(["batch": batch]) { _ in
+                ExtensionSocket.delegateQueue.addOperation {
+                    pump.onBatchSent()
                 }
+            }
+        }
+
+        fileprivate func deliverClose(_ event: CloseEvent) {
+            guard !ended else { return }
+            if event.failed {
+                fail()
+            } else {
+                post(["closed": event.code, "reason": event.reason, "clean": event.clean])
+                end(tellingPort: true)
             }
         }
 
@@ -153,35 +440,14 @@ enum ExtensionSocket {
         private func end(tellingPort: Bool) {
             guard !ended else { return }
             ended = true
-            task?.cancel(with: .goingAway, reason: nil)
+            pump.stop()
+            if let task {
+                ExtensionSocket.router.unregister(task)
+                task.cancel(with: .goingAway, reason: nil)
+            }
+            task = nil
             if tellingPort, !port.isDisconnected { port.disconnect() }
             onEnd?()
-        }
-
-        nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol chosen: String?) {
-            MainActor.assumeIsolated {
-                post(["opened": chosen ?? ""])
-                receive(from: webSocketTask)
-            }
-        }
-
-        nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-            MainActor.assumeIsolated {
-                post(["closed": closeCode.rawValue, "reason": reason.map { String(decoding: $0, as: UTF8.self) } ?? "", "clean": true])
-                end(tellingPort: true)
-            }
-        }
-
-        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            MainActor.assumeIsolated {
-                guard !ended else { return }
-                if error != nil {
-                    fail()
-                } else {
-                    post(["closed": 1005, "reason": "", "clean": true])
-                    end(tellingPort: true)
-                }
-            }
         }
     }
 }

@@ -55,9 +55,8 @@ enum ExtensionShims {
     /// one needs nothing redone, which matters at launch — preparing reads
     /// every script and page an extension ships.
     nonisolated static let stamp = ".search-shim"
-    /// Raised when `prepare` changes what it does to a package, so that
-    /// extensions prepared before are prepared again.
-    nonisolated private static let preparation = "9"
+    nonisolated static let staticHeadersFile = ".search-static-headers.json"
+    nonisolated private static let preparation = "10"
     nonisolated static let version: String = {
         SHA256.hash(data: Data((script + PasskeyRelay.page + preparation).utf8)).prefix(8).map { String(format: "%02x", $0) }.joined() + (Store.testing ? "-test" : "")
     }()
@@ -106,14 +105,12 @@ enum ExtensionShims {
         }
     }
 
-    /// `fresh`: a package just unpacked or copied in. What only Search writes
-    /// beside an extension — which permissions it added, which shim it
-    /// carries — is Search's to say, never the package's: anything by those
-    /// names that came inside it goes before a word of it is read.
     nonisolated static func prepare(_ folder: URL, fresh: Bool = false, workerGeneration: Int = 0) throws {
         let files = FileManager.default
         if fresh {
-            for name in [stamp, ".search-added"] { try? files.removeItem(at: folder.appendingPathComponent(name)) }
+            for name in [stamp, ".search-added", staticHeadersFile] {
+                try? files.removeItem(at: folder.appendingPathComponent(name))
+            }
         }
         let stampURL = folder.appendingPathComponent(stamp)
         let revision = version + "-worker-\(workerGeneration)"
@@ -123,20 +120,42 @@ enum ExtensionShims {
         guard var manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any]
         else { throw Crx.Refused.unpack }
 
-        let script = shim(for: folder).replacingOccurrences(of: "__SEARCH_WORKER_GENERATION__", with: String(workerGeneration))
-        try script.write(to: folder.appendingPathComponent(file), atomically: true, encoding: .utf8)
-        try contentShim(script).write(to: folder.appendingPathComponent(contentFile), atomically: true, encoding: .utf8)
-        try PasskeyRelay.page.write(to: folder.appendingPathComponent(passkeys), atomically: true, encoding: .utf8)
-        try (storageGuard + "\"\(guardMark)\";\n").write(to: folder.appendingPathComponent(guardFile), atomically: true, encoding: .utf8)
+        let scan = scanExtension(for: folder, collectPrepareFiles: true)
+        let staticSets = prepareRulesets(manifest, in: folder)
+        let staticHeadersURL = folder.appendingPathComponent(staticHeadersFile)
+        if !staticSets.isEmpty, let encodedSets = try? JSONSerialization.data(withJSONObject: staticSets, options: [.withoutEscapingSlashes]) {
+            try? encodedSets.write(to: staticHeadersURL, options: .atomic)
+        } else {
+            try? files.removeItem(at: staticHeadersURL)
+        }
+
+        let script = renderShim(events: scan.events, scripts: scan.scripts, namesWindow: scan.namesWindow)
+            .replacingOccurrences(of: "__SEARCH_WORKER_GENERATION__", with: String(workerGeneration))
+            .replacingOccurrences(of: "__SEARCH_HAS_STATIC_HEADER_RULES__", with: staticSets.isEmpty ? "no" : "yes")
+        let signature = Data([0xEF, 0xBB, 0xBF])
+        func writeScriptWithBOMIfNeeded(_ text: String, to destination: URL) throws {
+            let raw = Data(text.utf8)
+            if !raw.starts(with: signature), raw.contains(where: { $0 >= 0x80 }), !raw.starts(with: [0x23, 0x21]) {
+                try (signature + raw).write(to: destination, options: .atomic)
+            } else {
+                try raw.write(to: destination, options: .atomic)
+            }
+        }
+        let generatedPaths = Set([
+            folder.appendingPathComponent(file).standardizedFileURL.path,
+            folder.appendingPathComponent(contentFile).standardizedFileURL.path,
+            folder.appendingPathComponent(passkeys).standardizedFileURL.path,
+            folder.appendingPathComponent(guardFile).standardizedFileURL.path,
+        ])
+        try writeScriptWithBOMIfNeeded(script, to: folder.appendingPathComponent(file))
+        try writeScriptWithBOMIfNeeded(contentShim(script), to: folder.appendingPathComponent(contentFile))
+        try writeScriptWithBOMIfNeeded(PasskeyRelay.page, to: folder.appendingPathComponent(passkeys))
+        try writeScriptWithBOMIfNeeded(storageGuard + "\"\(guardMark)\";\n", to: folder.appendingPathComponent(guardFile))
         if ExtensionDevtools.page(in: manifest) != nil {
             try withShim(ExtensionDevtools.probePage).write(to: folder.appendingPathComponent(ExtensionDevtools.probeFile),
                                                            atomically: true, encoding: .utf8)
         }
 
-        // Native messaging is how the shim reaches the browser; user scripts
-        // are carried out through WebKit's registered content scripts, which
-        // need scripting. What is added is written down, so the extension is
-        // described by what it asked for, not by what Search gave it.
         var permissions = manifest["permissions"] as? [Any] ?? []
         let asked = Set(permissions.compactMap { $0 as? String })
         var added = (try? JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent(".search-added")))) as? [String] ?? []
@@ -149,36 +168,26 @@ enum ExtensionShims {
             try? data.write(to: folder.appendingPathComponent(".search-added"))
         }
 
-        // The background, whichever kind it is, gets the shim first. A
-        // classic service worker gets it written at the top of its own file;
-        // a module one imports it first, as its imports run before anything
-        // written above them.
+        var rewrittenWorkerPath: String?
         if var background = manifest["background"] as? [String: Any] {
-            // A manifest is not a way out of its own package: a worker path
-            // that resolves outside the folder, or is a link, is left alone.
             if let worker = background["service_worker"] as? String { unlink(worker, in: folder) }
             if let worker = background["service_worker"] as? String,
                let path = inside(worker, of: folder) {
                 if var source = try? String(contentsOf: path, encoding: .utf8) {
-                    // Already carrying one: take the old one off, so a newer
-                    // Search puts its newer shim in its place.
                     if source.hasPrefix(marker), let end = source.range(of: ender) {
                         source = String(source[end.upperBound...]).trimmingPrefix("\n").description
                     }
-                    // A copy from before there was an end marker: it ends
-                    // where its function does, the first `})();` that
-                    // starts a line.
                     while source.hasPrefix(marker), let end = source.range(of: "\n})();\n") {
                         source = String(source[end.upperBound...])
                     }
                     let first = "import \"/\(file)\";\n"
                     while source.hasPrefix(first) { source.removeFirst(first.count) }
                     let module = (background["type"] as? String) == "module"
-                    try (module ? first + source : marker + "\n" + script + "\n" + ender + "\n" + source).write(to: path, atomically: true, encoding: .utf8)
+                    let written = module ? first + source : marker + "\n" + script + "\n" + ender + "\n" + source
+                    try writeScriptWithBOMIfNeeded(written, to: path)
+                    rewrittenWorkerPath = path.standardizedFileURL.path
                 }
             }
-            // Scripts, alone or beside a worker — WebKit runs them as a page
-            // when a manifest names both.
             if var scripts = background["scripts"] as? [String] {
                 if scripts.first != file { scripts.insert(file, at: 0) }
                 background["scripts"] = scripts
@@ -286,40 +295,15 @@ enum ExtensionShims {
         let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .withoutEscapingSlashes])
         try data.write(to: manifestURL, options: .atomic)
 
-        dropMisreadRules(manifest, in: folder)
-
-        // Every page it ships — popup, options, background page, side panel —
-        // and scripts a content script may insert into a website. WebKit
-        // decodes those in the site's encoding unless the resource says
-        // otherwise: Backpack's Unicode regexes break on a windows-1252
-        // page. A UTF-8 signature keeps the script's text independent of
-        // the page without changing the page's own encoding or scripts.
-        let signature = Data([0xEF, 0xBB, 0xBF])
-        let walker = files.enumerator(at: folder, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey])
-        while let url = walker?.nextObject() as? URL {
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-                  inside(String(url.path.dropFirst(folder.path.count)), of: folder) != nil
-            else { continue }
-            if ["js", "mjs"].contains(url.pathExtension.lowercased()) {
-                guard let bytes = try? Data(contentsOf: url),
-                      !bytes.starts(with: signature), bytes.contains(where: { $0 >= 0x80 }),
-                      String(data: bytes, encoding: .utf8) != nil,
-                      // A hashbang must stay at the very first character.
-                      !bytes.starts(with: [0x23, 0x21])
-                else { continue }
-                // As every other rewrite here: one that fails leaves the
-                // file as it was, and the stamp is still written (see the
-                // defer above), so it isn't tried again at every launch.
-                try? (signature + bytes).write(to: url, options: .atomic)
-                continue
-            }
-            guard ["html", "htm"].contains(url.pathExtension.lowercased()),
-                  let bytes = try? Data(contentsOf: url),
+        for (url, bytes) in scan.jsNeedBOM {
+            let stdPath = url.standardizedFileURL.path
+            if generatedPaths.contains(stdPath) || stdPath == rewrittenWorkerPath { continue }
+            try? (signature + bytes).write(to: url, options: .atomic)
+        }
+        for url in scan.htmlFiles {
+            guard let bytes = try? Data(contentsOf: url),
                   let page = String(data: bytes, encoding: .utf8)
             else { continue }
-            // Reading drops a page's byte order mark; it is written back,
-            // as it is what tells WebKit the page is UTF-8 when nothing
-            // else in it does.
             var html = page.hasPrefix("\u{FEFF}") || !bytes.starts(with: signature) ? page : "\u{FEFF}" + page
             if let chained = chainModules(html, page: url, folder: folder) { html = chained }
             html = withShim(html)
@@ -487,8 +471,62 @@ enum ExtensionShims {
         return sets
     }
 
-    /// staticHeaderRules for each extension, read once per version.
+    nonisolated private static func prepareRulesets(_ manifest: [String: Any], in folder: URL) -> [String: [[String: Any]]] {
+        guard let dnr = manifest["declarative_net_request"] as? [String: Any],
+              let resources = dnr["rule_resources"] as? [[String: Any]] else { return [:] }
+        let responseHeadersUpper = Data("ResponseHeaders".utf8)
+        let responseHeadersLower = Data("responseHeaders".utf8)
+        let regexFilterBytes = Data("regexFilter".utf8)
+        let requestDomainsBytes = Data("requestDomains".utf8)
+        let requestHeadersBytes = Data("requestHeaders".utf8)
+        let ownAudioBytes = ownAudioSites.map { Data($0.utf8) }
+        var sets: [String: [[String: Any]]] = [:]
+        for resource in resources {
+            guard let name = resource["path"] as? String, let url = inside(name, of: folder),
+                  let data = try? Data(contentsOf: url)
+            else { continue }
+            let maybeMisread = data.range(of: responseHeadersUpper) != nil
+                || data.range(of: responseHeadersLower) != nil
+                || ownAudioBytes.contains(where: { data.range(of: $0) != nil })
+                || (data.range(of: regexFilterBytes) != nil && data.range(of: requestDomainsBytes) != nil)
+            let maybeHeaders = data.range(of: requestHeadersBytes) != nil
+            guard maybeMisread || maybeHeaders,
+                  let rules = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
+            else { continue }
+            let effective: [Any]
+            if maybeMisread {
+                let kept = rules.filter { !(($0 as? [String: Any]).map(misreadByWebKit) ?? false) }
+                if kept.count < rules.count,
+                   let written = try? JSONSerialization.data(withJSONObject: kept, options: [.withoutEscapingSlashes]) {
+                    try? written.write(to: url, options: .atomic)
+                }
+                effective = kept
+            } else {
+                effective = rules
+            }
+            if maybeHeaders, let setID = resource["id"] as? String {
+                var keptHeaders: [[String: Any]] = []
+                var hasHeaders = false
+                for case let rule as [String: Any] in effective {
+                    guard let action = rule["action"] as? [String: Any], let type = action["type"] as? String else { continue }
+                    if type == "modifyHeaders", action["requestHeaders"] is [Any] {
+                        hasHeaders = true
+                        keptHeaders.append(rule)
+                    } else if type == "allow" {
+                        keptHeaders.append(rule)
+                    }
+                }
+                if hasHeaders { sets[setID] = keptHeaders }
+            }
+        }
+        return sets
+    }
+
     private static var staticHeaders: [String: (version: String, sets: [String: [[String: Any]]])] = [:]
+
+    static func clearStaticHeaders(for id: String) {
+        staticHeaders.removeValue(forKey: id)
+    }
 
     nonisolated private static let scriptTagExpression = try! NSRegularExpression(pattern: #"<script\b([^>]*)>\s*</script>"#, options: [.caseInsensitive])
     nonisolated private static let moduleTypeExpression = try! NSRegularExpression(pattern: #"\btype\s*=\s*["']?module\b"#, options: [.caseInsensitive])
@@ -597,44 +635,98 @@ enum ExtensionShims {
 
     nonisolated private static let eventExpression = try! NSRegularExpression(pattern: #"\.([a-zA-Z]+)\.(on[A-Z][A-Za-z]+)\b"#)
 
-    /// The shim as this extension gets it: with the events its code mentions
-    /// — `chrome.tabs.onUpdated`, `e.runtime.onInstalled` — so its worker
-    /// can take their listeners late (see the end of the script).
-    nonisolated static func shim(for folder: URL) -> String {
+    private struct ExtensionScan {
+        let events: [String]
+        let scripts: [String]
+        let namesWindow: Bool
+        let jsNeedBOM: [(URL, Data)]
+        let htmlFiles: [URL]
+    }
+
+    nonisolated private static func scanExtension(for folder: URL, collectPrepareFiles: Bool) -> ExtensionScan {
         var found = Set<String>()
         var scripts: [String] = []
-        let folderPathLength = folder.standardizedFileURL.path.count
-        // Whether its own scripts ask for getBackgroundPage: only then does
-        // its worker need `window` to be a name it can read (see the script).
+        let standardizedFolder = folder.standardizedFileURL.path
+        let folderPathLength = standardizedFolder.count
+        let resolvedFolder = folder.resolvingSymlinksInPath().path
         var namesWindow = false
-        let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)
+        var jsNeedBOM: [(URL, Data)] = []
+        var htmlFiles: [URL] = []
+        let signature = Data([0xEF, 0xBB, 0xBF])
+        let keys: [URLResourceKey]? = collectPrepareFiles ? [.isSymbolicLinkKey, .isRegularFileKey] : nil
+        let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys)
         while let url = walker?.nextObject() as? URL {
-            guard url.pathExtension == "js" else { continue }
-            let text = try? String(contentsOf: url, encoding: .utf8)
-            let path = String(url.standardizedFileURL.path.dropFirst(folderPathLength))
-            // An empty one is marked: there is nothing to run in it.
-            let empty = text.map { $0.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains) } ?? false
-            scripts.append((empty ? "-" : "") + path)
+            let ext = url.pathExtension
+            let lowerExt = ext.lowercased()
+            let isExactJS = ext == "js"
+            let isBOMScript = collectPrepareFiles && (lowerExt == "js" || lowerExt == "mjs")
+            let isHTML = collectPrepareFiles && (lowerExt == "html" || lowerExt == "htm")
+            guard isExactJS || isBOMScript || isHTML else { continue }
 
-            guard url.lastPathComponent != file, var source = text else { continue }
-            // Not the shim's own words, in a worker that already carries it.
-            if source.hasPrefix(marker), let end = source.range(of: ender) { source = String(source[end.upperBound...]) }
-            if url.lastPathComponent != contentFile, source.contains("getBackgroundPage") { namesWindow = true }
-            let range = NSRange(source.startIndex..., in: source)
-            for match in eventExpression.matches(in: source, range: range) {
-                guard let a = Range(match.range(at: 1), in: source), let b = Range(match.range(at: 2), in: source) else { continue }
-                found.insert("\(source[a]).\(source[b])")
+            var isSafeRegularFile = false
+            if collectPrepareFiles {
+                if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                   values.isRegularFile == true, values.isSymbolicLink != true {
+                    let stdPath = url.standardizedFileURL.path
+                    if stdPath.hasPrefix(standardizedFolder + "/"),
+                       url.resolvingSymlinksInPath().path.hasPrefix(resolvedFolder + "/") {
+                        isSafeRegularFile = true
+                    }
+                }
+            }
+
+            if isHTML {
+                if isSafeRegularFile { htmlFiles.append(url) }
+                continue
+            }
+
+            let rawBytes = try? Data(contentsOf: url)
+            let text: String? = rawBytes.flatMap { bytes in
+                if bytes.starts(with: signature) {
+                    return String(data: bytes.dropFirst(3), encoding: .utf8)
+                }
+                return String(data: bytes, encoding: .utf8)
+            }
+
+            if isExactJS {
+                let path = String(url.standardizedFileURL.path.dropFirst(folderPathLength))
+                let empty = text.map { $0.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains) } ?? false
+                scripts.append((empty ? "-" : "") + path)
+
+                if url.lastPathComponent != file, var source = text {
+                    if source.hasPrefix(marker), let end = source.range(of: ender) { source = String(source[end.upperBound...]) }
+                    if url.lastPathComponent != contentFile, source.contains("getBackgroundPage") { namesWindow = true }
+                    let range = NSRange(source.startIndex..., in: source)
+                    for match in eventExpression.matches(in: source, range: range) {
+                        guard let a = Range(match.range(at: 1), in: source), let b = Range(match.range(at: 2), in: source) else { continue }
+                        found.insert("\(source[a]).\(source[b])")
+                    }
+                }
+            }
+
+            if isBOMScript, isSafeRegularFile, let bytes = rawBytes, text != nil,
+               !bytes.starts(with: signature), bytes.contains(where: { $0 >= 0x80 }),
+               !bytes.starts(with: [0x23, 0x21]) {
+                jsNeedBOM.append((url, bytes))
             }
         }
-        let list = (try? JSONSerialization.data(withJSONObject: found.sorted())).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-        // And the scripts it ships, so its worker can be told at once that
-        // one isn't there (see importScripts in the script).
-        let shipped = (try? JSONSerialization.data(withJSONObject: scripts.sorted())).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        return ExtensionScan(events: found.sorted(), scripts: scripts.sorted(), namesWindow: namesWindow,
+                             jsNeedBOM: jsNeedBOM, htmlFiles: htmlFiles)
+    }
+
+    nonisolated private static func renderShim(events: [String], scripts: [String], namesWindow: Bool) -> String {
+        let list = (try? JSONSerialization.data(withJSONObject: events)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let shipped = (try? JSONSerialization.data(withJSONObject: scripts)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         return script.replacingOccurrences(of: "__SEARCH_EVENTS__", with: list)
             .replacingOccurrences(of: "__SEARCH_SCRIPTS__", with: shipped)
             .replacingOccurrences(of: "__SEARCH_CHROME__", with: Crx.chromeVersion)
             .replacingOccurrences(of: "__SEARCH_VERBOSE__", with: Store.testing ? "true" : "false")
             .replacingOccurrences(of: "__SEARCH_NAMES_WINDOW__", with: namesWindow ? "yes" : "no")
+    }
+
+    nonisolated static func shim(for folder: URL) -> String {
+        let scan = scanExtension(for: folder, collectPrepareFiles: false)
+        return renderShim(events: scan.events, scripts: scan.scripts, namesWindow: scan.namesWindow)
     }
 
     /// The shim as a content script runs it: everything up to the `return`
@@ -1032,8 +1124,65 @@ enum ExtensionShims {
         put(runtime, "lastError", { message: String(error && error.message || error) });
         try { callback(); } finally { try { delete runtime.lastError; } catch (e) {} }
       };
+      const toBase64Bytes = typeof Uint8Array !== "undefined" && typeof Uint8Array.prototype.toBase64 === "function"
+        ? (bytes) => bytes.toBase64()
+        : (bytes) => {
+          let s = "";
+          for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+          return btoa(s);
+        };
+      const fromBase64Bytes = typeof Uint8Array !== "undefined" && typeof Uint8Array.fromBase64 === "function"
+        ? (text) => Uint8Array.fromBase64(text)
+        : (text) => {
+          const s = atob(text), bytes = new Uint8Array(s.length);
+          for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+          return bytes;
+        };
+      const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+      const scheduleMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => Promise.resolve().then(fn);
+      const toJSONValue = (value, seen, key) => {
+        if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+        let kind = typeof value;
+        if (kind === "number") return Number.isFinite(value) ? value : null;
+        if (kind === "bigint") throw new TypeError("Do not know how to serialize a BigInt");
+        if (kind !== "object") return undefined;
+        if (typeof value.toJSON === "function") {
+          value = value.toJSON(key === undefined ? "" : key);
+          if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+          kind = typeof value;
+          if (kind === "number") return Number.isFinite(value) ? value : null;
+          if (kind === "bigint") throw new TypeError("Do not know how to serialize a BigInt");
+          if (kind !== "object") return undefined;
+        }
+        if (value instanceof String) return String(value);
+        if (value instanceof Number) { const n = Number(value); return Number.isFinite(n) ? n : null; }
+        if (value instanceof Boolean) return value.valueOf();
+        const active = seen || new Set();
+        if (active.has(value)) throw new TypeError("Converting circular structure to JSON");
+        active.add(value);
+        try {
+          if (Array.isArray(value)) {
+            const out = new Array(value.length);
+            for (let i = 0; i < value.length; i++) {
+              const item = toJSONValue(value[i], active, String(i));
+              out[i] = item === undefined ? null : item;
+            }
+            return out;
+          }
+          const out = {};
+          const keys = Object.keys(value);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const item = toJSONValue(value[k], active, k);
+            if (item !== undefined) out[k] = item;
+          }
+          return out;
+        } finally {
+          active.delete(value);
+        }
+      };
       const native = (api, args) =>
-        runtime.sendNativeMessage("search", { api, args: JSON.parse(JSON.stringify(args ?? [])) })
+        runtime.sendNativeMessage("search", { api, args: args == null ? [] : toJSONValue(args, null, "") })
           .then((reply) => {
             if (reply && reply.error) throw new Error(reply.error);
             return reply ? reply.value : undefined;
@@ -1104,15 +1253,14 @@ enum ExtensionShims {
                 try {
                   const reply = await ask({ key: opened.key, offset }, signal);
                   if (done) return;
-                  const text = atob(reply.chunk), bytes = new Uint8Array(text.length);
-                  for (let i = 0; i < text.length; ++i) bytes[i] = text.charCodeAt(i);
+                  const bytes = fromBase64Bytes(reply.chunk);
                   offset += bytes.length;
                   if (bytes.length) value.enqueue(bytes);
                   if (reply.end) { close(); value.close(); }
                 } catch (error) { if (!done) { close(); value.error(error); } }
               },
               cancel() { close(); },
-            }, { highWaterMark: 0 });
+            }, { highWaterMark: 1 });
             signal.addEventListener("abort", abort, { once: true });
             if (signal.aborted) abort();
             const response = new Response(stream, { statusText: "OK", headers: { "Content-Type": opened.type, "Content-Length": String(opened.size) } });
@@ -1504,34 +1652,45 @@ enum ExtensionShims {
       // refused. Those are handed over with each such fetch; the browser
       // applies what matches, only to an address the extension has.
       const headerRules = new Map();
-      // Its manifest's own rulesets' header rules ("static:<ruleset>:<id>"),
-      // being read: a fetch waits for them (see staticHeaderRules).
+      let headerRulesVersion = 0;
+      const bumpHeaderRules = () => { headerRulesVersion++; };
+      const matchesOwnFetchCondition = (rule) => {
+        const c = rule && rule.condition;
+        if (!c || typeof c !== "object") return true;
+        if (c.domainType !== undefined || c.initiatorDomains !== undefined || c.domains !== undefined) return false;
+        if (Array.isArray(c.resourceTypes) && !c.resourceTypes.some((t) => typeof t === "string" && t.toLowerCase() === "xmlhttprequest")) return false;
+        if (Array.isArray(c.excludedResourceTypes) && c.excludedResourceTypes.some((t) => typeof t === "string" && t.toLowerCase() === "xmlhttprequest")) return false;
+        if (Array.isArray(c.tabIds) && !c.tabIds.includes(-1)) return false;
+        if (Array.isArray(c.excludedTabIds) && c.excludedTabIds.includes(-1)) return false;
+        return true;
+      };
       let staticHeadersRead = Promise.resolve();
-      // Chrome tells an extension of its own requests too: a webRequest
-      // listener in its worker hears the worker's fetch, tab -1. WebKit
-      // tells of the requests tabs make, and one the browser sends for the
-      // extension (ExtensionFetch) no engine sees at all. Similarweb's
-      // worker learns who you are from a fetch of its own and reads the
-      // Cookie header of that very request in onSendHeaders, to keep
-      // "mixpanelCookie", an empty object when there is no such cookie; its
-      // panel reads `.distinct_id` of what was kept, and with nothing kept
-      // threw, its spinner turning for good. So the listeners for what is
-      // sent are kept here as they are added, and told of each fetch the
-      // browser sends from this same page or worker, with the headers that
-      // went out (the Cookie header only to one that asked for
-      // "extraHeaders", as in Chrome).
       const ownRequests = { onBeforeSendHeaders: [], onSendHeaders: [] };
-      // A match pattern against an address, as webRequest's filter reads one.
-      const patternMatches = (pattern, url) => {
-        if (pattern === "<all_urls>") return /^https?:$/.test(url.protocol);
+      const compileMatchPattern = (pattern) => {
+        if (pattern === "<all_urls>") return { all: true };
         const parts = /^(\*|https?):\/\/(\*|(?:\*\.)?[^/*]+)(\/.*)$/.exec(String(pattern));
-        if (!parts || !/^https?:$/.test(url.protocol)) return false;
-        if (parts[1] !== "*" && parts[1] + ":" !== url.protocol) return false;
-        // A pattern names no port and matches them all.
-        const host = parts[2].toLowerCase(), name = url.hostname.toLowerCase();
-        if (host !== "*" && (host.startsWith("*.") ? name !== host.slice(2) && !name.endsWith(host.slice(1)) : name !== host)) return false;
-        const path = new RegExp("^" + parts[3].split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$");
-        return path.test(url.pathname + url.search);
+        if (!parts) return null;
+        const host = parts[2].toLowerCase();
+        const wildcardHost = host === "*";
+        const sub = !wildcardHost && host.startsWith("*.");
+        const bare = sub ? host.slice(2) : host;
+        const dotBare = sub ? host.slice(1) : "";
+        const path = parts[3];
+        const anyPath = path === "/*";
+        const pathRe = anyPath ? null : new RegExp("^" + path.split("*").map((p) => p.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$");
+        return { all: false, scheme: parts[1] === "*" ? null : parts[1] + ":", wildcardHost, sub, bare, dotBare, anyPath, pathRe };
+      };
+      const compiledPatternMatches = (compiled, url) => {
+        if (!compiled) return false;
+        if (compiled.all) return url.protocol === "http:" || url.protocol === "https:";
+        if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+        if (compiled.scheme && compiled.scheme !== url.protocol) return false;
+        if (!compiled.wildcardHost) {
+          const name = url.hostname.toLowerCase();
+          if (compiled.sub ? (name !== compiled.bare && !name.endsWith(compiled.dotBare)) : name !== compiled.bare) return false;
+        }
+        if (compiled.anyPath) return true;
+        return compiled.pathRe.test(url.pathname + url.search);
       };
       const hearsOwn = (entry, address) => {
         const filter = entry.filter || {};
@@ -1540,7 +1699,13 @@ enum ExtensionShims {
         if (Array.isArray(filter.types) && !filter.types.includes("xmlhttprequest")) return false;
         let url;
         try { url = new URL(address); } catch (e) { return false; }
-        return Array.isArray(filter.urls) && filter.urls.some((p) => patternMatches(p, url));
+        if (Array.isArray(entry.compiledUrls)) {
+          for (let i = 0; i < entry.compiledUrls.length; i++) {
+            if (compiledPatternMatches(entry.compiledUrls[i], url)) return true;
+          }
+          return false;
+        }
+        return Array.isArray(filter.urls) && filter.urls.some((p) => compiledPatternMatches(compileMatchPattern(p), url));
       };
       // What the browser is asked to say of a fetch it sends: nothing with
       // no listener here, else that it went ("sent"), with its headers
@@ -1823,11 +1988,11 @@ enum ExtensionShims {
       // its frames come and go over a native port.
       if (worker && typeof root.WebSocket === "function" && runtime && typeof runtime.connectNative === "function") {
         const connectNative = runtime.connectNative.bind(runtime);
-        const encode = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
-        const decode = (text) => { const s = atob(text), bytes = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i); return bytes.buffer; };
+        const wsRetryDelays = [10, 25, 50, 100, 250, 500];
         const states = { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 };
         class WebSocket extends EventTarget {
           #port; #state = 0; #queue = Promise.resolve(); #origin; #hello; #closing;
+          #batch = []; #batchBytes = 0; #flushScheduled = false; #pendingBlobs = 0;
           constructor(url, protocols) {
             super();
             let parsed;
@@ -1843,9 +2008,6 @@ enum ExtensionShims {
             this.#hello = { open: this.url, protocols: list, userAgent: navigator.userAgent };
             this.#connect();
           }
-          // WebKit drops what a worker posts on a port it has only just
-          // opened, without a word either way. So the opening is said again,
-          // on the same port, until the browser answers anything at all.
           #connect() {
             const port = connectNative("search.socket");
             let ready = false, tries = 0;
@@ -1854,7 +2016,7 @@ enum ExtensionShims {
               if (ready || this.#state === 3) return;
               if (tries++ >= 20) { this.#fire("error"); this.#closed(1006, "", false); return; }
               try { port.postMessage(this.#hello); } catch (e) {}
-              setTimeout(again, 100 * Math.min(tries, 5));
+              setTimeout(again, wsRetryDelays[Math.min(tries - 1, wsRetryDelays.length - 1)]);
             };
             port.onMessage.addListener((m) => {
               if (!ready) ready = true;
@@ -1880,18 +2042,49 @@ enum ExtensionShims {
           }
           #closed(code, reason, wasClean) {
             this.#state = 3;
+            this.#batch = [];
+            this.#batchBytes = 0;
+            this.bufferedAmount = 0;
             try { this.#port.disconnect(); } catch (e) {}
             this.#fire("close", { code, reason, wasClean });
           }
+          #flushBatch() {
+            this.#flushScheduled = false;
+            if (!this.#batch.length) return;
+            const items = this.#batch;
+            const bytes = this.#batchBytes;
+            this.#batch = [];
+            this.#batchBytes = 0;
+            this.bufferedAmount = Math.max(0, this.bufferedAmount - bytes);
+            if (this.#state === 3) return;
+            try {
+              if (items.length === 1) {
+                const one = items[0];
+                this.#port.postMessage(one[0] === "t" ? { send: one[1] } : { sendBinary: one[1] });
+              } else {
+                this.#port.postMessage({ sendBatch: items });
+              }
+            } catch (e) {}
+          }
           #take(m) {
             if (!m || this.#state === 3) return;
-            // Closed while connecting: the browser may have opened it anyway,
-            // if the close was lost or came before the opening. Say it again.
             if ("opened" in m && this.#state === 2) { try { this.#port.postMessage(this.#closing); } catch (e) {} }
             else if ("opened" in m) { this.protocol = m.opened; this.#state = 1; this.#fire("open"); }
+            else if (Array.isArray(m.batch)) {
+              for (let i = 0; i < m.batch.length; i++) {
+                if (this.#state === 3) break;
+                const entry = m.batch[i];
+                if (!Array.isArray(entry)) continue;
+                if (entry[0] === "t") this.#fire("message", { data: entry[1], origin: this.#origin });
+                else if (entry[0] === "b") {
+                  const buffer = fromBase64Bytes(entry[1]).buffer;
+                  this.#fire("message", { data: this.binaryType === "arraybuffer" ? buffer : new Blob([buffer]), origin: this.#origin });
+                }
+              }
+            }
             else if ("text" in m) this.#fire("message", { data: m.text, origin: this.#origin });
             else if ("binary" in m) {
-              const buffer = decode(m.binary);
+              const buffer = fromBase64Bytes(m.binary).buffer;
               this.#fire("message", { data: this.binaryType === "arraybuffer" ? buffer : new Blob([buffer]), origin: this.#origin });
             }
             else if ("failed" in m) this.#fire("error");
@@ -1900,13 +2093,68 @@ enum ExtensionShims {
           send(data) {
             if (this.#state === 0) throw new DOMException("WebSocket is still in CONNECTING state.", "InvalidStateError");
             if (this.#state !== 1) return;
-            const post = (message) => { try { this.#port.postMessage(message); } catch (e) {} };
-            if (typeof data === "string") { this.#queue = this.#queue.then(() => post({ send: data })); return; }
-            const bytes = data instanceof ArrayBuffer ? Promise.resolve(new Uint8Array(data))
-              : ArrayBuffer.isView(data) ? Promise.resolve(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
-              : data instanceof Blob ? data.arrayBuffer().then((b) => new Uint8Array(b))
-              : Promise.resolve(null);
-            this.#queue = this.#queue.then(() => bytes).then((b) => b ? post({ sendBinary: encode(b) }) : post({ send: String(data) }));
+            const isBlob = typeof Blob === "function" && data instanceof Blob;
+            if (!isBlob && this.#pendingBlobs === 0) {
+              let item, size;
+              if (typeof data === "string") {
+                size = utf8Encoder ? utf8Encoder.encode(data).byteLength : data.length;
+                item = ["t", data];
+              } else if (data instanceof ArrayBuffer) {
+                size = data.byteLength;
+                item = ["b", toBase64Bytes(new Uint8Array(data))];
+              } else if (ArrayBuffer.isView(data)) {
+                size = data.byteLength;
+                item = ["b", toBase64Bytes(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))];
+              } else {
+                const text = String(data);
+                size = utf8Encoder ? utf8Encoder.encode(text).byteLength : text.length;
+                item = ["t", text];
+              }
+              this.bufferedAmount += size;
+              this.#batch.push(item);
+              this.#batchBytes += size;
+              if (!this.#flushScheduled) {
+                this.#flushScheduled = true;
+                scheduleMicrotask(() => this.#flushBatch());
+              }
+              return;
+            }
+            this.#flushBatch();
+            const post = (message, size) => {
+              this.bufferedAmount = Math.max(0, this.bufferedAmount - size);
+              try { this.#port.postMessage(message); } catch (e) {}
+            };
+            if (isBlob) {
+              const size = data.size || 0;
+              this.bufferedAmount += size;
+              this.#pendingBlobs++;
+              const read = data.arrayBuffer().then((b) => new Uint8Array(b));
+              this.#queue = this.#queue.then(() => read).then((b) => {
+                this.#pendingBlobs = Math.max(0, this.#pendingBlobs - 1);
+                post({ sendBinary: toBase64Bytes(b) }, size);
+              }, () => {
+                this.#pendingBlobs = Math.max(0, this.#pendingBlobs - 1);
+                this.bufferedAmount = Math.max(0, this.bufferedAmount - size);
+              });
+              return;
+            }
+            let message, size;
+            if (typeof data === "string") {
+              size = utf8Encoder ? utf8Encoder.encode(data).byteLength : data.length;
+              message = { send: data };
+            } else if (data instanceof ArrayBuffer) {
+              size = data.byteLength;
+              message = { sendBinary: toBase64Bytes(new Uint8Array(data)) };
+            } else if (ArrayBuffer.isView(data)) {
+              size = data.byteLength;
+              message = { sendBinary: toBase64Bytes(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) };
+            } else {
+              const text = String(data);
+              size = utf8Encoder ? utf8Encoder.encode(text).byteLength : text.length;
+              message = { send: text };
+            }
+            this.bufferedAmount += size;
+            this.#queue = this.#queue.then(() => post(message, size));
           }
           close(code, reason) {
             if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) {
@@ -1914,6 +2162,7 @@ enum ExtensionShims {
             }
             if (this.#state >= 2) return;
             this.#state = 2;
+            this.#flushBatch();
             const message = this.#closing = { close: code === undefined ? 1000 : code, reason: reason === undefined ? "" : String(reason) };
             this.#queue = this.#queue.then(() => { try { this.#port.postMessage(message); } catch (e) {} });
           }
@@ -1921,55 +2170,95 @@ enum ExtensionShims {
         for (const [k, v] of Object.entries(states)) { Object.defineProperty(WebSocket, k, { value: v }); Object.defineProperty(WebSocket.prototype, k, { value: v }); }
         Object.defineProperty(root, "WebSocket", { value: WebSocket, configurable: true, writable: true });
       }
-      // A fetch with credentials from the extension's own page or worker to
-      // another site goes through the browser (ExtensionFetch.swift), which
-      // sends it as Chrome does for a host the extension has been granted:
-      // with the site's SameSite=Lax cookies, which WebKit withholds from an
-      // extension's requests. For anything else the browser says "pass", and
-      // WebKit's fetch runs.
       if (runtime && typeof runtime.connectNative === "function" && typeof root.fetch === "function"
           && typeof runtime.getURL === "function" && root.location && root.location.origin + "/" === runtime.getURL("/")) {
         const original = root.fetch;
         const connect = runtime.connectNative.bind(runtime);
-        const encode = (bytes) => { let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
-        const decode = (text) => { const s = atob(text), bytes = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i); return bytes; };
+        const fetchRetryDelays = [10, 25, 50, 100, 250, 500];
         let sequence = 0;
-        // Whether this is the extension's popup page: its fetch then goes
-        // with the cookies of the window the popup was opened from.
         let popupPage = false;
         try {
           const manifest = runtime.getManifest(), action = manifest.action || manifest.browser_action || {};
           popupPage = !worker && typeof action.default_popup === "string" && !!action.default_popup
             && root.location.pathname === new URL(action.default_popup, root.location.origin + "/").pathname;
         } catch (e) {}
-        // What may wait unread in a response's stream before it fails.
         const unreadLimit = 64 * 1024 * 1024;
+        let sharedPort = null, sharedReady = false, syncedRulesVersion = -1, lastSyncMsg = null;
+        const activeFetches = new Map();
+        const textToBytes = (text) => utf8Encoder ? utf8Encoder.encode(text) : fromBase64Bytes(btoa(unescape(encodeURIComponent(text))));
+        const resetSharedPort = () => {
+          sharedPort = null;
+          sharedReady = false;
+          syncedRulesVersion = -1;
+          lastSyncMsg = null;
+        };
+        const ensurePort = () => {
+          if (sharedPort) return sharedPort;
+          const port = connect("search.fetch");
+          sharedPort = port;
+          sharedReady = false;
+          syncedRulesVersion = -1;
+          lastSyncMsg = null;
+          port.onMessage.addListener((m) => {
+            if (!m) return;
+            if (m.ready === true || m.rulesSynced !== undefined) { sharedReady = true; return; }
+            if (m.syncRules !== undefined) {
+              if (!sharedReady && lastSyncMsg) { try { port.postMessage(lastSyncMsg); } catch (e) {} }
+              return;
+            }
+            if (m.fetch && activeFetches.has(m.fetch)) {
+              const entry = activeFetches.get(m.fetch);
+              if (entry && !entry.accepted && !entry.done && entry.bounced++ < 5) {
+                try {
+                  if (!sharedReady && lastSyncMsg) port.postMessage(lastSyncMsg);
+                  port.postMessage(entry.hello);
+                } catch (e) {}
+              }
+              return;
+            }
+            const targetId = m.id || m.accepted;
+            const entry = targetId ? activeFetches.get(targetId) : null;
+            if (!entry || entry.done) return;
+            sharedReady = true;
+            if (m.accepted === entry.id) { entry.accepted = true; clearTimeout(entry.timer); return; }
+            if (m.sent) { entry.accepted = true; clearTimeout(entry.timer); tellOwn(entry.number, m.sent); return; }
+            if (m.pass) { entry.pass(); return; }
+            if (m.head && m.head.opaqueRedirect) { entry.opaqueRedirect(m.head.url); return; }
+            if (m.head) { entry.acceptHead(m.head); return; }
+            if (m.text !== undefined || m.chunk !== undefined) {
+              if (entry.controller) {
+                const bytes = m.text !== undefined ? textToBytes(m.text) : fromBase64Bytes(m.chunk);
+                if (bytes.byteLength) entry.controller.enqueue(bytes);
+                if (entry.controller.desiredSize !== null && -entry.controller.desiredSize > unreadLimit) {
+                  entry.fail(false, true);
+                  return;
+                }
+              }
+              if (m.end) entry.finish();
+              return;
+            }
+            if (m.end) { entry.finish(); return; }
+            if (m.failed) entry.fail(false, false);
+          });
+          port.onDisconnect.addListener(() => {
+            if (sharedPort === port) resetSharedPort();
+            const entries = [...activeFetches.values()];
+            activeFetches.clear();
+            for (const entry of entries) {
+              if (entry.done) continue;
+              if (entry.accepted) entry.fail(false, false);
+              else entry.fallback();
+            }
+          });
+          return port;
+        };
         const fetch = function fetch(input, init) {
           const self = this, args = arguments;
-          // Read cheaply first: only credentials "include" is the browser's,
-          // and "same-origin", the default, too: Chrome counts a granted
-          // host as the extension's own origin, so its cookies go with a
-          // plain fetch there. Save to Notion's popup asks Notion's API so
-          // and, given no session, said "Log in" while its tabs were signed
-          // in. From the worker as from a page: Brandsearch's asks its site
-          // for the account with its token and no word about credentials,
-          // the site lets a request in on its session cookie alone, and
-          // without it answered with its sign-in page, which the panel read
-          // as the account: it stayed grey.
-          // Any other fetch goes on untouched, its body unread.
           let credentials;
           try {
             credentials = init && init.credentials !== undefined ? String(init.credentials)
               : (input instanceof Request ? input.credentials : "same-origin");
           } catch (e) { return original.apply(self, args); }
-          // From the worker, also any fetch to an app on this Mac (localhost,
-          // 127.0.0.1, [::1]): WebKit holds a worker's fetch to CORS even for
-          // a host the extension declares, and an app's local server
-          // (Eagle's, on localhost:41595) sends no CORS headers, as Chrome
-          // never asks for them. The request got there and its answer was
-          // thrown away: "Load failed", and nothing saved to Eagle. The
-          // browser still sends it only if the extension has been granted
-          // the address.
           const loopback = () => {
             try {
               const u = new URL(input instanceof Request ? input.url : String(input), root.location.href);
@@ -1979,91 +2268,115 @@ enum ExtensionShims {
           if (credentials !== "include" && credentials !== "same-origin" && !(worker && loopback())) {
             return original.apply(self, args);
           }
-          // A copy to read, so the page's own Request keeps its body for
-          // WebKit's fetch if the browser passes.
           let request, url;
           try { request = new Request(input instanceof Request ? input.clone() : input, init); url = new URL(request.url); }
           catch (e) { return original.apply(self, args); }
           if (!/^https?:$/.test(url.protocol) || url.origin === root.location.origin) return original.apply(self, args);
           return (async () => {
-            let body = null;
+            let body = null, bodyText = null;
             if (request.method !== "GET" && request.method !== "HEAD") {
-              try { body = encode(new Uint8Array(await request.arrayBuffer())); } catch (e) { return original.apply(self, args); }
+              if (init && typeof init.body === "string") {
+                bodyText = typeof init.body.toWellFormed === "function" ? init.body.toWellFormed() : init.body;
+              } else if (init && typeof URLSearchParams === "function" && init.body instanceof URLSearchParams) {
+                bodyText = init.body.toString();
+              } else if (!(input instanceof Request) && (!init || init.body === undefined || init.body === null)) {
+                body = null;
+              } else {
+                try { body = toBase64Bytes(new Uint8Array(await request.arrayBuffer())); } catch (e) { return original.apply(self, args); }
+              }
             }
             await staticHeadersRead;
             const number = ++sequence, id = number + "-" + Math.random().toString(36).slice(2);
-            const hello = { fetch: id, url: request.url, method: request.method, headers: [...request.headers], body,
-                            redirect: request.redirect, userAgent: navigator.userAgent, credentials, popup: popupPage,
-                            headerRules: headerRules.size ? [...headerRules.values()] : undefined, tell: ownTell() };
+            const rulesVer = headerRulesVersion;
+            const hello = {
+              fetch: id, mux: true, url: request.url, method: request.method, headers: [...request.headers],
+              redirect: request.redirect, userAgent: navigator.userAgent, credentials, popup: popupPage,
+              rulesVersion: rulesVer, tell: ownTell(),
+            };
+            if (bodyText !== null) hello.bodyText = bodyText;
+            else if (body !== null) hello.body = body;
             return await new Promise((resolve, reject) => {
               let port;
-              try { port = connect("search.fetch"); } catch (e) { resolve(original.apply(self, args)); return; }
-              let accepted = false, tries = 0, bounced = 0, controller = null, done = false;
-              const close = () => { try { port.disconnect(); } catch (e) {} };
-              // The browser never took it: WebKit's fetch, as without it. Not
-              // for a request that changes something, which may already have
-              // gone out unanswered: sent twice, a POST would be done twice.
+              try { port = ensurePort(); } catch (e) { resolve(original.apply(self, args)); return; }
               const safe = ["GET", "HEAD", "OPTIONS"].includes(request.method);
-              const fallback = () => {
-                if (done) return;
-                if (!safe) return fail(false);
-                done = true; close(); resolve(original.apply(self, args));
-              };
-              const fail = (abort) => {
-                if (done) return; done = true; close();
-                const error = abort ? new DOMException("The operation was aborted.", "AbortError") : new TypeError("Load failed");
-                if (controller) { try { controller.error(error); } catch (e) {} } else reject(error);
-              };
               const signal = request.signal;
-              if (signal) { if (signal.aborted) return fail(true); signal.addEventListener("abort", () => fail(true)); }
-              const again = () => {
-                if (accepted || done) return;
-                if (tries++ >= 20) return fallback();
-                try { port.postMessage(hello); } catch (e) {}
-                setTimeout(again, 100 * Math.min(tries, 5));
-              };
-              port.onMessage.addListener((m) => {
-                if (!m || done) return;
-                // A worker's first words on a port can come back to it
-                // instead of reaching the browser (see below). Said again
-                // at once rather than at `again`'s next turn, 100 ms on: a
-                // worker's plain fetches are many.
-                if (m.fetch === id) { if (!accepted && bounced++ < 5) { try { port.postMessage(hello); } catch (e) {} } return; }
-                if (m.accepted === id) { accepted = true; return; }
-                // Gone out, and again at each redirect followed: for this
-                // page's or worker's own webRequest listeners (ownRequests).
-                if (m.sent) { accepted = true; tellOwn(number, m.sent); return; }
-                if (m.pass) { done = true; close(); resolve(original.apply(self, args)); return; }
-                if (m.head && m.head.opaqueRedirect) {
-                  // redirect: "manual", as Chrome answers it: a response of
-                  // type opaqueredirect, status 0, nothing readable.
-                  done = true; close();
+              const entry = {
+                id, number, hello, accepted: false, tries: 0, bounced: 0,
+                controller: null, done: false, timer: null, onAbort: null,
+                cleanup() {
+                  clearTimeout(this.timer);
+                  activeFetches.delete(id);
+                  if (signal && this.onAbort) signal.removeEventListener("abort", this.onAbort);
+                },
+                sendCancel() {
+                  if (sharedPort === port) { try { port.postMessage({ cancel: id }); } catch (e) {} }
+                },
+                pass() {
+                  if (this.done) return;
+                  this.done = true; this.cleanup();
+                  resolve(original.apply(self, args));
+                },
+                fallback() {
+                  if (this.done) return;
+                  if (!safe) return this.fail(false, false);
+                  this.done = true; this.cleanup();
+                  resolve(original.apply(self, args));
+                },
+                fail(abort, notifyBrowser) {
+                  if (this.done) return;
+                  this.done = true; this.cleanup();
+                  if (notifyBrowser) this.sendCancel();
+                  const error = abort ? new DOMException("The operation was aborted.", "AbortError") : new TypeError("Load failed");
+                  if (this.controller) { try { this.controller.error(error); } catch (e) {} } else reject(error);
+                },
+                opaqueRedirect(targetUrl) {
+                  if (this.done) return;
+                  this.done = true; this.cleanup();
                   const response = Response.error();
-                  try { Object.defineProperty(response, "type", { value: "opaqueredirect" }); Object.defineProperty(response, "url", { value: m.head.url }); } catch (e) {}
+                  try { Object.defineProperty(response, "type", { value: "opaqueredirect" }); Object.defineProperty(response, "url", { value: targetUrl }); } catch (e) {}
                   resolve(response);
-                  return;
-                }
-                if (m.head) {
-                  accepted = true;
-                  const stream = new ReadableStream({ start(c) { controller = c; }, cancel() { done = true; close(); } },
-                                                    { highWaterMark: 0, size: (chunk) => chunk.byteLength });
-                  const empty = [101, 204, 205, 304].includes(m.head.status) || request.method === "HEAD";
+                },
+                acceptHead(head) {
+                  this.accepted = true;
+                  clearTimeout(this.timer);
+                  const stream = new ReadableStream({
+                    start: (c) => { this.controller = c; },
+                    cancel: () => { if (!this.done) { this.done = true; this.cleanup(); this.sendCancel(); } },
+                  }, { highWaterMark: 0, size: (chunk) => chunk.byteLength });
+                  const empty = [101, 204, 205, 304].includes(head.status) || request.method === "HEAD";
                   let response;
-                  try { response = new Response(empty ? null : stream, { status: m.head.status, statusText: m.head.statusText || "", headers: m.head.headers }); }
-                  catch (e) { return fail(false); }
-                  try { Object.defineProperty(response, "url", { value: m.head.url }); Object.defineProperty(response, "redirected", { value: !!m.head.redirected }); } catch (e) {}
+                  try { response = new Response(empty ? null : stream, { status: head.status, statusText: head.statusText || "", headers: head.headers }); }
+                  catch (e) { this.fail(false, true); return; }
+                  try { Object.defineProperty(response, "url", { value: head.url }); Object.defineProperty(response, "redirected", { value: !!head.redirected }); } catch (e) {}
                   resolve(response);
-                  return;
-                }
-                if (m.chunk) {
-                  if (!controller) return;
-                  controller.enqueue(decode(m.chunk));
-                  if (controller.desiredSize !== null && -controller.desiredSize > unreadLimit) fail(false);
-                }
-                else if (m.end) { done = true; if (controller) { try { controller.close(); } catch (e) {} } close(); }
-                else if (m.failed) fail(false);
-              });
-              port.onDisconnect.addListener(() => { if (done) return; if (accepted) fail(false); else fallback(); });
+                },
+                finish() {
+                  if (this.done) return;
+                  this.done = true; this.cleanup();
+                  if (this.controller) { try { this.controller.close(); } catch (e) {} }
+                },
+              };
+              if (signal) {
+                if (signal.aborted) { entry.fail(true, false); return; }
+                entry.onAbort = () => entry.fail(true, true);
+                signal.addEventListener("abort", entry.onAbort, { once: true });
+              }
+              activeFetches.set(id, entry);
+              if (syncedRulesVersion !== rulesVer) {
+                const syncMsg = { syncRules: rulesVer, rules: headerRules.size ? [...headerRules.values()] : [] };
+                lastSyncMsg = syncMsg;
+                syncedRulesVersion = rulesVer;
+                try { port.postMessage(syncMsg); } catch (e) {}
+              }
+              const again = () => {
+                if (entry.accepted || entry.done) return;
+                if (entry.tries++ >= 20) return entry.fallback();
+                try {
+                  if (!sharedReady && entry.tries > 1 && lastSyncMsg) port.postMessage(lastSyncMsg);
+                  port.postMessage(hello);
+                } catch (e) {}
+                entry.timer = setTimeout(again, fetchRetryDelays[Math.min(entry.tries - 1, fetchRetryDelays.length - 1)]);
+              };
               again();
             });
           })();
@@ -2265,29 +2578,135 @@ enum ExtensionShims {
       // WebKit doesn't bring every message to every page. Not waited for
       // until they say something about one they heard.
       const deaf = new Set();
-      // WebKit's JSON transport may reorder object members; a structured
-      // clone over BroadcastChannel keeps their insertion order. Both must
-      // name the same message, including inside arrays and nested objects.
-      const messageJSON = (message) => JSON.stringify(message, (_, value) =>
-        value && typeof value === "object" && !Array.isArray(value)
-          ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]])) : value);
-      const keyOf = (message) => { try { const k = messageJSON(message); return k && k.length < 4000 ? k : null; } catch (e) { return null; } };
+      const boundedMessageJSON = (value, maxLen) => {
+        let out = "";
+        const seen = new Set();
+        const push = (chunk) => {
+          out += chunk;
+          return out.length <= maxLen;
+        };
+        const visit = (v, key) => {
+          if (v !== null && typeof v === "object" && typeof v.toJSON === "function") v = v.toJSON(key);
+          if (v === null) return push("null");
+          const kind = typeof v;
+          if (kind === "boolean") return push(v ? "true" : "false");
+          if (kind === "number") return push(Number.isFinite(v) ? String(v) : "null");
+          if (kind === "string") return push(JSON.stringify(v));
+          if (kind !== "object") return false;
+          if (v instanceof String) return push(JSON.stringify(String(v)));
+          if (v instanceof Number) { const n = Number(v); return push(Number.isFinite(n) ? String(n) : "null"); }
+          if (v instanceof Boolean) return push(v.valueOf() ? "true" : "false");
+          if (seen.has(v)) throw new TypeError("Circular");
+          seen.add(v);
+          try {
+            if (Array.isArray(v)) {
+              if (!push("[")) return false;
+              for (let i = 0; i < v.length; i++) {
+                if (i > 0 && !push(",")) return false;
+                const item = v[i];
+                const t = typeof item;
+                if (item === undefined || t === "function" || t === "symbol") {
+                  if (!push("null")) return false;
+                } else if (!visit(item, String(i))) return false;
+              }
+              return push("]");
+            }
+            if (!push("{")) return false;
+            const keys = Object.keys(v).sort();
+            let first = true;
+            for (let i = 0; i < keys.length; i++) {
+              const k = keys[i];
+              const item = v[k];
+              const t = typeof item;
+              if (item === undefined || t === "function" || t === "symbol") continue;
+              if (!first && !push(",")) return false;
+              first = false;
+              if (!push(JSON.stringify(k) + ":")) return false;
+              if (!visit(item, k)) return false;
+            }
+            return push("}");
+          } finally {
+            seen.delete(v);
+          }
+        };
+        try {
+          if (value === undefined || typeof value === "function" || typeof value === "symbol") return null;
+          return visit(value, "") ? out : null;
+        } catch (e) {
+          return null;
+        }
+      };
+      const canonicalFingerprint = (value) => {
+        let h1 = 0x811c9dc5, h2 = 0x9e3779b9, len = 0;
+        const mix = (code) => {
+          h1 = Math.imul(h1 ^ (code & 0xff), 0x01000193);
+          h2 = Math.imul(h2 ^ ((code >>> 8) ^ (code & 0xff)), 0x85ebca6b);
+          len++;
+        };
+        const mixStr = (s) => {
+          mix(0x53);
+          mix(s.length & 0xff);
+          mix((s.length >>> 8) & 0xff);
+          for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i));
+        };
+        const seen = new Set();
+        const visit = (v, key) => {
+          if (v !== null && typeof v === "object" && typeof v.toJSON === "function") v = v.toJSON(key);
+          if (v === null) { mix(0x4e); return; }
+          const kind = typeof v;
+          if (kind === "boolean") { mix(v ? 0x54 : 0x46); return; }
+          if (kind === "number") { mixStr(Number.isFinite(v) ? String(v) : "null"); return; }
+          if (kind === "string") { mixStr(v); return; }
+          if (kind !== "object") { mix(0x55); return; }
+          if (v instanceof String) { mixStr(String(v)); return; }
+          if (v instanceof Number) { const n = Number(v); mixStr(Number.isFinite(n) ? String(n) : "null"); return; }
+          if (v instanceof Boolean) { mix(v.valueOf() ? 0x54 : 0x46); return; }
+          if (seen.has(v)) throw new TypeError("Circular");
+          seen.add(v);
+          try {
+            if (Array.isArray(v)) {
+              mix(0x5b);
+              for (let i = 0; i < v.length; i++) {
+                const item = v[i];
+                const t = typeof item;
+                if (item === undefined || t === "function" || t === "symbol") mix(0x4e);
+                else visit(item, String(i));
+                mix(0x2c);
+              }
+              mix(0x5d);
+              return;
+            }
+            mix(0x7b);
+            const keys = Object.keys(v).sort();
+            for (let i = 0; i < keys.length; i++) {
+              const k = keys[i];
+              const item = v[k];
+              const t = typeof item;
+              if (item === undefined || t === "function" || t === "symbol") continue;
+              mixStr(k);
+              mix(0x3a);
+              visit(item, k);
+              mix(0x2c);
+            }
+            mix(0x7d);
+          } finally {
+            seen.delete(v);
+          }
+        };
+        try {
+          if (value === undefined || typeof value === "function" || typeof value === "symbol") return null;
+          visit(value, "");
+          return (h1 >>> 0).toString(16).padStart(8, "0") + ":" + (h2 >>> 0).toString(16).padStart(8, "0") + ":" + len;
+        } catch (e) {
+          return null;
+        }
+      };
+      const keyOf = (message) => boundedMessageJSON(message, 3999);
       const tell = (message, verdict, heard) => {
         const key = channel && keyOf(message);
         if (key) channel.postMessage({ key, from: background ? "worker" : me, verdict, heard, at: Date.now() });
       };
-      // WebKit hands none of the extension's pages a message its worker or another of its pages sent, and Bitwarden's
-      // sync and passkey window wait on those. so each one also goes over the channel, and a page that didn't hear it
-      // from WebKit takes it from there.
-      // Each message's copies are paired by count, keyed on all of it, and
-      // only with what the extension's own pages and worker sent: one WebKit
-      // delivered cancels one relayed copy still to come, and one relayed
-      // cancels a late one from WebKit. A content script's message, however
-      // alike, is never taken for one, and an unpaired copy is forgotten
-      // after a few seconds (Security).
-      const relayKey = (message) => {
-        try { const text = messageJSON(message); return text === undefined ? null : text; } catch (e) { return null; }
-      };
+      const relayKey = (message) => canonicalFingerprint(message);
       const ownPlace = (() => { try { return runtime.getURL(""); } catch (e) { return ""; } })();
       const fromOwnPages = (sender) => !!sender && sender.id === runtime.id && typeof sender.url === "string" && !!ownPlace
         && (sender.url + "/").startsWith(ownPlace.replace(/\/$/, "") + "/");
@@ -2304,19 +2723,17 @@ enum ExtensionShims {
       // (see `answeredByWorker`). Not one too big to keep a copy of.
       const answering = new Map();
       const answers = (message) => {
-        const key = relayKey(message);
-        if (!key || key.length > 20000) return;
+        const key = boundedMessageJSON(message, 20000);
+        if (!key) return;
         const now = Date.now();
         for (const [k, at] of answering) { if (now - at > 60000) answering.delete(k); else break; }
         if (answering.size > 200) answering.delete(answering.keys().next().value);
         answering.delete(key);
         answering.set(key, now);
       };
-      // Asked from a framed page: a moment first, for the worker to hear the
-      // message too, then a few times more while it hasn't said it answers.
       const answeredByWorker = (message, then) => {
-        const key = relayKey(message);
-        if (!key || key.length > 20000 || !runtime) return;
+        const key = boundedMessageJSON(message, 20000);
+        if (!key || !runtime) return;
         let tries = 0;
         const ask = () => Promise.resolve(Object.getPrototypeOf(runtime).sendMessage.call(runtime, { __searchAnswers: key }))
           .catch(() => null)
@@ -2369,8 +2786,8 @@ enum ExtensionShims {
           if (expected.size === 0 || everyEmpty()) settle(undefined);
         });
         try {
-          const value = JSON.parse(JSON.stringify(message));
-          channel.postMessage({ relay: value, from: me, url: location.href, replyTo: id });
+          const value = toJSONValue(message, null, "");
+          channel.postMessage({ relay: value, fp: key, from: me, url: location.href, replyTo: id });
         } catch (e) { settle(undefined); }
         return { answer, cancel: () => settle(undefined), alone: () => { if (!held) settle(undefined); } };
       };
@@ -2399,7 +2816,7 @@ enum ExtensionShims {
             return;
           }
           if (data.relay !== undefined) {
-            const key = relayKey(data.relay);
+            const key = typeof data.fp === "string" ? data.fp : relayKey(data.relay);
             if (!background && deliverRelayed) setTimeout(() => {
               if (key && pending(heardNatively, key)) { count(heardNatively, key, -1); return; }
               if (key) count(heardRelayed, key, 1);
@@ -2407,9 +2824,7 @@ enum ExtensionShims {
               const respond = (value) => {
                 replied = true;
                 if (!data.replyTo) return;
-                // runtime messaging carries JSON, even though this channel
-                // can clone more. Preserve the native API's value types.
-                try { value = value === undefined ? undefined : JSON.parse(JSON.stringify(value)); }
+                try { value = value === undefined ? undefined : toJSONValue(value, null, ""); }
                 catch (e) { value = undefined; }
                 channel.postMessage({ replyTo: data.replyTo, to: data.from, from: me, value });
               };
@@ -2488,12 +2903,8 @@ enum ExtensionShims {
       // message channel: a listener on every extension page is someone the
       // worker waits on for every message.
       let noteBlob = () => {};
-      const blobChunkSize = 192 * 1024;
-      const blobEncode = (bytes) => {
-        let text = "";
-        for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
-        return btoa(text);
-      };
+      const blobChunkSize = 768 * 1024;
+      const blobEncode = toBase64Bytes;
       if (!inContent && typeof URL?.createObjectURL === "function") {
         const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
         put(URL, "createObjectURL", function (value) {
@@ -3139,9 +3550,7 @@ enum ExtensionShims {
               // past half a gigabyte it is refused, not tried (Security).
               if (blob.size > 512 * 1024 * 1024) throw new Error("This file is too large to save from an extension's worker (over 512 MB).");
               const bytes = new Uint8Array(await blob.arrayBuffer());
-              let binary = "";
-              for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-              request = { ...options, url: "data:" + (blob.type || "application/octet-stream") + ";base64," + btoa(binary) };
+              request = { ...options, url: "data:" + (blob.type || "application/octet-stream") + ";base64," + toBase64Bytes(bytes) };
             }
             const id = await start.call(downloads, request, ...rest);
             const deadline = Date.now() + 120000;
@@ -4424,19 +4833,24 @@ enum ExtensionShims {
       // and took every iCloud session cookie with its answer, so the
       // icloud.com tab was signed out a second after signing in (#2022).
       const readStaticHeaders = () => {
-        if (!dnr || !((manifest && manifest.declarative_net_request) || {}).rule_resources) return Promise.resolve();
-        // A fetch waits on this: never for more than two seconds.
+        if ("__SEARCH_HAS_STATIC_HEADER_RULES__" === "no" || !dnr || !((manifest && manifest.declarative_net_request) || {}).rule_resources) return Promise.resolve();
         const late = new Promise((resolve) => setTimeout(resolve, 2000));
         return Promise.race([late, native("dnr.staticHeaderRules", []).then((sets) => {
           if (!sets || !Object.keys(sets).length) return;
           return Promise.resolve(typeof dnr.getEnabledRulesets === "function" ? dnr.getEnabledRulesets() : Object.keys(sets)).then((enabled) => {
-            for (const key of [...headerRules.keys()]) if (key.startsWith("static:")) headerRules.delete(key);
+            let changed = false;
+            for (const key of [...headerRules.keys()]) {
+              if (key.startsWith("static:")) { headerRules.delete(key); changed = true; }
+            }
             for (const set of enabled || []) {
               for (const rule of sets[set] || []) {
+                if (!matchesOwnFetchCondition(rule)) continue;
                 if (headerRules.size >= 500) break;
                 headerRules.set("static:" + set + ":" + rule.id, rule);
+                changed = true;
               }
             }
+            if (changed) bumpHeaderRules();
           });
         }).catch(() => {})]);
       };
@@ -4522,32 +4936,47 @@ enum ExtensionShims {
           };
           const p = ready.then(() => attempt(options, 100));
           p.then(built, () => {});
-          // Its request-header rules, as it wrote them, for its own fetches
-          // the browser sends (see headerRules) — with its allow rules, which
-          // outrank them by priority — once WebKit has the update. Only
-          // rules WebKit kept: one it dropped whole doesn't apply anywhere.
-          p.then(() => (rawGet[name] ? rawGet[name]() : Promise.resolve([]))).then((all) => {
-            const present = new Set(all.map((r) => r.id));
-            const kept = (id) => present.has(id) || all.some((r) => madeFrom(r.id, present) === id);
-            for (const id of (given && given.removeRuleIds) || []) headerRules.delete(name + ":" + id);
-            for (const rule of (given && given.addRules) || []) {
-              const type = rule && rule.action && rule.action.type;
-              if (!(type === "modifyHeaders" && Array.isArray(rule.action.requestHeaders)) && type !== "allow") continue;
-              if (!kept(rule.id)) continue;
-              const regex = rule.condition && rule.condition.regexFilter;
-              if (typeof regex === "string" && (regex.length > 2048 || /\\[1-9]|\\k<|\(\?<?[=!]/.test(regex))) {
-                try { native("debug.error", ["declarativeNetRequest: rule " + rule.id + " isn't applied to requests the browser sends — its regexFilter is one Chrome wouldn't take"]).catch(() => {}); } catch (x) {}
-                continue;
-              }
-              if (headerRules.size >= 500 && !headerRules.has(name + ":" + rule.id)) {
-                if (!headerRules.full) {
-                  headerRules.full = true;
-                  try { native("debug.error", ["declarativeNetRequest: header rules beyond 500 aren't applied to requests the browser sends"]).catch(() => {}); } catch (x) {}
-                }
-                continue;
-              }
-              try { headerRules.set(name + ":" + rule.id, JSON.parse(JSON.stringify(rule))); } catch (e) {}
+          p.then(() => {
+            let removed = false;
+            for (const id of (given && given.removeRuleIds) || []) {
+              if (headerRules.delete(name + ":" + id)) removed = true;
             }
+            if (removed) bumpHeaderRules();
+            const relevantAdds = ((given && given.addRules) || []).filter((rule) => {
+              const type = rule && rule.action && rule.action.type;
+              return ((type === "modifyHeaders" && Array.isArray(rule.action.requestHeaders)) || type === "allow")
+                && matchesOwnFetchCondition(rule);
+            });
+            if (!relevantAdds.length) return;
+            return (rawGet[name] ? rawGet[name]() : Promise.resolve([])).then((all) => {
+              const present = new Set(all.map((r) => r.id));
+              const keptBaseIds = new Set(present);
+              for (let i = 0; i < all.length; i++) {
+                const from = madeFrom(all[i].id, present);
+                if (from !== null) keptBaseIds.add(from);
+              }
+              let added = false;
+              for (const rule of relevantAdds) {
+                if (!keptBaseIds.has(rule.id)) continue;
+                const regex = rule.condition && rule.condition.regexFilter;
+                if (typeof regex === "string" && (regex.length > 2048 || /\\[1-9]|\\k<|\(\?<?[=!]/.test(regex))) {
+                  try { native("debug.error", ["declarativeNetRequest: rule " + rule.id + " isn't applied to requests the browser sends — its regexFilter is one Chrome wouldn't take"]).catch(() => {}); } catch (x) {}
+                  continue;
+                }
+                if (headerRules.size >= 500 && !headerRules.has(name + ":" + rule.id)) {
+                  if (!headerRules.full) {
+                    headerRules.full = true;
+                    try { native("debug.error", ["declarativeNetRequest: header rules beyond 500 aren't applied to requests the browser sends"]).catch(() => {}); } catch (x) {}
+                  }
+                  continue;
+                }
+                try {
+                  headerRules.set(name + ":" + rule.id, toJSONValue(rule, null, ""));
+                  added = true;
+                } catch (e) {}
+              }
+              if (added) bumpHeaderRules();
+            });
           }).catch(() => {});
           // In a test run, an update that still fails is said, not only
           // handed back to an extension that may drop it.
@@ -4569,12 +4998,18 @@ enum ExtensionShims {
             Promise.resolve(rawUpdate[name]({ removeRuleIds: stale.map((r) => r.id), addRules: stale.flatMap((r) => splitFrames(r, present)) }))
               .then(built, (e) => { if (__SEARCH_VERBOSE__) try { native("debug.error", ["declarativeNetRequest: frame rules not split — " + (e && e.message)]).catch(() => {}); } catch (x) {} });
           }
+          let loadedHeaders = false;
           for (const rule of all || []) {
             const key = name + ":" + rule.id;
             const type = rule && rule.action && rule.action.type;
             if (((type === "modifyHeaders" && Array.isArray(rule.action.requestHeaders)) || type === "allow")
-                && !headerRules.has(key) && headerRules.size < 500) headerRules.set(key, rule);
+                && matchesOwnFetchCondition(rule)
+                && !headerRules.has(key) && headerRules.size < 500) {
+              headerRules.set(key, rule);
+              loadedHeaders = true;
+            }
           }
+          if (loadedHeaders) bumpHeaderRules();
         }, () => {});
       }
 
@@ -4632,9 +5067,26 @@ enum ExtensionShims {
           return patterns.map((regexFilter, k) => ({ ...r, id: keptBase + r.id * keptStride + k,
             ...(regexFilter === undefined ? {} : { condition: { ...c, regexFilter } }) }));
         };
-        const canonical = (v) => Array.isArray(v) ? v.map(canonical) : v && typeof v === "object"
-          ? Object.fromEntries(Object.keys(v).sort().filter((k) => v[k] !== undefined).map((k) => [k, canonical(v[k])])) : v;
-        const alike = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+        const deepEqual = (a, b) => {
+          if (a === b) return true;
+          if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+          if (Array.isArray(a)) {
+            if (!Array.isArray(b) || a.length !== b.length) return false;
+            for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
+            return true;
+          }
+          if (Array.isArray(b)) return false;
+          let countA = 0, countB = 0;
+          for (const k in a) {
+            if (!Object.prototype.hasOwnProperty.call(a, k) || a[k] === undefined) continue;
+            countA++;
+            if (!Object.prototype.hasOwnProperty.call(b, k) || b[k] === undefined || !deepEqual(a[k], b[k])) return false;
+          }
+          for (const k in b) {
+            if (Object.prototype.hasOwnProperty.call(b, k) && b[k] !== undefined) countB++;
+          }
+          return countA === countB;
+        };
         // What is kept, by kept id, as WebKit hands it back (unchanged: it
         // gives rules back exactly as they were given).
         const keptNow = () => rawGet.updateDynamicRules().then((all) => new Map(all.filter((r) => isKept(r.id)).map((r) => [r.id, r])));
@@ -4651,8 +5103,15 @@ enum ExtensionShims {
         // The rules the extension means to have kept, by kept id; WebKit is
         // told only where they differ from what is kept already.
         const settle = async (want, have) => {
-          const remove = [...have.keys()].filter((id) => !want.has(id) || !alike(have.get(id), want.get(id)));
-          const add = [...want.values()].filter((r) => !have.has(r.id) || !alike(have.get(r.id), r));
+          const remove = [], add = [];
+          for (const [id, oldRule] of have) {
+            const nextRule = want.get(id);
+            if (!nextRule) remove.push(id);
+            else if (!deepEqual(oldRule, nextRule)) { remove.push(id); add.push(nextRule); }
+          }
+          for (const [id, nextRule] of want) {
+            if (!have.has(id)) add.push(nextRule);
+          }
           if (remove.length || add.length) await plainUpdateDynamic({ removeRuleIds: remove, addRules: add });
           await given(want.size > 0);
         };
@@ -4932,7 +5391,8 @@ enum ExtensionShims {
           // Kept for the extension's own fetches too (ownRequests), added
           // late or not: the worker is awake when it fetches.
           if (own && typeof listener === "function" && !own.some((e) => e.listener === listener)) {
-            own.push({ listener, filter, spec: Array.isArray(spec) ? spec.slice() : [] });
+            const compiledUrls = filter && Array.isArray(filter.urls) ? filter.urls.map(compileMatchPattern).filter(Boolean) : [];
+            own.push({ listener, filter, compiledUrls, spec: Array.isArray(spec) ? spec.slice() : [] });
           }
           const heard = key === "onCompleted" ? watchTabs(listener, filter, spec) : lined(listener);
           try {
@@ -7144,15 +7604,20 @@ enum ExtensionShims {
                     "age": owner.loadedAt[id].map { Date().timeIntervalSince($0) } ?? 0,
                     "spilled": owner.sessionRulesSpilled.contains(id)]
 
-        // The request-header rules of its manifest's rulesets, by ruleset
-        // (see staticHeaderRules); the shim keeps those of the enabled ones.
         case "dnr.staticHeaderRules":
             let manifest = context.webExtension.manifest
             let version = context.webExtension.version ?? ""
             if let kept = staticHeaders[id], kept.version == version { return kept.sets }
             let folder = Extensions.folder(for: id)
             nonisolated(unsafe) let given = manifest
-            let sets = await Task.detached { staticHeaderRules(given, in: folder) }.value
+            let sets = await Task.detached {
+                let cacheURL = folder.appendingPathComponent(staticHeadersFile)
+                if let data = try? Data(contentsOf: cacheURL),
+                   let decoded = (try? JSONSerialization.jsonObject(with: data)) as? [String: [[String: Any]]] {
+                    return decoded
+                }
+                return staticHeaderRules(given, in: folder)
+            }.value
             staticHeaders[id] = (version, sets)
             return sets
 
