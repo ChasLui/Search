@@ -9,10 +9,12 @@ across four launches of a world of its own (SEARCH_PROBE=session-kept):
     1  a session rule stops what it should; getSessionRules lists it and
        getDynamicRules doesn't, even beside a dynamic rule of the same id;
        one whose regex the shim splits is kept all the same, listed once;
-       a redirect whose regexSubstitution says \\1 isn't split
+       a redirect whose regexSubstitution says \\2, with a group inside a
+       choice, isn't split
     2  after a relaunch the session reads as empty, as Chrome's does, while
-       the kept rule still stops requests; given again unchanged, WebKit
-       compiles nothing; taken away, requests go through. A second
+       the kept rule still stops requests; rules taken away before the set
+       is given (AdGuard's start) change nothing kept; given again
+       unchanged, WebKit compiles nothing; taken away, requests go through. A second
        extension, whose worker WebKit never starts at launch, sets one too
     3  not given again, the kept rule goes 30 s after the extension loaded;
        the second extension's goes too, Search starting its worker to take
@@ -74,11 +76,13 @@ DYNAMIC_RULE = {"id": 7, "priority": 1, "action": {"type": "block"},
 # per choice, kept together under this rule's id.
 SPLIT_RULE = {"id": 8, "priority": 1, "action": {"type": "block"},
               "condition": {"regexFilter": f"^http://localhost:{ADS_PORT}/(one|two)\\.js", "resourceTypes": ["xmlhttprequest"]}}
-# The same choice in a redirect that says \1: split, "one" would have no
-# group for it. Left whole, as the plain way leaves it, for WebKit to refuse.
+# A choice with a group inside it, in a redirect that says \2: split, "two"
+# would have no second group. Left whole, as the plain way leaves it, for
+# WebKit to refuse. (A choice with no group inside is split, its own group
+# kept: dnr_redirect_groups.py.)
 BACKREF_RULE = {"id": 9, "priority": 1,
-                "action": {"type": "redirect", "redirect": {"regexSubstitution": f"http://localhost:{ADS_PORT}/\\1.txt"}},
-                "condition": {"regexFilter": f"^http://localhost:{ADS_PORT}/(one|two)\\.js", "resourceTypes": ["xmlhttprequest"]}}
+                "action": {"type": "redirect", "redirect": {"regexSubstitution": f"http://localhost:{ADS_PORT}/\\2.txt"}},
+                "condition": {"regexFilter": f"^http://localhost:{ADS_PORT}/(o(n)e|two)\\.js", "resourceTypes": ["xmlhttprequest"]}}
 QUIET_RULE = {"id": 3, "priority": 1, "action": {"type": "block"},
               "condition": {"urlFilter": f"|http://localhost:{ADS_PORT}/quiet.js", "resourceTypes": ["xmlhttprequest", "script", "other"]}}
 
@@ -185,7 +189,7 @@ def main():
         dnr("await dnr.updateSessionRules({ addRules: [%s] })" % json.dumps(SPLIT_RULE))
         t.ok("a rule the shim splits is listed once, under its own id", ids(dnr("return await dnr.getSessionRules()")) == [7, 8])
         dnr("await dnr.updateSessionRules({ addRules: [%s] })" % json.dumps(BACKREF_RULE))
-        t.ok("a redirect that says \\1 isn't split: WebKit refuses it whole", ids(dnr("return await dnr.getSessionRules()")) == [7, 8])
+        t.ok("a redirect whose \\2 a split would renumber isn't split: WebKit refuses it whole", ids(dnr("return await dnr.getSessionRules()")) == [7, 8])
         t.ok("the ad is still stopped", becomes("blocked"))
         b.quit()
 
@@ -195,6 +199,12 @@ def main():
         t.ok("the kept rule stops the ad meanwhile", becomes("blocked"))
         time.sleep(3)
         before = compiled()
+        # AdGuard's start (idea 1030): rules it believes left taken away one
+        # by one, before the set is given. Not the set: nothing kept goes.
+        dnr("await dnr.updateSessionRules({ removeRuleIds: [8] }); await dnr.updateSessionRules({ removeRuleIds: [99] })")
+        time.sleep(3)
+        t.ok("taking rules away before the set is given: WebKit compiled nothing", before[0] is not None and before == compiled(), (before, compiled()))
+        t.ok("…and the kept rule still stops the ad", becomes("blocked"))
         dnr("await dnr.updateSessionRules({ addRules: [%s, %s] })" % (json.dumps(SESSION_RULE), json.dumps(SPLIT_RULE)))
         time.sleep(3)
         after = compiled()

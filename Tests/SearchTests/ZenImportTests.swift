@@ -166,6 +166,30 @@ final class ZenImportTests: XCTestCase {
         XCTAssertEqual(sidebar.pinnedCount, 7)
     }
 
+    func testZenSplitViewsPointingInACircleStillImport() throws {
+        let top: [String: Any] = [
+            "spaces": [["uuid": "{work}", "name": "Work"]],
+            "folders": [
+                ["id": "s", "splitViewGroup": true, "parentId": "s"],
+                ["id": "s1", "splitViewGroup": true, "parentId": "s2"],
+                ["id": "s2", "splitViewGroup": true, "parentId": "s1"],
+            ],
+            "tabs": [
+                ["entries": [["url": "https://self.example/", "title": "Self"]], "index": 1, "pinned": true,
+                 "zenWorkspace": "{work}", "groupId": "s"],
+                ["entries": [["url": "https://pair.example/", "title": "Pair"]], "index": 1, "pinned": true,
+                 "zenWorkspace": "{work}", "groupId": "s1"],
+            ],
+        ]
+        let sidebar = try XCTUnwrap(Zen.parse(top))
+        let work = try XCTUnwrap(sidebar.spaces.first)
+        guard work.pinned.count == 2, case .item(let me) = work.pinned[0], case .item(let pair) = work.pinned[1] else {
+            return XCTFail("the pages should sit at the top of the space: \(work.pinned)")
+        }
+        XCTAssertEqual(me.url.absoluteString, "https://self.example/")
+        XCTAssertEqual(pair.url.absoluteString, "https://pair.example/")
+    }
+
     func testZenProfileReadsTheFileThenItsBackups() throws {
         let profile = scratch.appendingPathComponent("abc.Default (release)", isDirectory: true)
         try FileManager.default.createDirectory(at: profile.appendingPathComponent("zen-sessions-backup"), withIntermediateDirectories: true)
@@ -244,6 +268,27 @@ final class ZenImportTests: XCTestCase {
         XCTAssertEqual(sidebar.spaces[0].symbol, "chevron.left.forwardslash.chevron.right")
         XCTAssertEqual(Arc.count(sidebar.spaces[0].pinned), 1)
         XCTAssertEqual(sidebar.favorites.map(\.title), ["Chat"], "\"true\", as older Zen wrote it, is an Essential")
+    }
+
+    /// Open tabs read from the session store, which names no space, still
+    /// go to their own spaces: the names come from where the spaces were
+    /// read (#1872).
+    func testOpenTabsFromTheSessionStoreKeepTheirSpaces() throws {
+        let profile = scratch.appendingPathComponent("named", isDirectory: true)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        let workspaces: [String: Any] = ["workspaces": [["uuid": "{a}", "name": "Work"], ["uuid": "{b}", "name": "Home"]]]
+        try JSONSerialization.data(withJSONObject: workspaces).write(to: profile.appendingPathComponent("zen-workspaces.json"))
+        let store: [String: Any] = ["windows": [["tabs": [
+            ["entries": [["url": "https://work.example/", "title": "Work page"]], "index": 1, "zenWorkspace": "{a}"],
+            ["entries": [["url": "https://home.example/", "title": "Home page"]], "index": 1, "zenWorkspace": "{b}"],
+        ]]]]
+        try Self.mozlz4(json: store).write(to: profile.appendingPathComponent("sessionstore.jsonlz4"))
+        var read = MozillaSession.read(try XCTUnwrap(MozillaSession.store(in: profile)), leavingPins: true)
+        XCTAssertTrue(read.spacesUnnamed, "the store names no space")
+        Zen.nameSpaces(of: &read, inProfile: profile)
+        XCTAssertFalse(read.spacesUnnamed)
+        let spaces = read.windows.joined().map { $0.space.flatMap { read.spaceNames[$0] } }
+        XCTAssertEqual(spaces, ["Work", "Home"])
     }
 
     // MARK: - colours

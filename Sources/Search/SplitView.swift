@@ -7,8 +7,15 @@ import SwiftUI
 /// stage says the pages are.
 struct SplitStage: View {
     @ObservedObject var browser: Browser
+    /// Told when the page of a space on its way in is to be drawn
+    /// (Browser.aheadDrawn): watched here alone, so nothing else is drawn
+    /// again for it.
+    @ObservedObject var aheadDrawn: SwipeSide
     /// Each page's corners, as a card (see CardEdge).
     var corner: CGFloat = 0
+    /// Their top two square, under the rows above the page inside the card
+    /// (Toolbar).
+    var squareTop = false
     /// The page lent to WebKit's full screen window, as the window has it:
     /// told with the rest of the chrome, in the same pass (see
     /// ContentView.immersing), never on the stage's own.
@@ -18,6 +25,9 @@ struct SplitStage: View {
     @State private var frames: [Tab.ID: CGRect] = [:]
     /// The page under the pointer, with two up.
     @State private var hovered: Tab.ID?
+    /// The pointer is on a page's controls (SplitControls.swift): they stay
+    /// up even where the stage no longer says it is over that page.
+    @State private var onControls: Tab.ID?
 
     var body: some View {
         // The page of a space on its way in, already (Browser.pageAhead).
@@ -51,17 +61,37 @@ struct SplitStage: View {
             accounts: browser.suggesting.map { (browser, $0) },
             pairing: browser.applePairing.map { (browser, $0) },
             corner: corner,
-            immersed: immersed
+            squareTop: squareTop,
+            immersed: immersed,
+            transparent: browser.homeBehindChrome
         )
         .overlay(alignment: .topLeading) {
             ZStack(alignment: .topLeading) {
                 ForEach(shown) { tab in
                     if let frame = frames[tab.id] {
                         PaneLayers(browser: browser, tab: tab, paired: shown.count > 1, width: frame.width,
-                                   hovered: hovered == tab.id, corner: corner)
+                                   hovered: hovered == tab.id, corner: corner, squareTop: squareTop)
                             .frame(width: frame.width, height: frame.height)
                             .offset(x: frame.minX, y: frame.minY)
                     }
+                }
+                // Move, take out or close the page under the pointer, with
+                // Settings › Keyboard & Mouse › Controls over a page in Split
+                // View on. Not while a tab is carried over the pages.
+                if browser.prefs.splitControls, split != nil, shown.count > 1, drag.preview == nil {
+                    ZStack(alignment: .topLeading) {
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { index, tab in
+                            if let frame = frames[tab.id], hovered == tab.id || onControls == tab.id {
+                                SplitPaneControls(browser: browser, tab: tab, index: index, count: shown.count)
+                                    .onHover { on in onControls = on ? tab.id : (onControls == tab.id ? nil : onControls) }
+                                    .frame(width: frame.width)
+                                    .padding(.top, 8)
+                                    .offset(x: frame.minX, y: frame.minY)
+                                    .transition(.opacity)
+                            }
+                        }
+                    }
+                    .animation(Motion.quick, value: hovered)
                 }
                 // Over a page it could split, before the hand is at an edge
                 // or has stopped: where letting go would split it. Gone once
@@ -90,13 +120,13 @@ struct SplitStage: View {
     }
 }
 
-/// A page's two edges while a tab is carried over it: the bands that split
-/// it, as wide as TabDrag reads them, faint, so the page shows through. Over
-/// the middle, letting go splits nothing; this says so before it happens.
-private struct SplitDropHint: View {
+/// A page's two sides while a tab is carried over it: the bands that split
+/// it, as wide as TabDrag reads them, tinted with the accent colour and
+/// outlined so they show on any page, white or dark, and the page shows
+/// through. Over the middle, letting go splits nothing; this says so before
+/// it happens. They were white at a third, which a white page swallowed.
+struct SplitDropHint: View {
     let width: CGFloat
-
-    private var band: CGFloat { min(width / 2, max(TabDrag.band, width * TabDrag.bandShare)) }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -107,17 +137,36 @@ private struct SplitDropHint: View {
     }
 
     private var edge: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Palette.ground.opacity(0.35))
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Palette.ink.opacity(0.18), lineWidth: 1)
+        SplitDropMark(emphasis: false) {
             Image(systemName: "rectangle.split.2x1")
-                .font(.system(size: 15))
-                .foregroundStyle(Palette.ink.opacity(0.4))
+                .font(.system(size: 15, weight: .medium))
         }
         .padding(6)
-        .frame(width: band)
+        .frame(width: TabDrag.band(for: width))
+    }
+}
+
+/// A place a carried tab would go, seen on any page: an accent tint, an
+/// accent outline, and a thin dark and light rim around it that one or the
+/// other of shows against whatever the page is. `emphasis`: where it will go,
+/// not only where it could.
+struct SplitDropMark<Label: View>: View {
+    let emphasis: Bool
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        ZStack {
+            shape.fill(Color.accentColor.opacity(emphasis ? 0.22 : 0.14))
+            shape.strokeBorder(Color.black.opacity(0.28), lineWidth: emphasis ? 4.5 : 3.5)
+            shape.strokeBorder(Color.white.opacity(0.7), lineWidth: emphasis ? 3.5 : 2.5)
+            shape.strokeBorder(Color.accentColor.opacity(emphasis ? 1 : 0.85), lineWidth: emphasis ? 2.5 : 1.5)
+            label()
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule(style: .continuous).fill(Palette.ground.opacity(0.85)))
+        }
     }
 }
 
@@ -132,6 +181,7 @@ private struct PaneLayers: View {
     var hovered = false
     /// The page's corners, for Search's own pages drawn here (see InternalPages.swift).
     var corner: CGFloat = 0
+    var squareTop = false
 
     private var focused: Bool { browser.activeID == tab.id }
 
@@ -160,13 +210,22 @@ private struct PaneLayers: View {
             // The page's own layers — its cover, the floating video's line,
             // its trouble, the history disc — without the page, which is
             // the stage's.
-            Page(tab: tab, holdsPage: false, corner: corner, browser: browser)
+            Page(tab: tab, holdsPage: false, corner: corner, squareTop: squareTop, browser: browser)
 
             if focused {
-                if tab.isBlank { HomeGrid(browser: browser) }
-                // Over a page with the field on the window, the window's.
-                if !(browser.fieldOnWindow && !tab.isBlank) {
-                    Omnibox(browser: browser, over: !tab.isBlank, fitted: true, tab: tab.id)
+                if browser.fieldShowing {
+                    CursorGround()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
+                }
+                // The window draws its own field and, on a blank tab, the tiles
+                // under it. A second field here could take the keyboard.
+                if !browser.blankFieldOnWindow {
+                    if tab.isBlank { HomeGrid(browser: browser) }
+                    if !(browser.fieldOnWindow && !tab.isBlank), !browser.fieldOverPeek {
+                        Omnibox(browser: browser, over: !tab.isBlank, fitted: true, tab: tab.id,
+                                corner: corner, squareTop: squareTop)
+                    }
                 }
             }
 
@@ -191,7 +250,12 @@ private struct PaneLayers: View {
         .overlay {
             // Over the page the link is on, focused or not.
             if browser.prefs.showsLinks {
-                LinkBubble(status: browser.linkStatus, page: paired ? tab.built : nil)
+                // Beside the downloads tab at the window's edge, not under
+                // it (DownloadFlight.swift).
+                let room = browser.downloadsEdge ? DownloadFlight.edgeRoom : 0
+                let right = browser.prefs.sidebar && browser.prefs.sidePosition == .right
+                LinkBubble(status: browser.linkStatus, page: paired ? tab.built : nil,
+                           leadingRoom: right ? 0 : room, trailingRoom: right ? room : 0)
             }
         }
         // The accounts under a sign-in box are the stage's (PaneStage.showAccounts):
@@ -210,7 +274,7 @@ private struct PaneLayers: View {
     }
 }
 
-private struct SplitDropPreview: View {
+struct SplitDropPreview: View {
     @ObservedObject private var language = Language.shared
     let preview: TabDrag.Preview
     let tabs: [Tab]
@@ -246,16 +310,23 @@ private struct SplitDropPreview: View {
     }
 
     private func half(title: String, proposed: Bool) -> some View {
-        ZStack {
-            Rectangle().fill(proposed ? Palette.ink.opacity(0.06) : Palette.ground.opacity(0.42))
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(proposed ? Palette.ink.opacity(0.3) : Palette.ink.opacity(0.12), lineWidth: 1)
-                .padding(6)
-            Text(title.isEmpty ? Language.shared.text("tab.new", fallback: "New Tab") : title)
-                .font(.system(size: 13, weight: proposed ? .medium : .regular))
-                .foregroundStyle(Palette.ink.opacity(proposed ? 0.78 : 0.48))
-                .lineLimit(1)
-                .padding(.horizontal, 20)
+        let name = Text(title.isEmpty ? Language.shared.text("tab.new", fallback: "New Tab") : title)
+            .font(.system(size: 13, weight: proposed ? .semibold : .regular))
+            .lineLimit(1)
+        return ZStack {
+            if proposed {
+                // Where the carried tab goes: tinted and outlined, on any page.
+                SplitDropMark(emphasis: true) { name }
+                    .padding(6)
+            } else {
+                // The page that stays: veiled, so the carried one stands out.
+                Rectangle().fill(Palette.ground.opacity(0.55))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Palette.ink.opacity(0.14), lineWidth: 1)
+                    .padding(6)
+                name.foregroundStyle(Palette.ink.opacity(0.55))
+                    .padding(.horizontal, 20)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

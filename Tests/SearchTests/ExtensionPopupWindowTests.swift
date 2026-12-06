@@ -31,6 +31,11 @@ final class ExtensionPopupWindowTests: XCTestCase {
         Browsers.register(first)
         Browsers.register(popup)
         Browsers.register(second)
+        defer {
+            Browsers.discard(first)
+            Browsers.discard(popup)
+            Browsers.discard(second)
+        }
         XCTAssertTrue(Browsers.saved.contains { $0 === first })
         XCTAssertTrue(Browsers.saved.contains { $0 === second })
         XCTAssertFalse(Browsers.saved.contains { $0 === popup })

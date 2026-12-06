@@ -1,8 +1,7 @@
 import XCTest
 @testable import Search
 
-/// Settings › Appearance › Tabs › Narrow to icons: off unless asked for;
-/// on, the column is never drawn under the line with titles, and pulled
+/// Narrow to icons, on unless turned off (Advanced): the column is never drawn under the line with titles, and pulled
 /// under it is the strip of icons until it is pulled back out. On the
 /// model only.
 @MainActor
@@ -25,21 +24,32 @@ final class NarrowStripTests: XCTestCase {
         for (key, value) in saved { Store.settings.set(value, forKey: key) }
     }
 
-    func testOffUnlessAskedFor() {
+    /// On for everyone who never touched it; since 1 Dec 2026 a switch again,
+    /// under Advanced beside the sidebar button (idea 1583), so an off line is
+    /// followed in every world and the row is no longer an earlier choice.
+    func testOnForEveryoneAndASwitch() {
+        XCTAssertTrue(Preferences().narrowsToIcons)
+        Store.settings.set(false, forKey: "sidebar.narrowIcons")
+        XCTAssertFalse(Preferences().narrowsToIcons, "an off line is followed")
+        Retired.honoured = false
+        defer { Retired.honoured = true }
+        XCTAssertFalse(Preferences().narrowsToIcons, "a switch, not a retired line")
+        XCTAssertFalse(Retired.switches.contains { $0.key == "sidebar.narrowIcons" })
+        let row = SettingsIndex.items.first { $0.id == "sidebar.narrowIcons" }
+        XCTAssertEqual(row?.advanced, true)
+        XCTAssertEqual(row?.findOnly, false)
+        XCTAssertEqual(row?.within, "window.column")
+        Store.settings.removeObject(forKey: "sidebar.narrowIcons")
         let prefs = Preferences()
-        XCTAssertFalse(prefs.narrowsToIcons)
-        prefs.sideWidth = Metrics.sideMin
-        prefs.narrowed = true
-        XCTAssertFalse(prefs.narrowStrip)
-        XCTAssertFalse(prefs.iconColumn)
+        prefs.sideWidth = Metrics.sideMin - 30
         XCTAssertEqual(prefs.columnWidth, Metrics.sideMin)
     }
 
     func testNeverUnderTheLineWithTitles() {
         let prefs = Preferences()
         prefs.narrowsToIcons = true
-        prefs.sideWidth = Metrics.sideMin
-        XCTAssertEqual(prefs.columnWidth, Metrics.narrowLine)
+        prefs.sideWidth = Metrics.sideMin - 30
+        XCTAssertEqual(prefs.columnWidth, Metrics.sideMin)
         prefs.sideWidth = 300
         XCTAssertEqual(prefs.columnWidth, 300)
     }
@@ -61,10 +71,18 @@ final class NarrowStripTests: XCTestCase {
         // Off: clamped as it always was, never the strip.
         XCTAssertEqual(SideBar.held(100, narrows: false).width, Metrics.sideMin)
         XCTAssertFalse(SideBar.held(100, narrows: false).narrow)
-        // On: under the line is the strip, at it and past it titles.
+        // On: under the line is the strip, at it and past it titles, held at
+        // the least width until pulled out past it, then any width at all
+        // down to the least, as Chrome's vertical tabs go (no jump from 200).
+        XCTAssertLessThan(Metrics.narrowLine, Metrics.sideMin)
         XCTAssertTrue(SideBar.held(Metrics.narrowLine - 1, narrows: true).narrow)
         XCTAssertNil(SideBar.held(Metrics.narrowLine - 1, narrows: true).width)
-        XCTAssertEqual(SideBar.held(Metrics.narrowLine, narrows: true).width, Metrics.narrowLine)
+        XCTAssertEqual(SideBar.held(Metrics.narrowLine, narrows: true).width, Metrics.sideMin)
+        XCTAssertFalse(SideBar.held(Metrics.sideMin - 1, narrows: true).narrow)
+        XCTAssertEqual(SideBar.held(Metrics.sideMin - 1, narrows: true).width, Metrics.sideMin)
+        for wanted in stride(from: Metrics.sideMin, through: 200, by: 10) {
+            XCTAssertEqual(SideBar.held(wanted, narrows: true).width, wanted, "\(Int(wanted)) is held as it is")
+        }
         XCTAssertEqual(SideBar.held(1000, narrows: true).width, Metrics.sideMax)
         // Taken from the strip, a short pull brings titles back.
         let fromStrip = Metrics.narrowLine - SideBar.stripPull

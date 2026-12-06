@@ -12,7 +12,7 @@ import XCTest
 @MainActor
 final class ExtensionDataFrameTests: XCTestCase {
     override class func setUp() {
-        setenv("SEARCH_PROBE", "data-frame-\(getpid())", 1)
+        TestWorld.enter()
         super.setUp()
     }
 

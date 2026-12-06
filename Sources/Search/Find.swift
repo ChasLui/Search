@@ -48,7 +48,7 @@ struct FindBar: View {
                     .accessibilityLabel(Text("ui.find_on_page", bundle: Language.resources))
                     .accessibilityHint(Text("ui.type_text_to_search_this_page_press_return_to_find_the_", bundle: Language.resources))
                     .focused($focused)
-                    .onSubmit { browser.look(forward: true) }
+                    .onSubmit { browser.look(forward: FindBar.forward(NSApp.currentEvent)) }
             }
             .font(.system(size: 12.5))
             .frame(width: fieldWidth)
@@ -135,6 +135,12 @@ struct FindBar: View {
         return language.format("find.result", fallback: "%1$@ of %2$@", index.formatted(), count.formatted() + (result.more ? "+" : ""))
     }
 
+    /// Return goes to the next match and ⇧Return to the one before, as in
+    /// Safari (#1873): the field's submit doesn't say which, the key that
+    /// sent it does.
+    static func forward(_ event: NSEvent?) -> Bool {
+        !(event?.modifierFlags.contains(.shift) ?? false)
+    }
     /// Into the field, and once more a moment later if it didn't take: as
     /// the bar comes in, the field may not be in the window yet, and with
     /// the Mac's keyboard navigation on, the keyboard went to the first

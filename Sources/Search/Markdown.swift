@@ -48,14 +48,40 @@ enum Markdown {
     // MARK: - lines
 
     fileprivate static func normalized(_ text: String) -> [Substring] {
-        var text = text.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .replacingOccurrences(of: "\t", with: "    ")
-            // Inline uses these two to hold its place; nobody writes them.
-            .replacingOccurrences(of: "\u{E000}", with: "")
-            .replacingOccurrences(of: "\u{E001}", with: "")
-        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
-        return text.split(separator: "\n", omittingEmptySubsequences: false)
+        var needsClean = text.hasPrefix("\u{FEFF}")
+        if !needsClean {
+            for scalar in text.unicodeScalars {
+                if scalar == "\r" || scalar == "\t" || scalar == "\u{E000}" || scalar == "\u{E001}" {
+                    needsClean = true
+                    break
+                }
+            }
+        }
+        if !needsClean {
+            return text.split(separator: "\n", omittingEmptySubsequences: false)
+        }
+        var cleaned = String()
+        cleaned.reserveCapacity(text.utf8.count)
+        var prevCR = false
+        for scalar in text.unicodeScalars {
+            if prevCR {
+                prevCR = false
+                if scalar == "\n" { continue }
+            }
+            switch scalar {
+            case "\r":
+                cleaned.append("\n")
+                prevCR = true
+            case "\t":
+                cleaned.append("    ")
+            case "\u{E000}", "\u{E001}":
+                continue
+            default:
+                cleaned.unicodeScalars.append(scalar)
+            }
+        }
+        if cleaned.hasPrefix("\u{FEFF}") { cleaned.removeFirst() }
+        return cleaned.split(separator: "\n", omittingEmptySubsequences: false)
     }
 
     /// YAML at the very top, between two lines of dashes: what the site
@@ -103,10 +129,18 @@ enum Markdown {
         name.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    private static let stripTagsRegex = try! NSRegularExpression(pattern: "<[^>]+>")
+
     /// Text with the markup taken off, for a title.
     fileprivate static func plain(_ text: String) -> String {
         let html = Parser(base: nil, references: [:]).inline(text)
-        let bare = html.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let bare: String
+        if html.contains("<") {
+            bare = stripTagsRegex.stringByReplacingMatches(
+                in: html, range: NSRange(html.startIndex..., in: html), withTemplate: "")
+        } else {
+            bare = html
+        }
         return unescape(bare).trimmingCharacters(in: .whitespaces)
     }
 
@@ -346,9 +380,19 @@ private struct Parser {
         let rest = bare.dropFirst(hashes)
         guard rest.isEmpty || rest.first == " " else { return nil }
         var text = rest.trimmingCharacters(in: .whitespaces)
-        // A closing run of #s is decoration, when it stands apart.
-        if let range = text.range(of: #"(^|\s)#+$"#, options: .regularExpression) {
-            text = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+        if text.hasSuffix("#") {
+            var idx = text.endIndex
+            while idx > text.startIndex {
+                let prev = text.index(before: idx)
+                if text[prev] == "#" {
+                    idx = prev
+                } else {
+                    break
+                }
+            }
+            if idx == text.startIndex || text[text.index(before: idx)].isWhitespace {
+                text = String(text[..<idx]).trimmingCharacters(in: .whitespaces)
+            }
         }
         return .heading(hashes, text)
     }
@@ -359,15 +403,27 @@ private struct Parser {
         return marks.count >= 3 && marks.allSatisfy { $0 == mark }
     }
 
+    private static let tagLineSchemeRegex = try! NSRegularExpression(pattern: #"^<[A-Za-z][A-Za-z0-9+.-]*:[^\s<>]*>$"#)
+    private static let tagLineEmailRegex = try! NSRegularExpression(pattern: #"^<[^\s<>@]+@[^\s<>@]+>$"#)
+
     /// A line that is nothing but tags: `<Note>`, `</Steps>`, `<img … />`,
     /// or the start of a tag that carries on below. An autolink is not one.
     static func isTagLine(_ bare: String) -> Bool {
         guard bare.hasPrefix("<"), bare.count > 2 else { return false }
         let second = bare[bare.index(after: bare.startIndex)]
         guard second.isLetter || second == "/" else { return false }
-        if bare.range(of: #"^<[A-Za-z][A-Za-z0-9+.-]*:[^\s<>]*>$"#, options: .regularExpression) != nil { return false }
-        if bare.range(of: #"^<[^\s<>@]+@[^\s<>@]+>$"#, options: .regularExpression) != nil { return false }
-        return bare.hasSuffix(">") || !bare.contains(">")
+        if bare.hasSuffix(">") {
+            if bare.contains(":"),
+               tagLineSchemeRegex.firstMatch(in: bare, range: NSRange(bare.startIndex..., in: bare)) != nil {
+                return false
+            }
+            if bare.contains("@"),
+               tagLineEmailRegex.firstMatch(in: bare, range: NSRange(bare.startIndex..., in: bare)) != nil {
+                return false
+            }
+            return true
+        }
+        return !bare.contains(">")
     }
 
     struct Marker {
@@ -484,8 +540,13 @@ private struct Parser {
         var aligns: [String?] = []
         for cell in cells {
             let bare = cell.trimmingCharacters(in: .whitespaces)
-            guard bare.range(of: #"^:?-+:?$"#, options: .regularExpression) != nil else { return nil }
-            switch (bare.hasPrefix(":"), bare.hasSuffix(":")) {
+            var slice = Substring(bare)
+            let leftColon = slice.first == ":"
+            if leftColon { slice = slice.dropFirst() }
+            let rightColon = slice.last == ":"
+            if rightColon { slice = slice.dropLast() }
+            guard !slice.isEmpty, slice.allSatisfy({ $0 == "-" }) else { return nil }
+            switch (leftColon, rightColon) {
             case (true, true): aligns.append("center")
             case (false, true): aligns.append("right")
             case (true, false): aligns.append("left")
@@ -691,7 +752,7 @@ private struct Inline {
                     pending.append("[")
                 }
             case "<":
-                if let (html, length) = angle(Array(scanner.rest)) {
+                if let (html, length) = angle(scanner.rest) {
                     flush()
                     out += keep(html)
                     scanner.position += length
@@ -702,7 +763,7 @@ private struct Inline {
             case "h", "w":
                 let apart = pending.last.map { !$0.isLetter && !$0.isNumber } ?? true
                 let looks = scanner.rest.starts(with: "http") || scanner.rest.starts(with: "www.")
-                if apart, looks, let (html, length) = bare(Array(scanner.rest)) {
+                if apart, looks, let (html, length) = bare(scanner.rest) {
                     flush()
                     out += keep(html)
                     scanner.position += length
@@ -726,8 +787,8 @@ private struct Inline {
                 // &copy;, &#8212; go through as they are.
                 let window = scanner.rest.prefix(12)
                 if let end = window.firstIndex(of: ";"),
-                   case let entity = String(window[...end]),
-                   entity.range(of: #"^&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,10});$"#, options: .regularExpression) != nil {
+                   Self.isValidEntity(window[...end]) {
+                    let entity = String(window[...end])
                     flush()
                     out += keep(entity)
                     scanner.position += entity.count
@@ -743,11 +804,65 @@ private struct Inline {
         flush()
 
         out = Self.emphasis(out)
-        // Placeholders can hold placeholders of their own (a link's text).
-        for (index, html) in kept.enumerated().reversed() {
-            out = out.replacingOccurrences(of: "\u{E000}\(index)\u{E001}", with: html)
+        guard !kept.isEmpty else { return out }
+        var expanded = ""
+        expanded.reserveCapacity(out.utf8.count + kept.reduce(0) { $0 + $1.utf8.count })
+        Self.expandPlaceholders(out, kept: kept, into: &expanded)
+        return expanded
+    }
+
+    private static func isValidEntity(_ slice: ArraySlice<Character>) -> Bool {
+        guard slice.count >= 3, slice.first == "&", slice.last == ";" else { return false }
+        let inner = slice.dropFirst().dropLast()
+        guard let first = inner.first else { return false }
+        if first == "#" {
+            let body = inner.dropFirst()
+            guard let lead = body.first else { return false }
+            if lead == "x" || lead == "X" {
+                let hex = body.dropFirst()
+                return (1...6).contains(hex.count) && hex.allSatisfy { $0.isASCII && $0.isHexDigit }
+            }
+            return (1...7).contains(body.count) && body.allSatisfy { $0.isASCII && $0.isNumber }
         }
-        return out
+        guard (2...11).contains(inner.count), first.isASCII && first.isLetter else { return false }
+        return inner.dropFirst().allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+    }
+
+    private static func expandPlaceholders(_ text: String, kept: [String], into result: inout String, depth: Int = 0) {
+        var i = text.startIndex
+        let end = text.endIndex
+        var literalStart = i
+        while i < end {
+            if text[i] == "\u{E000}" {
+                var cursor = text.index(after: i)
+                var index = 0
+                var digits = 0
+                while cursor < end, let ascii = text[cursor].asciiValue, ascii >= 48 && ascii <= 57 {
+                    index = index * 10 + Int(ascii - 48)
+                    digits += 1
+                    cursor = text.index(after: cursor)
+                    if digits > 9 { break }
+                }
+                if digits > 0, cursor < end, text[cursor] == "\u{E001}", index < kept.count {
+                    if literalStart < i {
+                        result.append(contentsOf: text[literalStart..<i])
+                    }
+                    let replacement = kept[index]
+                    if depth < 16 && replacement.contains("\u{E000}") {
+                        expandPlaceholders(replacement, kept: kept, into: &result, depth: depth + 1)
+                    } else {
+                        result.append(replacement)
+                    }
+                    i = text.index(after: cursor)
+                    literalStart = i
+                    continue
+                }
+            }
+            i = text.index(after: i)
+        }
+        if literalStart < end {
+            result.append(contentsOf: text[literalStart..<end])
+        }
     }
 
     private static let emphases: [(NSRegularExpression, String)] = [
@@ -774,10 +889,13 @@ private struct Inline {
     /// with the scanner on the opening bracket. Answers the link's text,
     /// where it goes and its title, and leaves the scanner after it.
     private func link(_ scanner: inout Scanner) -> (String, String, String?)? {
+        guard !scanner.noClosingBracket else { return nil }
         let save = scanner.position
         guard scanner.peek() == "[" else { return nil }
         scanner.advance()
         var depth = 1
+        var sawClose = false
+        var sawBacktick = false
         var label = ""
         while let character = scanner.peek() {
             scanner.advance()
@@ -788,6 +906,7 @@ private struct Inline {
                 continue
             }
             if character == "`" {
+                sawBacktick = true
                 // A bracket inside code doesn't close the text.
                 label.append(character)
                 while let inner = scanner.peek() {
@@ -799,12 +918,14 @@ private struct Inline {
             }
             if character == "[" { depth += 1 }
             if character == "]" {
+                sawClose = true
                 depth -= 1
                 if depth == 0 { break }
             }
             label.append(character)
         }
         guard depth == 0 else {
+            if !sawClose && !sawBacktick { scanner.noClosingBracket = true }
             scanner.position = save
             return nil
         }
@@ -839,33 +960,64 @@ private struct Inline {
         return nil
     }
 
+    private static let angleSchemeRegex = try! NSRegularExpression(pattern: #"^<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>"#)
+    private static let angleEmailRegex = try! NSRegularExpression(pattern: #"^<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+>"#)
+    private static let angleTagRegex = try! NSRegularExpression(pattern: tagPattern)
+
     /// Something in angle brackets: an autolink, a comment, or a tag.
-    private func angle(_ rest: [Character]) -> (String, Int)? {
-        let text = String(rest.prefix(2000))
-        if let range = text.range(of: #"^<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>"#, options: .regularExpression) {
-            let inner = String(text[range].dropFirst().dropLast())
-            guard let target = Markdown.address(inner, base: base) else { return (Markdown.escape(inner), text[range].count) }
-            return ("<a href=\"\(Markdown.escape(target))\">\(Markdown.escape(inner))</a>", text[range].count)
+    private func angle(_ rest: ArraySlice<Character>) -> (String, Int)? {
+        let limit = rest.prefix(2000)
+        guard limit.contains(">") else { return nil }
+        let text = String(limit)
+        let full = NSRange(text.startIndex..., in: text)
+        if let match = Self.angleSchemeRegex.firstMatch(in: text, range: full),
+           let range = Range(match.range, in: text) {
+            let matched = text[range]
+            let inner = String(matched.dropFirst().dropLast())
+            guard let target = Markdown.address(inner, base: base) else { return (Markdown.escape(inner), matched.count) }
+            return ("<a href=\"\(Markdown.escape(target))\">\(Markdown.escape(inner))</a>", matched.count)
         }
-        if let range = text.range(of: #"^<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+>"#, options: .regularExpression) {
-            let inner = String(text[range].dropFirst().dropLast())
-            return ("<a href=\"mailto:\(Markdown.escape(inner))\">\(Markdown.escape(inner))</a>", text[range].count)
+        if let match = Self.angleEmailRegex.firstMatch(in: text, range: full),
+           let range = Range(match.range, in: text) {
+            let matched = text[range]
+            let inner = String(matched.dropFirst().dropLast())
+            return ("<a href=\"mailto:\(Markdown.escape(inner))\">\(Markdown.escape(inner))</a>", matched.count)
         }
         if text.hasPrefix("<!--"), let end = text.range(of: "-->") {
             return ("", text.distance(from: text.startIndex, to: end.upperBound))
         }
-        if let range = text.range(of: Self.tagPattern, options: .regularExpression) {
-            return (Self.tags(String(text[range]), base: base, standing: false), text[range].count)
+        if let match = Self.angleTagRegex.firstMatch(in: text, range: full),
+           let range = Range(match.range, in: text) {
+            let matched = text[range]
+            return (Self.tags(String(matched), base: base, standing: false), matched.count)
         }
         return nil
     }
 
     /// A web address written out bare, as GitHub links it: from http(s)://
     /// or www. to the next space, less the punctuation that ends a sentence.
-    private func bare(_ rest: [Character]) -> (String, Int)? {
-        let text = String(rest.prefix(2000))
-        guard let range = text.range(of: #"^(https?://|www\.)[^\s<>]+"#, options: .regularExpression) else { return nil }
-        var found = String(text[range])
+    private func bare(_ rest: ArraySlice<Character>) -> (String, Int)? {
+        let limit = rest.prefix(2000)
+        let prefixLength: Int
+        if limit.starts(with: "https://") {
+            prefixLength = 8
+        } else if limit.starts(with: "http://") {
+            prefixLength = 7
+        } else if limit.starts(with: "www.") {
+            prefixLength = 4
+        } else {
+            return nil
+        }
+        var end = limit.startIndex
+        var count = 0
+        while end < limit.endIndex {
+            let ch = limit[end]
+            if ch.isWhitespace || ch == "<" || ch == ">" { break }
+            end = limit.index(after: end)
+            count += 1
+        }
+        guard count > prefixLength else { return nil }
+        var found = String(limit[..<end])
         while let last = found.last, ".,:;!?\"'*_~".contains(last) || (last == ")" && found.filter({ $0 == "(" }).count < found.filter({ $0 == ")" }).count) {
             found.removeLast()
         }
@@ -973,6 +1125,8 @@ private struct Inline {
     struct Scanner {
         let characters: [Character]
         var position = 0
+        var missingBacktickRuns: Set<Int> = []
+        var noClosingBracket = false
 
         init(_ characters: [Character]) { self.characters = characters }
 
@@ -997,6 +1151,7 @@ private struct Inline {
         /// the scanner left after it; nothing, and the scanner unmoved, if
         /// there isn't one.
         mutating func until(run mark: String) -> String? {
+            if missingBacktickRuns.contains(mark.count) { return nil }
             let save = position
             var text = ""
             while let character = peek() {
@@ -1009,6 +1164,7 @@ private struct Inline {
                     advance()
                 }
             }
+            missingBacktickRuns.insert(mark.count)
             position = save
             return nil
         }

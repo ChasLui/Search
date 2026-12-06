@@ -32,13 +32,21 @@ struct PaneStageView: NSViewRepresentable {
     var pairing: (browser: Browser, pairing: Browser.ApplePairing)? = nil
     /// Each page's corners, as a card (see CardEdge).
     var corner: CGFloat = 0
+    /// The top two square, under the rows above the page inside the card
+    /// (Toolbar).
+    var squareTop = false
     /// The page filling the screen, if one is (see SplitStage.immersed).
     var immersed: Tab.ID? = nil
+    /// Leave the stage and its card ground clear so a full-window Home
+    /// background shows seamlessly behind a blank tab (#1807).
+    var transparent = false
 
     func makeNSView(context: Context) -> PaneStage { PaneStage() }
 
     func updateNSView(_ stage: PaneStage, context: Context) {
         stage.corner = corner
+        stage.squareTop = squareTop
+        stage.transparent = transparent
         stage.immersedID = immersed
         stage.onCommit = commit
         stage.onFocus = focus
@@ -64,9 +72,79 @@ final class PaneStage: NSView {
             needsLayout = true
         }
     }
-    /// The shadow under each page's card, a layer of the stage's own behind
-    /// the page — never the page's, which is cut to its corners.
+    /// The cards' top corners square, the rows above the page inside the
+    /// card (Toolbar's CardHead) rounding the card's own above them; the
+    /// page's edge along its top is the line between the rows and the page.
+    var squareTop = false {
+        didSet {
+            guard squareTop != oldValue else { return }
+            paint()
+            needsLayout = true
+        }
+    }
+    /// Leave the stage clear while a full-window Home background paints
+    /// behind a blank tab (#1807).
+    var transparent = false {
+        didSet {
+            guard transparent != oldValue else { return }
+            paint()
+            needsLayout = true
+        }
+    }
+    /// The ground under each page's card, a layer of the stage's own behind
+    /// the page — never the page's, which is cut to its corners. It cast a
+    /// soft shadow round the card, which read as a blurred grey ring where
+    /// the white of the page met the window's grey: the card's edge is the
+    /// slot's own hairline, one pixel wide, and nothing soft.
     private var shadows: [CALayer] = []
+
+    /// The window's card as ⌘S moves the column (ContentView's CardClip):
+    /// how much smaller it is than this stage, across and down from the
+    /// top left, and its corners. The pages are laid out once at their new
+    /// size and cut to the card on each frame, so their edges never run
+    /// past the window's.
+    private var cardSize: (() -> CGSize)?
+    private var cardCorner: CGFloat?
+
+    func clip(card: (() -> CGSize)?, corner: CGFloat) {
+        cardSize = card
+        cardCorner = corner
+        // In this pass's layout, once the stage is where this frame has it
+        // (see StageView.clip).
+        needsLayout = true
+    }
+
+    /// Each page cut to the card, and its ground, edge and corners with it.
+    private func applyCard() {
+        guard let corner = cardCorner else { return }
+        let cardShort = cardSize.map { size in
+            let card = size()
+            return CGSize(width: max(0, bounds.width - card.width), height: max(0, bounds.height - card.height))
+        } ?? .zero
+        let card = CGRect(x: 0, y: 0, width: max(0, bounds.width - cardShort.width),
+                          height: max(0, bounds.height - cardShort.height))
+        let whole = cardShort.width < 0.25 && cardShort.height < 0.25
+        let hairline = 1 / max(1, window?.backingScaleFactor ?? 2)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, slot) in slots.enumerated() {
+            let seen = slot.frame.intersection(card)
+            let short = seen.isNull ? .zero
+                : CGSize(width: slot.frame.width - seen.width, height: slot.frame.height - seen.height)
+            slot.clip(short: short, corner: corner, squareTop: squareTop)
+            // The edge would be cut on the card's far sides: none while
+            // the card is short of the page, on an unused slot holding a PiP
+            // view, or while a full-window Home background paints through.
+            let activeSlot = index < tabs.count && shown(index)
+            slot.layer?.borderWidth = corner > 0 && whole && activeSlot && !transparent ? hairline : 0
+            if index < shadows.count {
+                let shadow = shadows[index]
+                if !seen.isNull { shadow.frame = seen }
+                shadow.cornerRadius = corner
+            }
+        }
+        CATransaction.commit()
+    }
     var onCommit: ((UUID, [Double]) -> Void)?
     var onFocus: ((Tab) -> Void)?
     /// Where each page is, from the top left, each time that changes — never
@@ -101,17 +179,17 @@ final class PaneStage: NSView {
     /// window panels, and follow every layout of the focused page.
     func showFind(_ browser: Browser?) {
         guard let browser else {
+            guard findBar != nil else { return }
             findBar?.removeFromSuperview()
             findBar = nil
             findWidth = nil
             return
         }
-        if findBar == nil {
-            let bar = FindHost(rootView: FindBar(browser: browser))
-            bar.rootView.onPillFrame = { [weak bar] in bar?.pillFrame = $0 }
-            findBar = bar
-            addSubview(bar, positioned: .above, relativeTo: nil)
-        }
+        guard findBar == nil else { return }
+        let bar = FindHost(rootView: FindBar(browser: browser))
+        bar.rootView.onPillFrame = { [weak bar] in bar?.pillFrame = $0 }
+        findBar = bar
+        addSubview(bar, positioned: .above, relativeTo: nil)
         needsLayout = true
     }
 
@@ -124,12 +202,13 @@ final class PaneStage: NSView {
     /// above the pages for the reason the accounts are.
     func showPairing(_ pairing: (browser: Browser, pairing: Browser.ApplePairing)?) {
         guard let pairing else {
+            guard pairingCard != nil else { return }
             pairingCard?.removeFromSuperview()
             pairingCard = nil
             pairingFor = nil
             return
         }
-        let view = ApplePairingCard(browser: pairing.browser, apple: pairing.browser.applePasswords, pairing: pairing.pairing)
+        var view = ApplePairingCard(browser: pairing.browser, apple: pairing.browser.applePasswords, pairing: pairing.pairing)
         if pairingCard == nil {
             let host = PairingHost(rootView: FromTopLeft(content: view))
             host.sizingOptions = []
@@ -137,6 +216,7 @@ final class PaneStage: NSView {
             addSubview(host, positioned: .above, relativeTo: nil)
         }
         guard let host = pairingCard else { return }
+        view.onFrame = { [weak host] in host?.card = $0 }
         host.rootView = FromTopLeft(content: view)
         host.spot = pairing.pairing.spot
         pairingFor = pairing.pairing.tab
@@ -148,6 +228,7 @@ final class PaneStage: NSView {
     /// seen, though the list was up and a click on the box did nothing.
     func showAccounts(_ accounts: (browser: Browser, asked: Browser.Suggesting)?) {
         guard let accounts else {
+            guard accountList != nil else { return }
             accountList?.removeFromSuperview()
             accountList = nil
             accountsFor = nil
@@ -250,6 +331,8 @@ final class PaneStage: NSView {
     }
 
     private func apply(_ tabs: [Tab], split: TabSplit?, focused: Tab.ID?) {
+        let sameTabs = tabs.count == self.tabs.count && zip(tabs, self.tabs).allSatisfy { $0 === $1 }
+        if sameTabs && split == self.split && focused == self.focused { return }
         let ids = tabs.map(ObjectIdentifier.init)
         if ids != watched {
             watched = ids
@@ -321,25 +404,27 @@ final class PaneStage: NSView {
     /// The cards' edges and shadows, in this appearance's colours; nothing
     /// without corners, where the pages fill the stage as they always did.
     private func paint() {
-        let card = corner > 0
+        let card = corner > 0 && !transparent
         for line in dividers { line.card = card }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let edge = NSColor.labelColor.withAlphaComponent(CardEdge.edge).cgColor
             let ground = Palette.NS.ground.cgColor
-            layer?.backgroundColor = card ? NSColor.clear.cgColor : ground
-            for slot in slots {
-                slot.layer?.borderWidth = card ? 1 : 0
+            layer?.backgroundColor = (card || transparent) ? NSColor.clear.cgColor : ground
+            let hairline = 1 / max(1, window?.backingScaleFactor ?? 2)
+            for (index, slot) in slots.enumerated() {
+                let activeSlot = index < tabs.count && shown(index)
+                slot.layer?.borderWidth = card && activeSlot ? hairline : 0
                 slot.layer?.borderColor = edge
             }
+            // In this flipped stage, the cards' bottom is the maximum y.
+            let corners: CACornerMask = squareTop ? [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+                : [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             for shadow in shadows {
                 shadow.isHidden = !card
                 shadow.backgroundColor = ground
                 shadow.cornerRadius = corner
                 shadow.cornerCurve = .continuous
-                shadow.shadowColor = NSColor.black.cgColor
-                shadow.shadowOpacity = Swift.Float(CardEdge.shadow)
-                shadow.shadowRadius = 6
-                shadow.shadowOffset = CGSize(width: 0, height: 1)
+                shadow.maskedCorners = corners
             }
         }
     }
@@ -427,24 +512,28 @@ final class PaneStage: NSView {
         for (index, slot) in slots.enumerated() {
             let frame = index < frames.count ? frames[index] : .zero
             let visible = index < tabs.count && shown(index) && frame.width > 0
-            slot.isHidden = !visible
+            let heldPiP = !visible && (slot.hasHeldPictureInPicture || slot.subviews.contains { StageView.inPictureInPicture($0) })
+            slot.isHidden = !visible && !heldPiP
             // Grown, by a page not already covered for it by ⌘S's cover.
             if visible, slot.frame.width > 0,
                frame.width > slot.frame.width + 0.5 || frame.height > slot.frame.height + 0.5,
                !((page(tabs[index]) as? WKWebView).map { FoldCover.coming.contains($0) } ?? false) {
                 grew = true
             }
-            if slot.frame != frame { slot.frame = frame }
+            let targetFrame = heldPiP ? area : frame
+            if slot.frame != targetFrame { slot.frame = targetFrame }
+            if heldPiP { slot.layer?.borderWidth = 0 }
             if index < shadows.count {
                 // Pages run the stage's full height, so its flip is no matter.
                 let shadow = shadows[index]
                 shadow.frame = frame
-                shadow.isHidden = corner == 0 || !visible
+                shadow.isHidden = transparent || corner == 0 || !visible
             }
             // No line round the page the keys go to: as a card or edge to
             // edge, it read as a stray frame on one page of two (Drice,
             // 18 Nov 2026). The page clicked last is the one they go to.
         }
+        applyCard()
         // A window made too narrow for two takes the other page off, and
         // gives it back once there is room.
         feed()
@@ -620,6 +709,8 @@ final class PaneStage: NSView {
         for web in unbacked.allObjects { _ = Self.drawsBackground(web, true) }
         unbacked.removeAllObjects()
         for slot in slots { slot.layer?.backgroundColor = nil }
+        // The glass may leave the pages out of its blur again (GlassPanes).
+        GlassPanes.unsettle(window)
     }
 
     /// WebKit's switch for the background a web view draws where its page
@@ -1056,6 +1147,9 @@ extension PaneStage {
             // Moving as a card, when the pages are cards.
             view.layer?.cornerRadius = corner
             view.layer?.cornerCurve = .continuous
+            // Under the rows inside the card, its top square as the page's is
+            // (an image view isn't flipped: its bottom is the minimum y).
+            if squareTop { view.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner] }
             view.layer?.masksToBounds = corner > 0
             addSubview(view, positioned: .below, relativeTo: divider)
             self.pictures.append(view)
@@ -1177,20 +1271,22 @@ struct FromTopLeft<Content: View>: View {
 /// weren't there — the sign-in box itself above all.
 /// The code card's host: as large as the page, but only the card takes a
 /// click; the rest of the page is the page's.
-private final class PairingHost: NSHostingView<FromTopLeft<ApplePairingCard>> {
+final class PairingHost: NSHostingView<FromTopLeft<ApplePairingCard>> {
     /// The sign-in box, from the page's top-left (Browser.ApplePairing.spot).
     var spot = CGRect.zero
+    /// Where the card is drawn, from the host's top-left (ApplePairingCard.onFrame).
+    var card = CGRect.zero
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let inside = convert(point, from: superview)
-        // Where ApplePairingCard puts itself: under the box, as wide as it
-        // within 240–360, about as tall as its two lines and its field.
-        let card = CGRect(x: spot.minX, y: spot.maxY + 6, width: max(240, min(360, spot.width)), height: 110)
-        return card.contains(inside) ? super.hitTest(point) : nil
+        // Only the card, where it really is: its height follows its state
+        // (the code box, a second line of words, Try again).
+        return RoundedRectangle(cornerRadius: 10, style: .continuous).path(in: card).contains(inside)
+            ? super.hitTest(point) : nil
     }
 }
 
-private final class AccountHost: NSHostingView<FromTopLeft<AccountList>> {
+final class AccountHost: NSHostingView<FromTopLeft<AccountList>> {
     /// The sign-in box, from the page's top-left (Browser.Suggesting.spot).
     var spot = CGRect.zero
     /// Where the card is drawn, from the host's top-left (AccountList.onFrame).
@@ -1214,6 +1310,79 @@ private final class AccountHost: NSHostingView<FromTopLeft<AccountList>> {
         // Only the card, where it really is.
         return RoundedRectangle(cornerRadius: 10, style: .continuous).path(in: card).contains(inside)
             ? super.hitTest(point) : nil
+    }
+}
+
+/// The accounts under a sign-in box and Apple Passwords' code card over a
+/// page that isn't on a PaneStage: a site's sized pop-up (PopupWindowView).
+/// Drawn by SwiftUI over the page, they were under WebKit's page there, as
+/// they once were over the stage (#667): the list was up, nobody saw it,
+/// and a click under the box went to the page (idea 1107). Each is a host
+/// of its own, laid over the page as large as it, taking a click only on
+/// its card.
+struct CardsOverPage: View {
+    @ObservedObject var browser: Browser
+    let tab: Tab.ID
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let asked = browser.suggesting, asked.tab == tab {
+                AccountsOver(browser: browser, asked: asked)
+            }
+            if let pairing = browser.applePairing, pairing.tab == tab {
+                PairingOver(browser: browser, pairing: pairing)
+            }
+        }
+    }
+}
+
+private struct AccountsOver: NSViewRepresentable {
+    let browser: Browser
+    let asked: Browser.Suggesting
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: AccountHost, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    func makeNSView(context: Context) -> AccountHost {
+        let host = AccountHost(rootView: FromTopLeft(content: AccountList(browser: browser, asked: asked)))
+        host.sizingOptions = []
+        return host
+    }
+
+    func updateNSView(_ host: AccountHost, context: Context) {
+        var view = AccountList(browser: browser, asked: asked)
+        view.onFrame = { [weak host] in host?.card = $0 }
+        host.spot = asked.spot
+        host.rootView = FromTopLeft(content: view)
+    }
+}
+
+private struct PairingOver: NSViewRepresentable {
+    let browser: Browser
+    let pairing: Browser.ApplePairing
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PairingHost, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    func makeNSView(context: Context) -> PairingHost {
+        let host = PairingHost(rootView: FromTopLeft(content: card))
+        host.sizingOptions = []
+        return host
+    }
+
+    func updateNSView(_ host: PairingHost, context: Context) {
+        var view = card
+        view.onFrame = { [weak host] in host?.card = $0 }
+        host.rootView = FromTopLeft(content: view)
+        host.spot = pairing.spot
+    }
+
+    private var card: ApplePairingCard {
+        ApplePairingCard(browser: browser, apple: browser.applePasswords, pairing: pairing)
     }
 }
 

@@ -43,11 +43,89 @@ enum ExtensionExternal {
         guard #available(macOS 15.4, *) else { return [:] }
         var found: [String: [String]] = [:]
         for (id, context) in Extensions.shared.contexts {
-            let listed = context.webExtension.manifest["externally_connectable"] as? [String: Any]
-            let patterns = ((listed?["matches"] as? [String]) ?? []).filter(allowed)
+            let patterns = patterns(in: context.webExtension.manifest)
             if !patterns.isEmpty { found[id] = Array(Set(patterns)).sorted() }
         }
         return found
+    }
+
+    nonisolated static func patterns(in manifest: [String: Any]) -> [String] {
+        let listed = manifest["externally_connectable"] as? [String: Any]
+        return ((listed?["matches"] as? [String]) ?? []).filter(allowed)
+    }
+
+    private struct ParsedURL {
+        let scheme: String
+        let here: String
+        let port: Int?
+        let defaultPort: Int
+        let target: String
+
+        init?(_ url: URL) {
+            guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                  let hostname = url.host?.lowercased(), !hostname.isEmpty,
+                  let address = URLComponents(url: url, resolvingAgainstBaseURL: true)
+            else { return nil }
+            self.scheme = scheme
+            self.here = hostname.contains(":") ? "[" + hostname + "]" : hostname
+            self.port = address.port
+            self.defaultPort = scheme == "https" ? 443 : 80
+            let path = address.percentEncodedPath.isEmpty ? "/" : address.percentEncodedPath
+            let query = address.percentEncodedQuery.flatMap { $0.isEmpty ? nil : "?" + $0 } ?? ""
+            self.target = path + query
+        }
+    }
+
+    /// The extensions a page still needs before it can start loading.
+    nonisolated static func pendingIDs(for url: URL, in listings: [String: [String]]) -> Set<String> {
+        guard !listings.isEmpty, let parsed = ParsedURL(url) else { return [] }
+        return Set(listings.compactMap { id, patterns in patterns.contains { lists($0, parsed) } ? id : nil })
+    }
+
+    /// Keep this in step with `listed` below. WebKit's location omits a
+    /// default port, uses an escaped path and query, and leaves out the fragment.
+    nonisolated static func lists(_ pattern: String, _ url: URL) -> Bool {
+        guard let parsed = ParsedURL(url) else { return false }
+        return lists(pattern, parsed)
+    }
+
+    private nonisolated static func lists(_ pattern: String, _ parsed: ParsedURL) -> Bool {
+        guard let separator = pattern.range(of: "://"),
+              let pathStart = pattern[separator.upperBound...].firstIndex(of: "/")
+        else { return false }
+        let wantedScheme = pattern[..<separator.lowerBound]
+        guard wantedScheme == "*" || wantedScheme == parsed.scheme else { return false }
+
+        var host = pattern[separator.upperBound..<pathStart]
+        if let colon = host.lastIndex(of: ":"), colon > host.startIndex,
+           host.lastIndex(of: "]").map({ $0 < colon }) ?? true {
+            let port = host[host.index(after: colon)...]
+            if !port.isEmpty, port != "*" {
+                guard let actual = parsed.port, actual != parsed.defaultPort, port == String(actual) else { return false }
+            }
+            host = host[..<colon]
+        }
+        if host.hasPrefix("*.") {
+            let base = host.dropFirst(2)
+            guard base.contains("."), parsed.here == base || parsed.here.hasSuffix("." + base) else { return false }
+        } else if host != parsed.here {
+            return false
+        }
+
+        let target = parsed.target
+        let glob = pattern[pathStart...].split(separator: "*", omittingEmptySubsequences: false)
+        guard glob.count > 1 else { return target == pattern[pathStart...] }
+
+        let prefix = glob[0], suffix = glob[glob.count - 1]
+        guard target.hasPrefix(prefix) else { return false }
+        let afterPrefix = target.dropFirst(prefix.count)
+        guard afterPrefix.hasSuffix(suffix) else { return false }
+        var between = afterPrefix.dropLast(suffix.count)
+        for piece in glob.dropFirst().dropLast() where !piece.isEmpty {
+            guard let found = between.range(of: piece, options: .literal) else { return false }
+            between = between[found.upperBound...]
+        }
+        return true
     }
 
     /// Chrome refuses a pattern for every site (`*://*/*`) and a wildcard
@@ -81,41 +159,99 @@ enum ExtensionExternal {
     @MainActor static var script: String? {
         if case let .ready(script) = cachedScript { return script }
         let found = listings
-        guard !found.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: found, options: .sortedKeys),
-              let list = String(data: data, encoding: .utf8)
+        guard !found.isEmpty else {
+            cachedScript = .ready(nil)
+            return nil
+        }
+        var exact: [String: [[Any]]] = [:]
+        var wild: [String: [[Any]]] = [:]
+        for id in found.keys.sorted() {
+            for pattern in found[id] ?? [] {
+                guard let sep = pattern.range(of: "://"),
+                      let pathStart = pattern[sep.upperBound...].firstIndex(of: "/") else { continue }
+                let schemeStr = pattern[..<sep.lowerBound]
+                let sc: Int
+                if schemeStr == "*" { sc = 0 }
+                else if schemeStr == "http" { sc = 1 }
+                else if schemeStr == "https" { sc = 2 }
+                else { continue }
+                var host = String(pattern[sep.upperBound..<pathStart])
+                var port = ""
+                if let colon = host.lastIndex(of: ":"), colon > host.startIndex,
+                   host.lastIndex(of: "]").map({ $0 < colon }) ?? true {
+                    let rawPort = String(host[host.index(after: colon)...])
+                    if rawPort != "*" { port = rawPort }
+                    host = String(host[..<colon])
+                }
+                let path = String(pattern[pathStart...])
+                let pathVal: Any = path == "/*" ? NSNull() : path.split(separator: "*", omittingEmptySubsequences: false).map(String.init)
+                let entry: [Any] = [id, sc, port, pathVal]
+                if host.hasPrefix("*.") {
+                    let base = String(host.dropFirst(2))
+                    guard base.contains(".") else { continue }
+                    wild[base, default: []].append(entry)
+                } else {
+                    exact[host, default: []].append(entry)
+                }
+            }
+        }
+        guard !exact.isEmpty || !wild.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: ["e": exact, "w": wild], options: .sortedKeys),
+              let indexJSON = String(data: data, encoding: .utf8)
         else {
             cachedScript = .ready(nil)
             return nil
         }
         let script = """
-        (function (listings) {
+        (function (idx) {
           var made = window.browser, runtime = made && made.runtime;
           if (typeof window.chrome !== 'undefined' || !runtime || typeof runtime.sendMessage !== 'function') return;
-          // Chrome's match patterns: scheme, host, then path. A host with a
-          // port matches that port only; one without, any.
-          var glob = function (text) {
-            return new RegExp('^' + text.replace(/[.+?^${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*') + '$');
+          var proto = location.protocol;
+          var sc = proto === 'https:' ? 2 : proto === 'http:' ? 1 : 0;
+          if (!sc) return;
+          var own = Object.prototype.hasOwnProperty;
+          var here = location.hostname, candidates = [];
+          if (own.call(idx.e, here)) candidates.push(idx.e[here]);
+          var w = idx.w;
+          if (w) {
+            var cur = here;
+            while (cur) {
+              if (own.call(w, cur)) candidates.push(w[cur]);
+              var dot = cur.indexOf('.');
+              if (dot < 0) break;
+              cur = cur.slice(dot + 1);
+            }
+          }
+          if (!candidates.length) return;
+          var port = location.port, fullPath = location.pathname + location.search;
+          var matchPath = function (pieces) {
+            if (!pieces) return fullPath.charCodeAt(0) === 47;
+            var n = pieces.length;
+            if (n === 1) return fullPath === pieces[0];
+            var pre = pieces[0], suf = pieces[n - 1];
+            if (pre && !fullPath.startsWith(pre)) return false;
+            if (suf && (fullPath.length < pre.length + suf.length || !fullPath.endsWith(suf))) return false;
+            var pos = pre.length, limit = fullPath.length - suf.length;
+            for (var k = 1; k < n - 1; k++) {
+              var piece = pieces[k];
+              if (!piece) continue;
+              var at = fullPath.indexOf(piece, pos);
+              if (at < 0 || at + piece.length > limit) return false;
+              pos = at + piece.length;
+            }
+            return true;
           };
-          var listed = function (pattern) {
-            var parts = /^(\\*|https?):\\/\\/([^\\/]+)(\\/.*)$/.exec(pattern);
-            if (!parts) return false;
-            var scheme = location.protocol.slice(0, -1);
-            if (parts[1] === '*' ? scheme !== 'http' && scheme !== 'https' : parts[1] !== scheme) return false;
-            var host = parts[2], port = '';
-            var colon = host.lastIndexOf(':');
-            if (colon > 0 && host.indexOf(']') < colon) { port = host.slice(colon + 1); host = host.slice(0, colon); }
-            if (port && port !== '*' && port !== location.port) return false;
-            var here = location.hostname;
-            if (host.indexOf('*.') === 0) {
-              var base = host.slice(2);
-              if (base.indexOf('.') < 0) return false;
-              if (here !== base && here.slice(-base.length - 1) !== '.' + base) return false;
-            } else if (host !== here) return false;
-            return glob(parts[3]).test(location.pathname + location.search);
-          };
-          // The extensions that list this page: the only ones it can reach.
-          var reached = Object.keys(listings).filter(function (id) { return listings[id].some(listed); });
+          var reached = [];
+          for (var i = 0; i < candidates.length; i++) {
+            var list = candidates[i];
+            for (var j = 0; j < list.length; j++) {
+              var r = list[j];
+              if (reached.indexOf(r[0]) >= 0) continue;
+              if (r[1] && r[1] !== sc) continue;
+              if (r[2] && r[2] !== port) continue;
+              if (matchPath(r[3])) reached.push(r[0]);
+            }
+          }
           if (!reached.length) return;
           var chromeRuntime = {
             sendMessage: function (id, message, options, callback) {
@@ -138,7 +274,7 @@ enum ExtensionExternal {
               value: { runtime: chromeRuntime }, configurable: true, writable: true, enumerable: false
             });
           } catch (e) {}
-        })(\(list));
+        })(\(indexJSON));
         """
         cachedScript = .ready(script)
         return script

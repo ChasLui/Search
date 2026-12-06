@@ -9,11 +9,20 @@ import sys
 # FaviconMemoryTests selects its own SEARCH_PROBE in class setup. Store.world
 # is fixed on first access, so that setup needs a fresh process to take effect.
 isolated_suites = (
+    "ColumnDragTests",
+    "CopyAddressTabTests",
     "DownloadLifecycleTests",
     "FaviconMemoryTests",
     "FloatUnseenTests",
+    "HistoryClickTests",
+    "IconColumnTests",
+    "IncreasedContrastTests",
+    "OmniboxTransitionTests",
+    "OptionClickTests",
+    "PageRoomSeenTests",
     "PinStuckTests",
     "SidebarPressTests",
+    "WindowDragTests",
 )
 suite_pattern = "|".join(isolated_suites)
 resources = subprocess.run([sys.executable, "Tests/check-localization.py"])

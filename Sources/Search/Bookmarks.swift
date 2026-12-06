@@ -58,6 +58,7 @@ final class Bookmarks {
             kept = preparedKept ?? Set(Bookmarks.urls(roots).map(\.absoluteString))
             preparedKept = nil
             sites = nil
+            siteIndex = nil
         }
     }
     // Kept for the list's own work, read by no view.
@@ -74,15 +75,29 @@ final class Bookmarks {
     /// Its profile deleted: nothing more is written.
     private var retired = false
 
+    /// The folders open in the column's bookmarks (Show the bookmarks bar
+    /// in the sidebar), kept between launches, each profile its own.
+    private(set) var sideOpen: Set<Bookmark.ID> = []
+    private var sideOpenKey: String { "bookmarks.sideOpen." + fileName }
+
     init(file: String = "bookmarks.json") {
         fileName = file
         load()
+        sideOpen = Set((Store.settings.stringArray(forKey: sideOpenKey) ?? []).compactMap(UUID.init(uuidString:)))
+    }
+
+    /// A folder in the column folded open, or folded away again.
+    func toggleSideOpen(_ id: Bookmark.ID) {
+        if sideOpen.contains(id) { sideOpen.remove(id) } else { sideOpen.insert(id) }
+        Store.settings.set(sideOpen.map(\.uuidString).sorted(), forKey: sideOpenKey)
     }
 
     /// Its profile deleted: its file removed, and nothing written again.
     func retire() {
         retired = true
         Disk.remove(file)
+        Backups.forgetBookmarks(of: fileName)
+        Store.settings.removeObject(forKey: sideOpenKey)
     }
 
     var isEmpty: Bool { roots.isEmpty }
@@ -94,92 +109,309 @@ final class Bookmarks {
         nodes.reduce(0) { $0 + ($1.isFolder ? count($1.children ?? []) : 1) }
     }
 
-    /// Every site in the list, in order, folders opened.
     nonisolated static func urls(_ nodes: [Bookmark]) -> [URL] {
-        nodes.flatMap { node -> [URL] in
-            if node.isFolder { return urls(node.children ?? []) }
-            return node.url.flatMap(URL.init(string:)).map { [$0] } ?? []
+        var out: [URL] = []
+        func walk(_ list: [Bookmark]) {
+            for node in list {
+                if node.isFolder {
+                    if let kids = node.children { walk(kids) }
+                } else if let raw = node.url, let url = URL(string: raw) {
+                    out.append(url)
+                }
+            }
         }
+        walk(nodes)
+        return out
     }
 
-    /// Every folder in the tree, each with how deep it sits — for "move to
-    /// folder" lists, where a folder three deep should look like it.
     static func folders(_ nodes: [Bookmark], depth: Int = 0) -> [(node: Bookmark, depth: Int)] {
-        nodes.flatMap { node -> [(Bookmark, Int)] in
-            guard node.isFolder else { return [] }
-            return [(node, depth)] + folders(node.children ?? [], depth: depth + 1)
+        var out: [(node: Bookmark, depth: Int)] = []
+        func walk(_ list: [Bookmark], _ d: Int) {
+            for node in list where node.isFolder {
+                out.append((node, d))
+                if let kids = node.children { walk(kids, d + 1) }
+            }
+        }
+        walk(nodes, depth)
+        return out
+    }
+
+    static func moveTargets(for node: Bookmark, from folders: [(node: Bookmark, depth: Int)]) -> [(node: Bookmark, depth: Int)] {
+        guard node.isFolder else { return folders }
+        var excluded: Set<Bookmark.ID> = [node.id]
+        func collect(_ list: [Bookmark]) {
+            for child in list where child.isFolder {
+                excluded.insert(child.id)
+                if let kids = child.children { collect(kids) }
+            }
+        }
+        if let kids = node.children { collect(kids) }
+        return folders.filter { !excluded.contains($0.node.id) }
+    }
+
+    private static func containsASCIICaseInsensitive(_ haystack: String, _ lowerNeedle: [UInt8]) -> Bool {
+        let nLen = lowerNeedle.count
+        guard nLen > 0 else { return true }
+        var copy = haystack
+        return copy.withUTF8 { h in
+            let hLen = h.count
+            guard hLen >= nLen else { return false }
+            let first = lowerNeedle[0]
+            let lastStart = hLen - nLen
+            var i = 0
+            while i <= lastStart {
+                let b = h[i]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                if lb == first {
+                    var j = 1
+                    while j < nLen {
+                        let hb = h[i + j]
+                        let lhb = (hb >= 0x41 && hb <= 0x5A) ? (hb | 0x20) : hb
+                        if lhb != lowerNeedle[j] { break }
+                        j += 1
+                    }
+                    if j == nLen { return true }
+                }
+                i += 1
+            }
+            return false
         }
     }
 
-    /// Every site and folder whose title or address holds all the words,
-    /// with the folders it sits in — the same rule chrome.bookmarks.search
-    /// keeps (see ExtensionShims.swift).
     func matches(_ text: String) -> [(node: Bookmark, path: [String])] {
         let words = text.lowercased().split(separator: " ").map(String.init)
         guard !words.isEmpty else { return [] }
-        func walk(_ nodes: [Bookmark], _ path: [String]) -> [(node: Bookmark, path: [String])] {
-            nodes.flatMap { node -> [(node: Bookmark, path: [String])] in
-                let hay = (node.title + " " + (node.url ?? "")).lowercased()
-                let hit = words.allSatisfy { hay.contains($0) } ? [(node: node, path: path)] : []
-                return hit + walk(node.children ?? [], path + [node.title])
+        let asciiWords: [[UInt8]]? = words.allSatisfy { w in w.utf8.allSatisfy { $0 < 0x80 } }
+            ? words.map { Array($0.utf8) }
+            : nil
+        var out: [(node: Bookmark, path: [String])] = []
+        var path: [String] = []
+        func walk(_ nodes: [Bookmark]) {
+            for node in nodes {
+                let matched: Bool
+                if let asciiWords,
+                   node.title.utf8.allSatisfy({ $0 < 0x80 }),
+                   node.url?.utf8.allSatisfy({ $0 < 0x80 }) ?? true {
+                    matched = asciiWords.allSatisfy { w in
+                        Bookmarks.containsASCIICaseInsensitive(node.title, w)
+                            || (node.url.map { Bookmarks.containsASCIICaseInsensitive($0, w) } ?? false)
+                    }
+                } else {
+                    let titleLower = node.title.lowercased()
+                    let urlLower = node.url?.lowercased()
+                    matched = words.allSatisfy { w in
+                        titleLower.contains(w) || (urlLower?.contains(w) ?? false)
+                    }
+                }
+                if matched { out.append((node: node, path: path)) }
+                if let kids = node.children, !kids.isEmpty {
+                    path.append(node.title)
+                    walk(kids)
+                    path.removeLast()
+                }
             }
         }
-        return walk(roots, [])
+        walk(roots)
+        return out
     }
 
-    // MARK: - in the address field
-
-    /// A site as the address field looks for it: its name and its address,
-    /// lowercased once, the address without its scheme or www, as the field
-    /// matches history (History.stripped).
     private struct Site {
-        /// As it reads in the list.
         let name: String
         let title: String
         let address: String
+        let addressCount: Int
         let url: URL
-        /// Name and address together, to search both at once.
         let findable: String
+        let findableUTF8: [UInt8]
     }
 
-    /// Every site, folders opened, made once after each change of the list
-    /// and kept: the field asks on every key, and walking a tree of a few
-    /// thousand imported bookmarks to lowercase each again was work thrown
-    /// away each time.
-    @ObservationIgnored private var sites: [Site]?
+    private struct SiteIndex {
+        let trigrams: [UInt32: [Int]]
+        let vocabByFirstByte: [[(word: [UInt8], sites: [Int])]]
 
-    /// The sites for what is typed in the address field, the best `limit`
-    /// first: every word, in any order, in the name or the address, allowing
-    /// a typo. Kept to
-    /// two letters and more: one letter is in nearly every name, and the
-    /// field finishes a single letter only towards a site you have been to.
-    /// Those found only through a typo come apart, in `slips`.
+        static func build(_ sites: [Site]) -> SiteIndex {
+            var trigrams: [UInt32: [Int]] = [:]
+            var wordMap: [[UInt8]: [Int]] = [:]
+            for (idx, site) in sites.enumerated() {
+                let bytes = site.findableUTF8
+                let count = bytes.count
+                if count >= 3 {
+                    for i in 0..<(count - 2) {
+                        let tri = (UInt32(bytes[i]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i + 2])
+                        if trigrams[tri]?.last != idx {
+                            trigrams[tri, default: []].append(idx)
+                        }
+                    }
+                }
+                var start = 0
+                while start < count {
+                    guard Fuzzy.inWord(bytes[start]) else { start += 1; continue }
+                    var end = start + 1
+                    while end < count, Fuzzy.inWord(bytes[end]) { end += 1 }
+                    if end - start >= 2 {
+                        let word = Array(bytes[start..<end])
+                        if wordMap[word]?.last != idx {
+                            wordMap[word, default: []].append(idx)
+                        }
+                    }
+                    start = end
+                }
+            }
+            var buckets = [[(word: [UInt8], sites: [Int])]](repeating: [], count: 256)
+            for (word, list) in wordMap {
+                buckets[Int(word[0])].append((word: word, sites: list))
+            }
+            return SiteIndex(trigrams: trigrams, vocabByFirstByte: buckets)
+        }
+    }
+
+    @ObservationIgnored private var sites: [Site]?
+    @ObservationIgnored private var siteIndex: SiteIndex?
+
+    private static func hasWordPrefix(_ title: String, _ prefix: String) -> Bool {
+        let utf8 = title.utf8
+        var idx = utf8.startIndex
+        var atStart = true
+        while idx < utf8.endIndex {
+            let b = utf8[idx]
+            if b == 0x20 {
+                atStart = true
+            } else if atStart {
+                if title[idx...].hasPrefix(prefix) { return true }
+                atStart = false
+            }
+            idx = utf8.index(after: idx)
+        }
+        return false
+    }
+
+    private static func intersectSorted(_ a: [Int], _ b: [Int]) -> [Int] {
+        var out: [Int] = []
+        out.reserveCapacity(min(a.count, b.count))
+        var i = 0, j = 0
+        while i < a.count && j < b.count {
+            let va = a[i], vb = b[j]
+            if va == vb {
+                out.append(va)
+                i += 1
+                j += 1
+            } else if va < vb {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+        return out
+    }
+
     func places(for typed: String, limit: Int) -> (found: [Suggestion], slips: [Suggestion]) {
+        guard limit > 0 else { return ([], []) }
         let needle = typed.trimmingCharacters(in: .whitespaces).lowercased()
         let words = needle.split(whereSeparator: \.isWhitespace).map(String.init)
         guard needle.count >= 2, let first = words.first else { return ([], []) }
         let bare = History.stripped(needle)
         if sites == nil {
-            sites = Bookmarks.sites(roots)
+            let built = Bookmarks.sites(roots)
+            sites = built
+            siteIndex = built.count >= 64 ? SiteIndex.build(built) : nil
         }
-        // The address starting with what was typed first, then the name,
-        // then a word anywhere, then a typo; among equals, the shorter
-        // address.
-        let typed = words.map { Array($0.utf8) }
+        guard let allSites = sites, !allSites.isEmpty else { return ([], []) }
+
+        let typedWords = words.map { Array($0.utf8) }
         var best: [(site: Site, score: Int)] = []
-        for site in sites ?? [] {
-            guard let found = Fuzzy.match(typed, in: site.findable) else { continue }
-            let score = found == 0 ? 0
-                : site.address.hasPrefix(bare) ? 3
-                : site.title.hasPrefix(needle) || site.title.split(separator: " ").contains(where: { $0.hasPrefix(first) }) ? 2
-                : 1
+        best.reserveCapacity(limit)
+
+        func offer(_ site: Site, score: Int) {
+            if best.count == limit {
+                let last = best[limit - 1]
+                if score < last.score || (score == last.score && site.addressCount >= last.site.addressCount) { return }
+            }
             let at = best.firstIndex {
-                score > $0.score || (score == $0.score && site.address.count < $0.site.address.count)
+                score > $0.score || (score == $0.score && site.addressCount < $0.site.addressCount)
             } ?? best.endIndex
-            guard at < limit else { continue }
+            guard at < limit else { return }
             best.insert((site, score), at: at)
             if best.count > limit { best.removeLast() }
         }
+
+        func testExact(_ site: Site) {
+            let matched = site.findableUTF8.withUnsafeBufferPointer { buf in
+                typedWords.allSatisfy { Fuzzy.contains(buf, $0) }
+            }
+            guard matched else { return }
+            let score = site.address.hasPrefix(bare) ? 3
+                : (site.title.hasPrefix(needle) || Bookmarks.hasWordPrefix(site.title, first) ? 2 : 1)
+            offer(site, score: score)
+        }
+
+        if let index = siteIndex {
+            var lists: [[Int]] = []
+            var empty = false
+            for w in typedWords where w.count >= 3 {
+                var i = 0
+                let last = w.count - 3
+                while true {
+                    let tri = (UInt32(w[i]) << 16) | (UInt32(w[i + 1]) << 8) | UInt32(w[i + 2])
+                    guard let posting = index.trigrams[tri] else { empty = true; break }
+                    lists.append(posting)
+                    if i == last { break }
+                    i = min(last, i + 3)
+                }
+                if empty { break }
+            }
+            if !empty {
+                if lists.isEmpty {
+                    for site in allSites { testExact(site) }
+                } else {
+                    lists.sort { $0.count < $1.count }
+                    var candidates = lists[0]
+                    if candidates.count > 64 && lists.count > 1 {
+                        for k in 1..<min(lists.count, 4) {
+                            candidates = Bookmarks.intersectSorted(candidates, lists[k])
+                            if candidates.count <= 32 { break }
+                        }
+                    }
+                    for idx in candidates { testExact(allSites[idx]) }
+                }
+            }
+        } else {
+            for site in allSites { testExact(site) }
+        }
+
+        if best.count < limit && typedWords.contains(where: { $0.count >= 4 }) {
+            if let index = siteIndex {
+                var candidateSet: Set<Int> = []
+                for w in typedWords where w.count >= 4 {
+                    let allowed = Fuzzy.allowedDistance(for: w.count)
+                    let minLen = max(2, w.count - allowed)
+                    let b0 = w[0]
+                    let b1 = w[1]
+                    for entry in index.vocabByFirstByte[Int(b0)] {
+                        guard entry.word.count >= minLen, Fuzzy.nearlyWord(w, entry.word, allowed: allowed) else { continue }
+                        candidateSet.formUnion(entry.sites)
+                    }
+                    if b1 != b0 {
+                        for entry in index.vocabByFirstByte[Int(b1)] {
+                            guard entry.word.count >= minLen, entry.word[1] == b0, Fuzzy.nearlyWord(w, entry.word, allowed: allowed) else { continue }
+                            candidateSet.formUnion(entry.sites)
+                        }
+                    }
+                }
+                if !candidateSet.isEmpty {
+                    for idx in candidateSet.sorted() {
+                        let site = allSites[idx]
+                        let result = site.findableUTF8.withUnsafeBufferPointer { Fuzzy.match(typedWords, in: $0) }
+                        if result == 0 { offer(site, score: 0) }
+                    }
+                }
+            } else {
+                for site in allSites {
+                    let result = site.findableUTF8.withUnsafeBufferPointer { Fuzzy.match(typedWords, in: $0) }
+                    if result == 0 { offer(site, score: 0) }
+                }
+            }
+        }
+
         func suggestion(_ found: (site: Site, score: Int)) -> Suggestion {
             Suggestion(key: Address.editable(found.site.url), title: found.site.name, url: found.site.url, kind: .bookmark)
         }
@@ -187,14 +419,32 @@ final class Bookmarks {
     }
 
     private static func sites(_ nodes: [Bookmark]) -> [Site] {
-        nodes.flatMap { node -> [Site] in
-            if node.isFolder { return sites(node.children ?? []) }
-            // Only places to go: a bookmarklet's javascript: is no address.
-            guard let url = node.address, ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "") else { return [] }
-            let title = node.unnamed ? "" : node.title
-            let lowered = title.lowercased(), address = History.stripped(url.absoluteString)
-            return [Site(name: title, title: lowered, address: address, url: url, findable: lowered + " " + address)]
+        var out: [Site] = []
+        func walk(_ list: [Bookmark]) {
+            for node in list {
+                if node.isFolder {
+                    if let kids = node.children { walk(kids) }
+                    continue
+                }
+                guard let url = node.address, let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" || scheme == "file" else { continue }
+                let title = node.unnamed ? "" : node.title
+                let lowered = title.lowercased()
+                let address = History.stripped(url.absoluteString)
+                let findable = lowered + " " + address
+                out.append(Site(
+                    name: title,
+                    title: lowered,
+                    address: address,
+                    addressCount: address.count,
+                    url: url,
+                    findable: findable,
+                    findableUTF8: Array(findable.utf8)
+                ))
+            }
         }
+        walk(nodes)
+        return out
     }
 
     /// The folders `id` sits in, outermost first; empty at the top level,
@@ -276,6 +526,9 @@ final class Bookmarks {
     func add(_ url: URL, title: String) -> Bookmark? {
         guard !contains(url) else { return nil }
         let made = Bookmark.site(title, url)
+        var nextKept = kept
+        nextKept.insert(url.absoluteString)
+        preparedKept = nextKept
         roots.append(made)
         save()
         return made
@@ -317,6 +570,7 @@ final class Bookmarks {
         guard let node = Bookmarks.detach(id, from: &working) else { return }
         if let folderID, Bookmarks.holds(folderID, node) { return }
         guard Bookmarks.place(node, in: folderID, at: index, nodes: &working) else { return }
+        preparedKept = kept
         roots = working
         save()
     }
@@ -474,6 +728,22 @@ final class Bookmarks {
         }
     }
 
+    /// A file's bookmarks in place of every one here: Replace Bookmarks…
+    /// in Bring Things Over, the way back of exporting them, tidying the
+    /// file with some other tool and bringing it home. Nothing merges, so
+    /// what the tidying took out stays out. Returns how many pages came in.
+    @discardableResult
+    func replace(with nodes: [Bookmark], from name: String) -> Int {
+        // What goes, kept first in Backups (the last five), as it was.
+        if !roots.isEmpty, let data = try? JSONEncoder().encode(roots) {
+            Backups.keepBookmarks(data, list: fileName)
+        }
+        roots = nodes
+        Store.settings.set(name, forKey: Bookmarks.topKey)
+        save()
+        return Bookmarks.count(nodes)
+    }
+
     /// Takes back out what an import added: every bookmark among `ids`
     /// wherever it now sits, then every folder among them left empty. A
     /// folder of theirs that you have put something of your own in stays,
@@ -500,9 +770,16 @@ final class Bookmarks {
         return gone
     }
 
-    /// Every id in a tree, folders and all.
     nonisolated private static func ids(_ nodes: [Bookmark]) -> [Bookmark.ID] {
-        nodes.flatMap { [$0.id] + ids($0.children ?? []) }
+        var out: [Bookmark.ID] = []
+        func walk(_ list: [Bookmark]) {
+            for node in list {
+                out.append(node.id)
+                if let kids = node.children { walk(kids) }
+            }
+        }
+        walk(nodes)
+        return out
     }
 
     nonisolated private static func fileURLs(_ nodes: [Bookmark], control: ImportFile.Control) throws -> [String] {
@@ -685,7 +962,11 @@ final class Bookmarks {
     /// line on why, and Cancel keeps the address the bookmark had.
     func askAddress(_ node: Bookmark, typed: String? = nil) {
         guard let current = node.url else { return }
-        let detail = typed.map { "Search can\u{2019}t open \u{201C}\($0)\u{201D} as a page. Cancel keeps the address the bookmark has." }
+        let detail = typed.map {
+            Language.shared.format("bookmark.invalid_address",
+                                   fallback: "Search can\u{2019}t open \u{201C}%1$@\u{201D} as a page. Cancel keeps the address the bookmark has.",
+                                   $0)
+        }
         Ask.name("Edit Address", detail: detail, placeholder: "https://example.com", initial: typed ?? current, confirm: "Save") { typed in
             guard let url = Address.url(from: typed) else {
                 DispatchQueue.main.async { self.askAddress(node, typed: typed) }
@@ -715,6 +996,7 @@ final class Bookmarks {
         }
         var nodes = roots
         if walk(&nodes) {
+            if url == nil { preparedKept = kept }
             roots = nodes
             save()
         }
@@ -761,10 +1043,21 @@ struct BookmarkOutline: View {
     @Binding var expanded: Set<Bookmark.ID>
     /// A row to wash for a moment, after a search showed where it is.
     var shown: Bookmark.ID? = nil
+    /// The window it opens bookmarks in: with one, a right-click offers what
+    /// it offers on the bookmarks bar (BookmarkActions), in the list under
+    /// the bookmark button and in the manager alike (#1802).
+    var browser: Browser? = nil
+    /// An Edit pill on the row under the pointer that opens the row out
+    /// into its name and address, edited where they are, and turns into
+    /// Cancel: the Bookmarks page only, not the list under the bookmark
+    /// button.
+    var editable = false
     let open: (URL) -> Void
     let openInNewTab: (URL) -> Void
 
     @State private var dragging: Bookmark.ID?
+    /// The row opened out for editing; one at a time.
+    @State private var editing: Bookmark.ID?
     /// Where the drag under way would land, drawn as a line or a wash.
     @State private var aimed: Aim?
     /// A closed folder held over opens after a moment, so a bookmark can go
@@ -779,24 +1072,44 @@ struct BookmarkOutline: View {
         let parent: Bookmark.ID?
         let index: Int
         let isOpen: Bool
-        /// The "Empty" line under `node`, an open empty folder.
+        var descendantCount = 0
         var empty = false
         var id: String { empty ? "empty " + node.id.uuidString : node.id.uuidString }
     }
 
-    /// Every line that shows, the folders in `expanded` open, in order.
     static func lines(_ nodes: [Bookmark], expanded: Set<Bookmark.ID>, depth: Int = 0,
                       parent: Bookmark.ID? = nil, into out: inout [Shown]) {
+        _ = buildLines(nodes, expanded: expanded, depth: depth, parent: parent, into: &out)
+    }
+
+    @discardableResult
+    private static func buildLines(_ nodes: [Bookmark], expanded: Set<Bookmark.ID>, depth: Int,
+                                   parent: Bookmark.ID?, into out: inout [Shown]) -> Int {
+        var total = 0
         for (index, node) in nodes.enumerated() {
-            let isOpen = node.isFolder && expanded.contains(node.id)
-            out.append(Shown(node: node, depth: depth, parent: parent, index: index, isOpen: isOpen))
-            guard isOpen else { continue }
-            if let kids = node.children, !kids.isEmpty {
-                lines(kids, expanded: expanded, depth: depth + 1, parent: node.id, into: &out)
+            if node.isFolder {
+                let isOpen = expanded.contains(node.id)
+                let slot = out.count
+                out.append(Shown(node: node, depth: depth, parent: parent, index: index, isOpen: isOpen))
+                let subCount: Int
+                if isOpen {
+                    if let kids = node.children, !kids.isEmpty {
+                        subCount = buildLines(kids, expanded: expanded, depth: depth + 1, parent: node.id, into: &out)
+                    } else {
+                        subCount = 0
+                        out.append(Shown(node: node, depth: depth, parent: parent, index: index, isOpen: true, empty: true))
+                    }
+                } else {
+                    subCount = node.children.map(Bookmarks.count) ?? 0
+                }
+                out[slot].descendantCount = subCount
+                total += subCount
             } else {
-                out.append(Shown(node: node, depth: depth, parent: parent, index: index, isOpen: true, empty: true))
+                out.append(Shown(node: node, depth: depth, parent: parent, index: index, isOpen: false))
+                total += 1
             }
         }
+        return total
     }
 
     /// The rows are built as they come into sight, a lazy stack over the
@@ -836,24 +1149,26 @@ struct BookmarkOutline: View {
         return Row(
             node: node,
             depth: depth,
-            // A folder's arrow has a place in front of every row, so the
-            // icons line up; with no folder at all, it is only a gap.
             arrows: arrows,
-            // An extension can write an address that does not parse,
-            // and the menu below already unwraps this the same way.
             open: node.isFolder ? nil : { if let text = node.url, let url = URL(string: text) { open(url) } },
             isOpen: isOpen,
+            descendantCount: line.descendantCount,
+            edit: editable ? { withAnimation(Motion.settle) { editing = node.id } } : nil,
+            editing: editing == node.id,
+            doneEditing: { if editing == node.id { withAnimation(Motion.settle) { editing = nil } } },
+            save: { title, url in bookmarks.update(node.id, title: title, url: url) },
             dragging: dragging == node.id,
             aim: aimed?.id == node.id ? aimed?.zone : nil,
             shown: shown == node.id,
             toggle: node.isFolder ? { toggle(node.id) } : nil,
-            moveTargets: { folders.filter { !Bookmarks.holds($0.node.id, node) } },
+            moveTargets: { Bookmarks.moveTargets(for: node, from: folders) },
             moveTo: { bookmarks.move(node.id, into: $0) },
             rename: { bookmarks.askRename(node) },
             newFolder: node.isFolder ? {
                 bookmarks.askNewFolder(in: node.id) { _ in expanded.insert(node.id) }
             } : nil,
-            remove: { bookmarks.askRemove(node) }
+            remove: { bookmarks.askRemove(node) },
+            actions: browser.map { BookmarkActions(browser: $0, bookmarks: bookmarks, node: node) }
         )
         .id(node.id)
         .overlay {
@@ -889,7 +1204,7 @@ struct BookmarkOutline: View {
     /// goes in, shown as the folder's own lower edge shows it.
     private func empty(under line: Shown) -> some View {
         let node = line.node
-        return Text("Empty")
+        return Text("context.empty", bundle: Language.resources)
             .font(.system(size: 12))
             .foregroundStyle(Palette.faint)
             .padding(.leading, indent(line.depth + 1) + 26)
@@ -1028,9 +1343,14 @@ struct BookmarkOutline: View {
         let node: Bookmark
         let depth: Int
         let arrows: Bool
-        /// Nil for a folder — folders open in place, not out to a page.
         let open: (() -> Void)?
         let isOpen: Bool
+        let descendantCount: Int
+        let edit: (() -> Void)?
+        let editing: Bool
+        let doneEditing: () -> Void
+        /// A new name or address, either nil for the one it keeps.
+        let save: (String?, String?) -> Void
         let dragging: Bool
         /// Where a drag over this row would land, if one is.
         let aim: Zone?
@@ -1043,39 +1363,39 @@ struct BookmarkOutline: View {
         /// A folder in this one: only on a folder.
         let newFolder: (() -> Void)?
         let remove: () -> Void
+        /// The bookmarks bar's right-click menu, when the outline has a
+        /// window to open in (#1802); the short one below otherwise.
+        let actions: BookmarkActions?
 
+        @ObservedObject private var language = Language.shared
         @State private var hovering = false
+        @State private var name = ""
+        @State private var address = ""
+        @FocusState private var field: Field?
+
+        enum Field { case name, address }
+        /// What it had as Edit was clicked, which Cancel puts back.
+        @State private var startTitle = ""
+        @State private var startURL: String?
+        /// The name box's width, which the address box takes too.
+        @State private var nameWidth: CGFloat = 0
 
         var body: some View {
             if Store.testing { Bench.bodies["bookmarkRow", default: 0] += 1 }
-            return HStack(spacing: 8) {
-                if node.isFolder {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Palette.faint)
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
-                        .frame(width: 10)
-                    Mark(icon: nil, letter: "", size: 15)
-                        .overlay(
-                            Image(systemName: "folder.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(Palette.muted)
-                        )
-                } else {
-                    if arrows { Spacer().frame(width: 10) }
-                    Mark(icon: Favicons.shared.cached(for: node.address), letter: String((node.host ?? "•").prefix(1)).uppercased(), size: 15)
+            return VStack(alignment: .leading, spacing: 0) {
+                line
+                // The address slides down from under the name: the frame
+                // around it grows and clips while it moves in from its top.
+                VStack(spacing: 0) {
+                    if editing && !node.isFolder {
+                        box(TextField("https://example.com", text: $address), .address)
+                            .onSubmit { field = nil }
+                            .padding(.leading, nameInset)
+                            .padding(.top, 4)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
-                // One without a name reads as its address, a shade lighter.
-                Text(node.label)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(node.unnamed ? Palette.muted : Palette.ink)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                if node.isFolder, let kids = node.children, !kids.isEmpty {
-                    Text("\(Bookmarks.count(kids))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Palette.faint)
-                }
+                .clipped()
             }
             .padding(.leading, CGFloat(depth) * 18 + 10)
             .padding(.trailing, 10)
@@ -1090,40 +1410,215 @@ struct BookmarkOutline: View {
             }
             .contentShape(Rectangle())
             .opacity(dragging ? 0.35 : 1)
-            .onTapGesture { open?() ?? toggle?() }
+            .onTapGesture { if !editing { open?() ?? toggle?() } }
             .onHover { hovering = $0 }
             .contextMenu {
-                if let open {
-                    Button(action: open) { Text("ui.open", bundle: Language.resources) }
-                    Divider()
+                if let actions {
+                    actions
+                } else {
+                    shortMenu
                 }
-                Button(action: rename) { Text("ui.rename", bundle: Language.resources) }
-                if let newFolder {
-                    Button(action: newFolder) { Text("ui.new_folder_inside", bundle: Language.resources) }
+            }
+            // Leaving a field keeps what it holds; leaving both closes the
+            // row. Return goes on to the address, then closes; Escape is
+            // Cancel.
+            .onChange(of: editing, initial: true) { _, now in
+                if now {
+                    startTitle = node.title
+                    startURL = node.url
+                    name = node.title
+                    address = node.url ?? ""
+                    DispatchQueue.main.async { field = .name }
+                } else {
+                    // Closed some other way, another row's Edit say: what
+                    // was typed is still kept.
+                    keepName()
+                    keepAddress()
+                    field = nil
                 }
-                Menu {
-                    Button(action: { moveTo(nil) }) { Text("ui.top_level", bundle: Language.resources) }
-                    let targets = moveTargets()
-                    if !targets.isEmpty {
-                        Divider()
-                        ForEach(targets, id: \.node.id) { target in
-                            Button(String(repeating: "   ", count: target.depth) + target.node.title) {
-                                moveTo(target.node.id)
-                            }
-                        }
-                    }
-                } label: { Text("ui.move_to", bundle: Language.resources) }
-                Divider()
-                Button(role: .destructive, action: remove) { Text("Remove", bundle: Language.resources) }
+            }
+            .onChange(of: field) { left, now in
+                guard editing else { return }
+                if left == .name { keepName() }
+                if left == .address { keepAddress() }
+                if now == nil { doneEditing() }
+            }
+            .onExitCommand { if editing { cancel() } }
+            .onDisappear {
+                if editing {
+                    keepName()
+                    keepAddress()
+                }
             }
             .animation(Motion.quick, value: hovering)
             .animation(Motion.quick, value: dragging)
             .animation(Motion.quick, value: aim)
             .animation(Motion.settle, value: shown)
+            .animation(Motion.settle, value: editing)
+        }
+
+        /// Where the name starts, past the arrow's place and the icon, so
+        /// the address under it lines up with it.
+        private var nameInset: CGFloat { (node.isFolder || arrows ? 18 : 0) + 23 }
+
+        private var line: some View {
+            HStack(spacing: 8) {
+                if node.isFolder {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Palette.faint)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .frame(width: 10)
+                    Mark(icon: nil, letter: "", size: 15)
+                        .overlay(
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(Palette.muted)
+                        )
+                } else {
+                    if arrows { Spacer().frame(width: 10) }
+                    let url = node.address
+                    Mark(icon: Favicons.shared.cached(for: url), letter: String((url?.host()?.lowercased() ?? "•").prefix(1)).uppercased(), size: 15)
+                }
+                if editing {
+                    // Emptied, the field shows what the lists will read.
+                    box(TextField(node.isFolder ? language.text("dialog.name", fallback: "Name") : (node.address.map(Address.pretty) ?? language.text("dialog.name", fallback: "Name")), text: $name), .name)
+                        .onSubmit { field = node.isFolder ? nil : .address }
+                } else {
+                    // One without a name reads as its address, a shade lighter.
+                    Text(node.label)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(node.unnamed ? Palette.muted : Palette.ink)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if let edit {
+                    if editing {
+                        pill(language.text("ui.cancel", fallback: "Cancel"),
+                             help: language.text("bookmark.edit_cancel_help", fallback: "Put back what it had"),
+                             act: cancel)
+                    } else {
+                        let editHelp = node.isFolder
+                            ? language.text("bookmark.edit_folder_help", fallback: "Edit the name")
+                            : language.text("bookmark.edit_help", fallback: "Edit the name and address")
+                        pill(language.text("Edit", fallback: "Edit"),
+                             help: editHelp,
+                             act: edit)
+                            .opacity(hovering ? 1 : 0)
+                            .allowsHitTesting(hovering)
+                    }
+                }
+                if node.isFolder, let kids = node.children, !kids.isEmpty {
+                    Text("\(descendantCount)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.faint)
+                }
+            }
+        }
+
+        /// Small enough that the row it sits in is no taller for it.
+        private func pill(_ title: String, help: String, act: @escaping () -> Void) -> some View {
+            Button(action: act) {
+                Text(title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Palette.muted)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 1.5)
+                    .background(Palette.ground, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: 1))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(help)
+        }
+
+        /// The row as it was before Edit, its name and address too, even
+        /// one kept on the way (the name, on going to the address).
+        private func cancel() {
+            name = startTitle
+            address = startURL ?? ""
+            if node.title != startTitle || node.url != startURL {
+                save(startTitle, startURL)
+            }
+            field = nil
+            doneEditing()
+        }
+
+        /// The text sits where the title's did: the box's own margin is
+        /// taken back across, so the name doesn't shift sideways. The
+        /// address box is as wide as the name's, measured.
+        private func box(_ text: TextField<Text>, _ which: Field) -> some View {
+            text
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .foregroundStyle(which == .address ? Palette.muted : Palette.ink)
+                .focused($field, equals: which)
+                .frame(width: which == .address && nameWidth > 8 ? nameWidth - 8 : nil)
+                .padding(4)
+                .background(Palette.ground, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { if which == .name { nameWidth = $0 } }
+                .padding(.horizontal, -4)
+        }
+
+        /// Empty is kept for a bookmark (its icon alone on the bar, as the
+        /// card keeps it); a folder always has a name, so empty is undone.
+        private func keepName() {
+            let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard typed != node.title else { return }
+            if node.isFolder && typed.isEmpty {
+                name = node.title
+                return
+            }
+            save(typed, nil)
+        }
+
+        /// Read as the address field reads it; what it can't open as a page
+        /// goes back to the address the bookmark has.
+        private func keepAddress() {
+            guard let current = node.url else { return }
+            let typed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard typed != current else { return }
+            guard let url = Address.url(from: typed) else {
+                NSSound.beep()
+                address = current
+                return
+            }
+            guard url.absoluteString != current else { return }
+            save(nil, url.absoluteString)
+            address = url.absoluteString
+        }
+
+        /// Without a window to open in (the bench's outlines).
+        @ViewBuilder
+        private var shortMenu: some View {
+            if let open {
+                Button(action: open) { Text("ui.open", bundle: Language.resources) }
+                Divider()
+            }
+            Button(action: rename) { Text("ui.rename", bundle: Language.resources) }
+            if let newFolder {
+                Button(action: newFolder) { Text("ui.new_folder_inside", bundle: Language.resources) }
+            }
+            Menu {
+                Button(action: { moveTo(nil) }) { Text("ui.top_level", bundle: Language.resources) }
+                let targets = moveTargets()
+                if !targets.isEmpty {
+                    Divider()
+                    ForEach(targets, id: \.node.id) { target in
+                        Button(String(repeating: "   ", count: target.depth) + target.node.title) {
+                            moveTo(target.node.id)
+                        }
+                    }
+                }
+            } label: { Text("ui.move_to", bundle: Language.resources) }
+            Divider()
+            Button(role: .destructive, action: remove) { Text("ui.remove", bundle: Language.resources) }
         }
 
         private var wash: Color {
             if aim == .into || shown { return Palette.hover }
+            if editing { return Palette.wash }
             return hovering ? Palette.wash : .clear
         }
     }
@@ -1154,7 +1649,11 @@ struct BookmarkDoor: View {
     }
 
     fileprivate static func door(_ browser: Browser, kept: Bool) -> some View {
-        Door(icon: kept ? "bookmark.fill" : "bookmark", help: "Bookmarks") { browser.toggleBookmarks() }
+        Door(icon: kept ? "bookmark.fill" : "bookmark",
+             help: "Bookmarks",
+             alternate: { browser.openBookmarksTab() }) {
+            browser.toggleBookmarks()
+        }
     }
 
     /// Watches the tab for where it goes and the bookmarks for what is
@@ -1174,6 +1673,7 @@ struct BookmarkDoor: View {
 /// its name to change and a folder to file it in. Each change is kept as it
 /// is made, so Done, Return, Escape and a click elsewhere all only close it.
 struct BookmarkCard: View {
+    @ObservedObject private var language = Language.shared
     @ObservedObject var browser: Browser
     let bookmarks: Bookmarks
     let id: Bookmark.ID
@@ -1188,7 +1688,7 @@ struct BookmarkCard: View {
                 .foregroundStyle(Palette.ink)
 
             VStack(spacing: 8) {
-                line("Name") {
+                line("dialog.name") {
                     // Emptied, the field shows what the lists will read.
                     TextField(bookmarks.bookmark(id)?.url.flatMap(URL.init(string:)).map(Address.pretty) ?? "", text: $title)
                         .textFieldStyle(.plain)
@@ -1201,11 +1701,11 @@ struct BookmarkCard: View {
                         .background(Palette.wash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .onChange(of: title) { _, typed in rename(typed) }
                 }
-                line("Folder") { folder }
+                line("bookmark.folder") { folder }
             }
 
             HStack(spacing: 8) {
-                Quick("Remove", tint: .red.opacity(0.75)) {
+                Quick("ui.remove", tint: .red.opacity(0.75)) {
                     close()
                     bookmarks.remove(id)
                 }
@@ -1249,7 +1749,7 @@ struct BookmarkCard: View {
                 Image(systemName: "folder")
                     .font(.system(size: 10.5))
                     .foregroundStyle(Palette.muted)
-                Text(here?.title ?? Language.shared.text("Top Level", fallback: "Top Level"))
+                Text(here?.title ?? language.text("ui.top_level", fallback: "Top Level"))
                     .font(.system(size: 12.5))
                     .foregroundStyle(Palette.ink)
                     .lineLimit(1)
@@ -1272,7 +1772,7 @@ struct BookmarkCard: View {
 
     private func line(_ name: String, @ViewBuilder _ control: () -> some View) -> some View {
         HStack(spacing: 10) {
-            Text(name)
+            Text(LocalizedStringKey(name), bundle: Language.resources)
                 .font(.system(size: 11.5))
                 .foregroundStyle(Palette.muted)
                 .frame(width: 42, alignment: .leading)
@@ -1329,7 +1829,7 @@ struct BookmarksDropdown: View {
                     .padding(14)
             } else {
                 ScrollView {
-                    BookmarkOutline(bookmarks: bookmarks, expanded: $expanded) { url in
+                    BookmarkOutline(bookmarks: bookmarks, expanded: $expanded, browser: browser) { url in
                         browser.pickBookmark(url)
                     } openInNewTab: { url in
                         browser.pickBookmark(url, inNewTab: true)
@@ -1343,10 +1843,10 @@ struct BookmarksDropdown: View {
             }
             Divider().overlay(Palette.hairline)
             VStack(spacing: 1) {
-                Foot(browser.pageKept ? "bookmark.fill" : "bookmark", browser.pageKept ? "Edit This Bookmark\u{2026}" : "Add This Page") {
+                Foot(browser.pageKept ? "bookmark.fill" : "bookmark", browser.pageKept ? "bookmark.edit_this" : "bookmark.add") {
                     browser.bookmarkCurrent()
                 }
-                Foot(nil, "Manage Bookmarks…") { browser.bookmarking = true }
+                Foot(nil, "bookmark.manage") { browser.bookmarking = true }
             }
             .padding(6)
         }
@@ -1407,7 +1907,7 @@ struct BookmarksDropdown: View {
                 } else {
                     Spacer().frame(width: 14)
                 }
-                Text(title).font(.system(size: 12.5)).foregroundStyle(Palette.ink)
+                Text(LocalizedStringKey(title), bundle: Language.resources).font(.system(size: 12.5)).foregroundStyle(Palette.ink)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
@@ -1444,9 +1944,9 @@ struct BookmarksPanel: View {
                     found
                 } else {
                     ScrollViewReader { scroller in
-                        ScrollView(showsIndicators: false) {
+                        ScrollView {
                             Card {
-                                BookmarkOutline(bookmarks: bookmarks, expanded: $expanded, shown: shown) { url in
+                                BookmarkOutline(bookmarks: bookmarks, expanded: $expanded, shown: shown, browser: browser, editable: true) { url in
                                     browser.pickBookmark(url)
                                 } openInNewTab: { url in
                                     browser.pickBookmark(url, inNewTab: true)
@@ -1496,15 +1996,28 @@ struct BookmarksPanel: View {
         if hits.isEmpty {
             Card { Nothing("ui.nothing_matches") }
         } else {
-            ScrollView(showsIndicators: false) {
-                Card {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(hits.enumerated()), id: \.element.node.id) { index, hit in
-                        if index > 0 { Rule(inset: 40) }
-                        Found(
-                            node: hit.node,
-                            path: hit.path,
-                            open: hit.node.url.flatMap(URL.init(string:)).map { url in { browser.pickBookmark(url) } },
-                            show: { show(hit.node) }
+                        let first = index == 0
+                        let last = index == hits.count - 1
+                        VStack(spacing: 0) {
+                            if !first { Rule(inset: 40) }
+                            Found(
+                                node: hit.node,
+                                path: hit.path,
+                                open: hit.node.url.flatMap(URL.init(string:)).map { url in { browser.pickBookmark(url) } },
+                                show: { show(hit.node) }
+                            )
+                        }
+                        .background(Palette.ground)
+                        .clipShape(HistoryPanel.Slice(first: first, last: last))
+                        .overlay(
+                            HistoryPanel.Slice(first: first, last: last)
+                                .strokeBorder(Palette.hairline, lineWidth: 1)
+                                .padding(.top, first ? 0 : -1)
+                                .padding(.bottom, last ? 0 : -1)
+                                .clipped()
                         )
                     }
                 }
@@ -1541,6 +2054,7 @@ struct BookmarksPanel: View {
         let open: (() -> Void)?
         let show: () -> Void
 
+        @ObservedObject private var language = Language.shared
         @State private var hovering = false
 
         var body: some View {
@@ -1564,7 +2078,7 @@ struct BookmarksPanel: View {
                 }
                 Spacer(minLength: 8)
                 if hovering {
-                    Quick("Show in Folder", act: show)
+                    Quick("ui.show_in_folder", act: show)
                 }
             }
             .padding(.horizontal, 14)
@@ -1582,7 +2096,7 @@ struct BookmarksPanel: View {
 
         /// The folders it is in, then the site.
         private var whereabouts: String {
-            let folders = path.isEmpty ? "Top level" : path.joined(separator: " \u{203A} ")
+            let folders = path.isEmpty ? language.text("bookmark.top_level", fallback: "Top level") : path.joined(separator: " \u{203A} ")
             guard let host = node.host else { return folders }
             return folders + "  \u{00B7}  " + host
         }
@@ -1620,9 +2134,8 @@ final class BookmarkMenu: NSObject, NSMenuDelegate {
     /// from the keyboard) until it is let go of.
     private var tracking = false
     private let relay = Relay()
-    /// What each folder's submenu holds, until it opens.
     private var folders: [ObjectIdentifier: [Bookmark]] = [:]
-    /// The items put in here, among SwiftUI's own.
+    private weak var cachedMenu: NSMenu?
     fileprivate static let mark = 0x5EAC
     /// A folder's Open All, and the line above it.
     private static let foot = 0x5EAD
@@ -1682,7 +2195,12 @@ final class BookmarkMenu: NSObject, NSMenuDelegate {
     }
 
     private var menu: NSMenu? {
-        NSApp.mainMenu?.items.first(where: { Language.matches($0.title, english: "Bookmarks") })?.submenu
+        if let cached = cachedMenu, let main = NSApp.mainMenu, cached.supermenu === main {
+            return cached
+        }
+        let found = NSApp.mainMenu?.items.first(where: { Language.matches($0.title, english: "Bookmarks") })?.submenu
+        cachedMenu = found
+        return found
     }
 
     /// The window in front's: its profile's bookmarks (see Profiles.swift).
@@ -1759,25 +2277,20 @@ final class BookmarkMenu: NSObject, NSMenuDelegate {
                 folders[ObjectIdentifier(sub)] = node.children ?? []
                 item.submenu = sub
             } else if let text = node.url, let url = URL(string: text) {
-                // One without a name reads as its address here.
                 item = NSMenuItem(title: node.label, action: #selector(open(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = url
-                // The site's icon, as the bar wears it: a folder opened from
-                // the bar, or the Bookmarks menu, had none (idea 183). A site
-                // whose icon isn't kept yet (brought in, never visited) wears
-                // the bar's letter in its place, rather than nothing and its
-                // title out of line with the others'.
-                if let icon = Favicons.shared.cached(for: node.address) {
+                if let icon = Favicons.shared.cached(for: url) {
                     let small = icon.copy() as? NSImage ?? icon
                     small.size = NSSize(width: 16, height: 16)
                     item.image = small
                 } else {
-                    item.image = BookmarkMenu.letter(String((node.host ?? "•").prefix(1)).uppercased())
+                    item.image = BookmarkMenu.letter(String((url.host()?.lowercased() ?? "•").prefix(1)).uppercased())
                 }
             } else {
                 return nil
             }
+            item.showImageAlways()
             item.tag = Self.mark
             return item
         }

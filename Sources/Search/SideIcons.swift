@@ -12,7 +12,10 @@ import SwiftUI
 //   mute or unmute, as the row's is;
 // - recording (an extension, RecordingIndicator): a red dot in the top
 //   corner;
-// - the address the row says at rest, and private: in the tooltip.
+// - the page's host, on every tile, and private: in the tooltip;
+// - the close cross, on the tab you're on only, in its top-leading corner
+//   and only once the pointer has stayed a moment (crossDwell): passing
+//   over a 32 pt tile, or clicking it for the address, must not close it.
 // A pair (Split View) is one tile with both marks, one over the other; a
 // group is a short heading with the group's first letter, its tiles held by
 // a thin bracket.
@@ -68,14 +71,17 @@ enum IconTiles {
         pairs[id] = nil
     }
 
-    /// The tooltip: the title, then what a row would have said beside it.
+    /// The tooltip: the title, then where the page is — on every tile, as
+    /// a tile has no room to say it (X, 26 Nov) — and what a row would have
+    /// said beside it.
     static func tip(_ tab: Tab, address: AtRest?, localized: Bool = false) -> String {
-        var lines = [localized ? tab.displayLabel : tab.label]
-        if let address { lines.append(address.lead + address.name + address.tail) }
+        var lines = [localized ? tab.displayLabel : (tab.label.isEmpty ? "New Tab" : tab.label)]
+        if let address { lines.append(address.text) }
         var marks: [String] = []
         if tab.shy { marks.append("Private") }
         if tab.recording { marks.append("Recording") }
-        if !tab.loading && tab.muted { marks.append("Muted") } else if !tab.loading && tab.noisy { marks.append("Playing sound") }
+        marks += CaptureSign.words(tab)
+        if !tab.nav.loading && tab.muted { marks.append("Muted") } else if !tab.nav.loading && tab.noisy { marks.append("Playing sound") }
         if localized { marks = marks.map { Language.shared.text($0, fallback: $0) } }
         if !marks.isEmpty { lines.append(marks.joined(separator: " · ")) }
         return lines.joined(separator: "\n")
@@ -83,45 +89,92 @@ enum IconTiles {
 }
 
 /// One tab as a tile of the column of icons.
-struct IconTile: View {
+struct IconTile: View, Equatable {
     @ObservedObject private var language = Language.shared
     @Environment(\.greys) private var greys
     @Environment(\.tabShortcutNumbers) private var shortcutNumbers
-    @ObservedObject var browser: Browser
+    let browser: Browser
     @ObservedObject var prefs: Preferences
     @ObservedObject var tab: Tab
+    @ObservedObject var nav: Navigation
     let live: Bool
     let pill: Namespace.ID
     let close: () -> Void
     var interactive = true
     /// Half of a pair: the pair's tile draws the ground and the edge.
     var half = false
+    private let selected: Bool
+    private let pickedAmongOthers: Bool
+    private let peek: Tab?
+
+    init(browser: Browser, prefs: Preferences, tab: Tab, nav: Navigation, live: Bool, pill: Namespace.ID,
+         close: @escaping () -> Void, interactive: Bool = true, half: Bool = false) {
+        self.browser = browser
+        self.prefs = prefs
+        self.tab = tab
+        self.nav = nav
+        self.live = live
+        self.pill = pill
+        self.close = close
+        self.interactive = interactive
+        self.half = half
+        self.selected = browser.selectedTabIDs.contains(tab.id)
+        self.pickedAmongOthers = browser.isPickedAmongOthers(tab)
+        self.peek = browser.peekFrom == tab.id ? browser.peekTab : nil
+    }
+
+    static func == (a: IconTile, b: IconTile) -> Bool {
+        a.browser === b.browser && a.prefs === b.prefs && a.tab === b.tab && a.live == b.live
+            && a.pill == b.pill && a.interactive == b.interactive && a.half == b.half
+            && a.selected == b.selected && a.pickedAmongOthers == b.pickedAmongOthers && a.peek === b.peek
+    }
 
     @State private var hovering = false
+    /// Over the cross itself, which reaches past the tile's corner.
+    @State private var overCross = false
+    /// The pointer has stayed long enough for the cross (crossDwell).
+    @State private var dwelled = false
     @State private var selectedOnPress = false
     @State private var pressed = false
     /// This tile, for the bench's list of them (IconTiles).
     @State private var me = UUID()
 
-    private var rest: AtRest? { live ? AtRest.said(tab.restAddress, always: prefs.showsAddress) : nil }
-    private var tip: String { IconTiles.tip(tab, address: rest) }
-    private var displayTip: String { IconTiles.tip(tab, address: rest, localized: true) }
-    private var speaker: Bool { !tab.loading && (tab.noisy || tab.muted) }
+    private var tip: String { IconTiles.tip(tab, address: AtRest.said(tab.restAddress, always: true)) }
+    private var displayTip: String { IconTiles.tip(tab, address: AtRest.said(tab.restAddress, always: true), localized: true) }
+    private var speaker: Bool { CornerSpeaker.shows(for: tab) }
     private var closable: Bool { interactive && live && tab.pin == nil }
+    private var crossShows: Bool { closable && dwelled && (hovering || overCross) }
+    /// Close button in the middle of the icon (#1972): the tab you're on
+    /// trades its mark for a big × the moment the pointer is over it, and a
+    /// click there closes it, as before idea 1312. Off unless turned on.
+    private var middle: Bool { prefs.iconCrossInMiddle }
+    /// Whether resting on it shows its page's card (PinPreview.swift): a
+    /// pin's, or any tab's with Preview every tab on hover on (#2057).
+    private var glances: Bool { prefs.pinPreviews && (tab.pin != nil || prefs.tabPreviews) }
+    private var middleCrossShows: Bool { middle && closable && hovering }
+
+    /// How long the pointer stays on the tab you're on before its cross
+    /// shows: a pass over the column, or a click for the address, is quicker.
+    static let crossDwell: Duration = .milliseconds(500)
+    /// The cross, in the tile's terms: a small disc on its top-leading
+    /// corner, a little past it, as the speaker sits on the bottom-trailing
+    /// one. It takes presses there only — never the middle, where a click
+    /// is for the tab (the field with its address, on the tab you're on).
+    static let crossFrame = CGRect(x: -3, y: -3, width: 13, height: 13)
 
     var body: some View {
         let _ = Bench.count("row")
+        let tipText = displayTip
         ZStack {
-            if closable && hovering {
-                // Put away rather than closed, in a group (Browser.closeTab).
-                Image(systemName: browser.putsAway(tab) ? "minus" : "xmark")
+            if middleCrossShows {
+                Image(systemName: "xmark")
                     .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(Palette.muted)
                     .frame(width: 15, height: 15)
                     .background(Palette.ink.opacity(0.07), in: Circle())
             } else if interactive, let number = shortcutNumbers[tab.id] {
                 TabShortcutNumber(number: number)
-            } else if tab.loading {
+            } else if nav.loading {
                 Ring()
             } else if tab.isBlank {
                 Image(systemName: "plus.magnifyingglass")
@@ -130,16 +183,22 @@ struct IconTile: View {
             } else {
                 // The strip shows what the rows with titles would, letters
                 // or icons; icons only has always shown icons.
-                Mark(icon: prefs.narrowStrip && prefs.glyph == .letters ? nil : tab.icon, letter: tab.monogram, size: 16, dim: tab.asleep)
+                Mark(icon: prefs.narrowStrip && prefs.glyph == .letters ? nil : tab.icon, letter: tab.monogram, size: 16, dim: tab.looksAsleep,
+                     backdrop: tab.pin != nil)
+                    .modifier(SleepMoon(visible: interactive && tab.showsSleepMoon))
                     .opacity(live || hovering ? 1 : 0.85)
             }
         }
         .frame(width: Metrics.iconTile, height: Metrics.iconTile)
         // Only the tab already on screen wears a cross, so picking another
-        // tile cannot close it with that same press.
+        // tile cannot close it with that same press; and only after the
+        // dwell, in the corner, so neither can a click for its address.
+        .overlay(alignment: .topLeading) {
+            if closable && !middle { cross }
+        }
         .overlay {
-            if closable {
-                CloseClick(armed: hovering, act: close)
+            if closable && middle {
+                CloseClick(armed: middleCrossShows, act: close)
                     .frame(width: 22, height: 22)
             }
         }
@@ -151,7 +210,10 @@ struct IconTile: View {
                     .overlay(Circle().strokeBorder(Palette.ground, lineWidth: 1))
                     .padding(4)
                     .allowsHitTesting(false)
-            } else if browser.peekFrom == tab.id, let page = browser.peekTab {
+            } else if tab.capture.camera == .active || tab.capture.microphone == .active {
+                // The camera or the microphone live (CaptureSign.swift).
+                CaptureDot(tab: tab)
+            } else if let page = peek {
                 PeekBadge(page: page, size: 12).padding(1)
             }
         }
@@ -160,7 +222,7 @@ struct IconTile: View {
         }
         .background { if !half { ground.animation(Motion.quick, value: live) } }
         .overlay {
-            if browser.selectedTabIDs.contains(tab.id) {
+            if selected {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(Palette.ink.opacity(0.35), lineWidth: 1)
                     .allowsHitTesting(false)
@@ -168,7 +230,7 @@ struct IconTile: View {
         }
         .modifier(Give(pressed: pressed && prefs.tabsGive))
         .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .modifier(TabPress(enabled: interactive && !browser.isPickedAmongOthers(tab), active: live, selected: $selectedOnPress, pressing: $pressed) {
+        .modifier(TabPress(enabled: interactive && !pickedAmongOthers, active: live, selected: $selectedOnPress, pressing: $pressed) {
             browser.clearTabSelection()
             browser.select(tab)
         })
@@ -179,10 +241,18 @@ struct IconTile: View {
             // the field over the page, as ⌘L does in this column.
             if live { browser.beginTabEdit(tab) } else { browser.select(tab) }
         })
-        .modifier(ModifiedTabClick { if interactive { browser.extendTabSelection(to: tab, modifiers: $0) } })
-        .modifier(OptionClick { if interactive { browser.optionClick(tab) } })
+        .modifier(ModifiedTabClick(browser: browser, tab: tab, enabled: interactive))
         .overlay { if interactive { MiddleClick(act: close) } }
-        .onHover { over in hovering = over }
+        .onHover { over in
+            hovering = over
+            // A glance at its page, as a row in the column has (PinPreview.swift).
+            if interactive, glances { PinPreview.hover(over, tab: tab, in: browser) }
+        }
+        .task(id: closable && !middle && (hovering || overCross)) {
+            guard closable && !middle && (hovering || overCross) else { dwelled = false; return }
+            try? await Task.sleep(for: Self.crossDwell)
+            if !Task.isCancelled { dwelled = true }
+        }
         .onAppear {
             guard interactive else { return }
             Bench.rowAppeared(tab.id, hover: { hovering = $0 })
@@ -204,13 +274,10 @@ struct IconTile: View {
             IconTiles.appeared(now, tile: me)
             if let frame { IconTiles.seen(now, tile: me, frame: frame, tip: tip) }
         }
-        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
-            if interactive { IconTiles.seen(tab.id, tile: me, frame: frame, tip: tip) }
-        }
-        .onChange(of: tip) { _, tip in
-            if interactive, let frame = IconTiles.frame(of: me) { IconTiles.seen(tab.id, tile: me, frame: frame, tip: tip) }
-        }
+        .modifier(IconTileProbe(enabled: Store.testing && interactive, tabID: tab.id, tile: me, tip: Store.testing && interactive ? tip : ""))
         .contextMenu { if interactive { TabMenu(browser: browser, tab: tab, close: close) } }
+        // A tile has no address to open: its card hangs from it (ideas 1081, 1118).
+        .modifier(SiteCardPanel.Square(id: tab.id, on: interactive))
         .background {
             if interactive && prefs.splitView && !half {
                 SplitDropZone(browser: browser, tab: tab, kind: .strip)
@@ -218,16 +285,32 @@ struct IconTile: View {
         }
         // The title, after the system's tooltip delay. Nothing else comes
         // out under the pointer: no title sliding out, no column widening.
-        .help(displayTip)
+        // The glance says its name; the tab in front has none, so it keeps its tip.
+        .help(glances && !live ? "" : tipText)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(displayTip)
+        .accessibilityLabel(tipText)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction(named: Text("Close tab", bundle: Language.resources)) { if interactive { close() } }
         .animation(nil, value: hovering)
-        .animation(Motion.quick, value: tab.loading)
+        .animation(Motion.quick, value: crossShows)
+        .animation(Motion.quick, value: nav.loading)
         .animation(Motion.quick, value: speaker)
         .animation(Motion.quick, value: tab.recording)
         .transition(.scale(scale: 0.9).combined(with: .opacity))
+    }
+
+    private var cross: some View {
+        Image(systemName: "xmark")
+            .font(.system(size: 6.5, weight: .bold))
+            .foregroundStyle(Palette.muted)
+            .frame(width: Self.crossFrame.width, height: Self.crossFrame.height)
+            .background(Palette.ground, in: Circle())
+            .overlay(Circle().strokeBorder(Palette.hairline, lineWidth: 0.5))
+            .opacity(crossShows ? 1 : 0)
+            .overlay { CloseClick(armed: crossShows, act: close) }
+            .contentShape(Circle())
+            .onHover { over in overCross = over && dwelled }
+            .offset(x: Self.crossFrame.minX, y: Self.crossFrame.minY)
     }
 
     @ViewBuilder
@@ -236,7 +319,7 @@ struct IconTile: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(greys.pinLive)
                 .modifier(LiveMatch(id: LivePill.id(browser), in: pill))
-        } else if browser.selectedTabIDs.contains(tab.id) {
+        } else if selected {
             RoundedRectangle(cornerRadius: 9, style: .continuous).fill(greys.wash)
         } else if hovering {
             RoundedRectangle(cornerRadius: 9, style: .continuous).fill(greys.hover)
@@ -244,10 +327,36 @@ struct IconTile: View {
     }
 }
 
+private struct IconTileProbe: ViewModifier {
+    let enabled: Bool
+    let tabID: Tab.ID
+    let tile: UUID
+    let tip: String
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
+                    IconTiles.seen(tabID, tile: tile, frame: frame, tip: tip)
+                }
+                .onChange(of: tip) { _, tip in
+                    if let frame = IconTiles.frame(of: tile) { IconTiles.seen(tabID, tile: tile, frame: frame, tip: tip) }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 /// The speaker of a tile: small, in its bottom corner, on a disc of the
 /// column's ground so it reads over any mark. A press mutes or unmutes.
-private struct CornerSpeaker: View {
+/// A pinned square wears it too, in the column and across the top (idea 1328).
+struct CornerSpeaker: View {
     @ObservedObject var tab: Tab
+
+    /// Whether a tile or a square of `tab` wears it: its page plays sound,
+    /// or was muted, and isn't on its way (the ring has the place then).
+    static func shows(for tab: Tab) -> Bool { !tab.nav.loading && (tab.noisy || tab.muted) }
 
     var body: some View {
         Button(action: tab.toggleMute) {
@@ -268,8 +377,8 @@ private struct CornerSpeaker: View {
 /// A split as one tile: its marks, one over the other — two to four —
 /// inside one edge. Each half is pressed on its own, as a half of a split's
 /// row is.
-struct IconPair: View {
-    @ObservedObject var browser: Browser
+struct IconPair: View, Equatable {
+    let browser: Browser
     @ObservedObject var prefs: Preferences
     /// Its pages, in order. Each half watches its own.
     let pages: [Tab]
@@ -277,12 +386,54 @@ struct IconPair: View {
     var focusedID: Tab.ID? = nil
     let interactive: Bool
     let pill: Namespace.ID
+    private let resolvedFocused: Tab.ID?
+    private let selectedMask: UInt8
+    private let pickedMask: UInt8
+    private let peekFrom: Tab.ID?
+    private let peekTab: Tab?
 
     @Environment(\.greys) private var greys
     /// Carried and about to come apart: the half that stays dims.
     @ObservedObject private var separation = PairSeparation.shared
 
-    private var focused: Tab.ID? { live ? (focusedID ?? browser.activeID) : nil }
+    init(browser: Browser, prefs: Preferences, pages: [Tab], live: Bool, focusedID: Tab.ID? = nil,
+         interactive: Bool, pill: Namespace.ID) {
+        self.browser = browser
+        self.prefs = prefs
+        self.pages = pages
+        self.live = live
+        self.focusedID = focusedID
+        self.interactive = interactive
+        self.pill = pill
+        self.resolvedFocused = live ? (focusedID ?? browser.activeID) : nil
+        var sel: UInt8 = 0
+        var picked: UInt8 = 0
+        let hasSelected = !browser.selectedTabIDs.isEmpty
+        var matchedPeekFrom: Tab.ID?
+        for (i, tab) in pages.enumerated() where i < 8 {
+            let bit: UInt8 = 1 << i
+            if hasSelected && browser.selectedTabIDs.contains(tab.id) {
+                sel |= bit
+                if browser.isPickedAmongOthers(tab) { picked |= bit }
+            }
+            if browser.peekFrom == tab.id { matchedPeekFrom = tab.id }
+        }
+        self.selectedMask = sel
+        self.pickedMask = picked
+        self.peekFrom = matchedPeekFrom
+        self.peekTab = matchedPeekFrom != nil ? browser.peekTab : nil
+    }
+
+    static func == (a: IconPair, b: IconPair) -> Bool {
+        a.browser === b.browser && a.prefs === b.prefs
+            && a.pages.count == b.pages.count && zip(a.pages, b.pages).allSatisfy { $0 === $1 }
+            && a.live == b.live && a.resolvedFocused == b.resolvedFocused
+            && a.interactive == b.interactive && a.pill == b.pill
+            && a.selectedMask == b.selectedMask && a.pickedMask == b.pickedMask
+            && a.peekFrom == b.peekFrom && a.peekTab === b.peekTab
+    }
+
+    private var focused: Tab.ID? { resolvedFocused }
     private var first: Tab.ID? { pages.first?.id }
     private var last: Tab.ID? { pages.last?.id }
 
@@ -317,8 +468,8 @@ struct IconPair: View {
     }
 
     private func half(_ tab: Tab) -> some View {
-        IconTile(browser: browser, prefs: prefs, tab: tab, live: focused == tab.id, pill: pill,
-                 close: { browser.closeTab(tab) }, interactive: interactive, half: true)
+        IconTile(browser: browser, prefs: prefs, tab: tab, nav: tab.nav, live: focused == tab.id, pill: pill,
+                 close: { browser.close(tab) }, interactive: interactive, half: true)
             .opacity(separation.leaving.map { leaving in leaving != tab.id && pages.contains { $0.id == leaving } } == true ? 0.35 : 1)
             .background {
                 if focused == tab.id {

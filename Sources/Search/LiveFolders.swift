@@ -36,6 +36,7 @@ enum LiveFolders {
         timer = Timer.scheduledTimer(withTimeInterval: every, repeats: true) { _ in
             MainActor.assumeIsolated { refreshAll() }
         }
+        timer?.tolerance = 5 * 60 // Lets macOS batch this wakeup with others.
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { refreshAll() }
     }
 
@@ -101,9 +102,11 @@ enum LiveFolders {
 
 extension Browser {
     /// A live folder made from a feed read, inside `parent` if one may be
-    /// made there, else at the top.
+    /// made there, else at the top. None from a private window, which keeps
+    /// no folders (#1930).
     @discardableResult
-    func newLiveFolder(_ read: Feed.Read, in parent: UUID? = nil) -> UUID {
+    func newLiveFolder(_ read: Feed.Read, in parent: UUID? = nil) -> UUID? {
+        guard !privateWindow else { return nil }
         var folders = pinFolders
         let parent = PinTree.canMake(in: parent, in: folders) ? parent : nil
         let made = PinFolder(id: UUID(), name: String(read.title.prefix(200)), parent: parent,
@@ -188,21 +191,103 @@ enum Feed {
         }
     }
 
+    private final class FeedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: Int
+        private var received = Data()
+        private var failure: Problem?
+        private var cancelled = false
+        private var done: CheckedContinuation<Result<Data, Problem>, Never>?
+        private var task: URLSessionDataTask?
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        func run(url: URL, over session: URLSession) async -> Result<Data, Problem> {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    lock.lock()
+                    if cancelled {
+                        lock.unlock()
+                        continuation.resume(returning: .failure(.network))
+                        return
+                    }
+                    let dataTask = session.dataTask(with: url)
+                    dataTask.delegate = self
+                    self.done = continuation
+                    self.task = dataTask
+                    lock.unlock()
+                    dataTask.resume()
+                }
+            } onCancel: {
+                lock.lock()
+                cancelled = true
+                let current = task
+                lock.unlock()
+                current?.cancel()
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                lock.lock()
+                failure = .network
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            if response.expectedContentLength > Int64(limit) {
+                lock.lock()
+                failure = .tooBig
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            if failure != nil {
+                lock.unlock()
+                return
+            }
+            if received.count + data.count > limit {
+                failure = .tooBig
+                received = Data()
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            received.append(data)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let continuation = done
+            done = nil
+            self.task = nil
+            let outcome: Result<Data, Problem>
+            if let failure {
+                outcome = .failure(failure)
+            } else if error != nil {
+                outcome = .failure(.network)
+            } else {
+                outcome = .success(received)
+            }
+            lock.unlock()
+            continuation?.resume(returning: outcome)
+        }
+    }
+
     private static func fetch(_ url: URL) async -> Result<Data, Problem> {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return .failure(.notAFeed) }
-        do {
-            let (bytes, response) = try await session.bytes(from: url)
-            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return .failure(.network) }
-            if response.expectedContentLength > maxBytes { return .failure(.tooBig) }
-            var data = Data()
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count > maxBytes { return .failure(.tooBig) }
-            }
-            return .success(data)
-        } catch {
-            return .failure(.network)
-        }
+        return await FeedFetch(limit: maxBytes).run(url: url, over: session)
     }
 
     /// A refetch's posts wearing the ids they already had, by link, so the
@@ -239,8 +324,10 @@ enum Feed {
     static func discover(_ data: Data, page: URL) -> URL? {
         guard let html = String(data: data.prefix(maxBytes), encoding: .utf8)
                 ?? String(data: data.prefix(maxBytes), encoding: .isoLatin1) else { return nil }
-        let tags = html.matches(of: #/<link\b[^>]*>/#.ignoresCase())
-        for tag in tags {
+        let pattern = #/<link\b[^>]*>/#.ignoresCase()
+        var cursor = html.startIndex
+        while cursor < html.endIndex, let tag = html[cursor...].firstMatch(of: pattern) {
+            cursor = tag.range.upperBound
             let attributes = Self.attributes(String(tag.output))
             let rel = (attributes["rel"] ?? "").lowercased().split(separator: " ")
             let type = (attributes["type"] ?? "").lowercased()

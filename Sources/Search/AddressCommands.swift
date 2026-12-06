@@ -4,9 +4,9 @@ import Foundation
 // handful of words that mean "go here in the app" rather than "go here on
 // the web". Only the whole word runs on Return, so a search that starts
 // with one still searches; part of a word is just offered lower in the
-// list. Off by default (Settings › Spaces & Pins ›
-// Opening and starting › Address bar commands): nobody typing "settings" into a browser
-// expects the app to open its own panel instead of asking Google.
+// list. On unless turned off (Settings › Spaces & Pins › Opening and
+// starting › Address bar commands), since 25 Nov 2026 (Drice): whoever
+// wants "settings" alone sent to their search engine turns it off.
 //
 // With it on, every menu command (Shortcuts.swift's Command) is offered
 // too, as in Arc's Command Bar, found by the words of its name, and every
@@ -108,7 +108,7 @@ enum AddressCommand: Equatable {
     func run(on browser: Browser) {
         switch self {
         case .settings: browser.tuning = true
-        case .newTab: browser.newTab()
+        case .newTab: browser.newTabByHand()
         case .newPrivateTab: browser.newShyTab()
         case .newSpace: browser.askForSpace()
         case .bookmarks: browser.bookmarking = true
@@ -123,30 +123,130 @@ enum AddressCommand: Equatable {
         }
     }
 
-    /// The command whose words are all that was typed, if any. Only the
-    /// whole thing: a command must not take a search from anyone, so
-    /// "settings for gmail" or "sett" still searches.
-    static func matching(_ typed: String, in browser: Browser) -> AddressCommand? {
-        let needle = typed.trimmingCharacters(in: .whitespaces).lowercased()
-        return allCases.first { $0.available(in: browser) && $0.aliases.contains(needle) }
+    private struct NearEntry {
+        let command: AddressCommand
+        let aliases: [String]
+        let words: [String]
     }
 
-    /// A command that partly matches: "down", "dwn" or "downlaods" for
-    /// Downloads. From three letters, and only offered, never run on Return.
+    private struct ListedEntry {
+        let command: AddressCommand
+        let commandID: String?
+        let names: [String]
+        let wordLists: [[String]]
+        let asciiLo: UInt64
+        let asciiHi: UInt64
+    }
+
+    private struct CommandIndex {
+        let language: InterfaceLanguage
+        let exactMap: [String: AddressCommand]
+        let nearEntries: [NearEntry]
+        let listedEntries: [ListedEntry]
+    }
+
+    private static var cachedIndex: CommandIndex?
+
+    private static func currentIndex() -> CommandIndex {
+        let language = Language.shared.effective
+        if let cached = cachedIndex, cached.language == language { return cached }
+
+        var exactMap: [String: AddressCommand] = [:]
+        var nearEntries: [NearEntry] = []
+        nearEntries.reserveCapacity(allCases.count)
+        for command in allCases {
+            let list = command.aliases
+            for alias in list where exactMap[alias] == nil {
+                exactMap[alias] = command
+            }
+            let words = list.flatMap { $0.split(separator: " ").map(String.init) }
+            nearEntries.append(NearEntry(command: command, aliases: list, words: words))
+        }
+
+        let candidates = Command.all.map { AddressCommand.menu($0.id) }
+            + SettingsPanel.Page.allCases.map { AddressCommand.page($0) }
+        var listedEntries: [ListedEntry] = []
+        listedEntries.reserveCapacity(candidates.count)
+        for candidate in candidates {
+            let commandID = candidate.commandID
+            let names = candidate.aliases.map { $0.lowercased().replacingOccurrences(of: "…", with: "") }
+            let extra = commandID.map { extraWords(for: $0) } ?? ""
+            var wordLists: [[String]] = []
+            wordLists.reserveCapacity(names.count)
+            var asciiLo: UInt64 = 0
+            var asciiHi: UInt64 = 0
+            for name in names {
+                let words = (extra.isEmpty ? name : name + " " + extra).split(separator: " ").map(String.init)
+                for w in words {
+                    if let first = w.utf8.first, first < 128 {
+                        if first < 64 { asciiLo |= UInt64(1) &<< first } else { asciiHi |= UInt64(1) &<< (first &- 64) }
+                    }
+                }
+                wordLists.append(words)
+            }
+            listedEntries.append(ListedEntry(command: candidate, commandID: commandID, names: names, wordLists: wordLists, asciiLo: asciiLo, asciiHi: asciiHi))
+        }
+
+        let built = CommandIndex(language: language, exactMap: exactMap, nearEntries: nearEntries, listedEntries: listedEntries)
+        cachedIndex = built
+        return built
+    }
+
+    private static func normalizedNeedle(_ typed: String) -> String {
+        let utf8 = typed.utf8
+        guard let first = utf8.first, let last = utf8.last else { return "" }
+        if first > 0x20 && first < 0x7F && last > 0x20 && last < 0x7F {
+            var clean = true
+            for b in utf8 {
+                if b >= 0x80 || (b >= 0x41 && b <= 0x5A) { clean = false; break }
+            }
+            if clean { return typed }
+        }
+        return typed.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    private static func minimumLength(for needle: String) -> Int {
+        for b in needle.utf8 where b >= 0x80 {
+            return needle.unicodeScalars.contains { $0.properties.isIdeographic } ? 2 : 3
+        }
+        return 3
+    }
+
+    static func matching(_ typed: String, in browser: Browser) -> AddressCommand? {
+        let needle = normalizedNeedle(typed)
+        guard !needle.isEmpty else { return nil }
+        let index = currentIndex()
+        guard let found = index.exactMap[needle], found.available(in: browser) else { return nil }
+        return found
+    }
+
     static func near(_ typed: String, in browser: Browser) -> AddressCommand? {
-        let needle = typed.trimmingCharacters(in: .whitespaces).lowercased()
-        let minimum = needle.unicodeScalars.contains { $0.properties.isIdeographic } ? 2 : 3
-        guard needle.count >= minimum, matching(needle, in: browser) == nil else { return nil }
+        let needle = normalizedNeedle(typed)
+        let minimum = minimumLength(for: needle)
+        guard needle.count >= minimum else { return nil }
+        let index = currentIndex()
+        if let exact = index.exactMap[needle], exact.available(in: browser) { return nil }
+
+        for entry in index.nearEntries {
+            if entry.aliases.contains(where: { $0.hasPrefix(needle) })
+                || entry.words.contains(where: { $0.hasPrefix(needle) }),
+               entry.command.available(in: browser) {
+                return entry.command
+            }
+        }
+        for entry in index.nearEntries {
+            if entry.words.contains(where: { Fuzzy.abbreviates(needle, $0) }),
+               entry.command.available(in: browser) {
+                return entry.command
+            }
+        }
         let letters = Array(needle.utf8)
-        let available = allCases.filter { $0.available(in: browser) }
-        // Closest match first, then the order above.
-        let tests: [(String) -> Bool] = [
-            { $0.hasPrefix(needle) || $0.split(separator: " ").contains { $0.hasPrefix(needle) } },
-            { $0.split(separator: " ").contains { Fuzzy.abbreviates(needle, $0) } },
-            { Fuzzy.nearly(letters, in: $0) },
-        ]
-        for test in tests {
-            if let found = available.first(where: { $0.aliases.contains(where: test) }) { return found }
+        guard letters.count >= 4 else { return nil }
+        for entry in index.nearEntries {
+            if entry.aliases.contains(where: { Fuzzy.nearly(letters, in: $0) }),
+               entry.command.available(in: browser) {
+                return entry.command
+            }
         }
         return nil
     }
@@ -160,20 +260,53 @@ enum AddressCommand: Equatable {
     private static let needsPage: Set<String> = [
         "file.share", "file.savePage", "file.exportPDF", "file.print", "edit.copyCleanLink", "view.reader",
         "view.summarize", "view.ask", "tabs.duplicate", "tabs.copyAddress", "tabs.copyMarkdown", "bookmarks.add",
-        "view.style",
+        "view.style", "view.developerMode", "tabs.sleep",
     ]
     /// More words for a few, the ones other browsers use.
     private static let alsoCalled: [String: String] = [
         "view.reader": "reader view", "tabs.mute": "mute", "view.float": "picture in picture pip",
         "view.inspector": "devtools developer tools", "bookmarks.add": "bookmark", "view.hide": "zapper",
-        "view.style": "boost css",
+        "view.style": "boost css", "view.developerMode": "dev localhost cache inspector",
+        "tabs.sleep": "discard suspend hibernate",
     ]
+    /// Chinese aliases for menu commands whose phrasing varies across browsers.
+    private static let alsoCalledChinese: [String: String] = [
+        "view.reader": "阅读器 阅读视图",
+        "tabs.mute": "静音 停止声音",
+        "view.float": "画中画 悬浮视频",
+        "view.inspector": "开发者工具 网页检查器 调试",
+        "bookmarks.add": "添加书签 收藏",
+        "view.hide": "隐藏元素 屏蔽元素",
+        "view.style": "样式 网站样式",
+        "view.developerMode": "开发者 开发者模式 调试 本地 缓存 检查器",
+        "view.alwaysOnTop": "置顶 窗口置顶 始终置顶",
+        "file.exportSpaces": "导出空间 备份空间",
+        "file.exportBookmarks": "导出书签 备份书签",
+        "file.stopAgent": "停止代理 停止智能体 断开代理",
+        "tabs.visitedBack": "上一个访问 上个访问 返回标签",
+        "tabs.visitedForward": "下一个访问 下个访问 前进标签",
+        "tabs.closeAbove": "关闭上方 关闭上面 关闭左侧",
+        "tabs.closeBelow": "关闭下方 关闭下面 关闭右侧",
+        "tabs.sleep": "休眠 睡眠 挂起 标签页休眠",
+        "profiles.next": "个人资料 切换个人资料 下一个个人资料",
+        "profiles.previous": "个人资料 切换个人资料 上一个个人资料",
+    ]
+
+    private static func extraWords(for id: String) -> String {
+        let english = alsoCalled[id] ?? ""
+        guard Language.shared.effective == .simplifiedChinese else { return english }
+        let chinese = alsoCalledChinese[id] ?? (id.hasPrefix("profiles.") ? "切换个人资料 配置" : "")
+        if english.isEmpty { return chinese }
+        if chinese.isEmpty { return english }
+        return english + " " + chinese
+    }
 
     /// A menu command, offered only where the menu has it, and enabled.
     private static func offers(_ id: String, in browser: Browser) -> Bool {
         guard let command = Command.named(id), !unoffered.contains(id) else { return false }
         let prefs = browser.prefs
         if command.section == .spaces, !prefs.usesSpaces { return false }
+        if command.section == .profiles, !Profiles.shared.several { return false }
         if Command.split.contains(id) {
             guard prefs.splitView else { return false }
             if id != "tabs.split", browser.activeSplit == nil { return false }
@@ -185,39 +318,51 @@ enum AddressCommand: Equatable {
         if Command.styles.contains(id), !prefs.sitesStyles || browser.active?.shy == true { return false }
         if id == "view.sitePanel", !prefs.sitesInPanel { return false }
         if id == "tabs.pinRow", !prefs.showsPinRows { return false }
+        if id == "tabs.sleep", browser.activeSplit != nil { return false }
         if id == "view.foldGroups", !browser.canFoldAllGroups { return false }
         if id == "view.unfoldGroups", !browser.canUnfoldAllGroups { return false }
         if needsPage.contains(id), browser.active?.isWeb != true { return false }
         return true
     }
 
-    /// Menu commands and Settings pages every typed word begins a word of,
-    /// in any order: "priv tab" for New Private Tab, "hide el" for Hide
-    /// Elements…, "appear" for Appearance Settings. Those whose name starts
-    /// with what was typed first, then the menus' order; never a command
-    /// one of the words above already stands for. From three letters, and
-    /// never for an address.
     static func listed(_ typed: String, in browser: Browser, limit: Int = 4) -> [AddressCommand] {
-        let needle = typed.trimmingCharacters(in: .whitespaces).lowercased()
-        let minimum = needle.unicodeScalars.contains { $0.properties.isIdeographic } ? 2 : 3
+        guard limit > 0 else { return [] }
+        let needle = normalizedNeedle(typed)
+        let minimum = minimumLength(for: needle)
         guard needle.count >= minimum, Address.url(from: needle) == nil else { return [] }
+        let index = currentIndex()
         let asked = needle.split(separator: " ")
-        let taken = Set([matching(needle, in: browser), near(needle, in: browser)].compactMap { $0?.commandID })
-        let candidates = Command.all.map { AddressCommand.menu($0.id) }
-            + SettingsPanel.Page.allCases.map { AddressCommand.page($0) }
-        var first: [AddressCommand] = [], rest: [AddressCommand] = []
-        for candidate in candidates {
-            if let id = candidate.commandID, taken.contains(id) { continue }
-            let names = candidate.aliases.map { $0.lowercased().replacingOccurrences(of: "…", with: "") }
-            let extra = candidate.commandID.flatMap { alsoCalled[$0] } ?? ""
-            let matches = names.contains { name in
-                let words = (name + " " + extra).split(separator: " ")
-                return asked.allSatisfy { typed in words.contains { $0.hasPrefix(typed) } }
+        let taken1 = index.exactMap[needle].flatMap { $0.available(in: browser) ? $0.commandID : nil }
+        let taken2 = near(needle, in: browser)?.commandID
+        var queryLo: UInt64 = 0
+        var queryHi: UInt64 = 0
+        for word in asked {
+            if let b = word.utf8.first, b < 128 {
+                if b < 64 { queryLo |= UInt64(1) &<< b } else { queryHi |= UInt64(1) &<< (b &- 64) }
             }
-            guard matches,
-                  candidate.available(in: browser) else { continue }
-            if names.contains(where: { $0.hasPrefix(needle) }) { first.append(candidate) } else { rest.append(candidate) }
         }
+        var first: [AddressCommand] = []
+        var rest: [AddressCommand] = []
+        first.reserveCapacity(limit)
+        rest.reserveCapacity(limit)
+        for entry in index.listedEntries {
+            if (entry.asciiLo & queryLo) != queryLo || (entry.asciiHi & queryHi) != queryHi { continue }
+            if let id = entry.commandID, id == taken1 || id == taken2 { continue }
+            let startsWithNeedle = entry.names.contains(where: { $0.hasPrefix(needle) })
+            if !startsWithNeedle && rest.count >= limit { continue }
+            let matches = entry.wordLists.contains { words in
+                asked.allSatisfy { part in words.contains { $0.hasPrefix(part) } }
+            }
+            guard matches, entry.command.available(in: browser) else { continue }
+            if startsWithNeedle {
+                first.append(entry.command)
+                if first.count == limit { return first }
+            } else {
+                rest.append(entry.command)
+            }
+        }
+        if first.isEmpty { return rest }
+        if rest.isEmpty { return first }
         return Array((first + rest).prefix(limit))
     }
 }

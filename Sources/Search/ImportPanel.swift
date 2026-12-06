@@ -64,13 +64,13 @@ struct ImportPanel: View {
         case noKey(String), primaryPassword(String), noPasswords(String)
         case bookmarksKept(String, Int), noBookmarks(String), bookmarks(Int), bookmarksWithExisting(Int, Int)
         case places(Int), extensions(Int)
-        case arcAlready(String), arc(Int, Int, Int)
+        case arcAlready(String), arc(Int, Int, Int), arcNoKey(String)
         case sessionAlready(String), session(Int, Int, Int)
 
         var ok: Bool {
             switch self {
             case .passwords(let kept, _, let undecrypted, _): return kept > 0 || undecrypted == 0
-            case .noKey, .primaryPassword, .noPasswords, .bookmarksKept: return false
+            case .noKey, .primaryPassword, .noPasswords, .bookmarksKept, .arcNoKey: return false
             default: return true
             }
         }
@@ -106,6 +106,8 @@ struct ImportPanel: View {
             case .arcAlready(let source): return language.format("import.result.arc_already", fallback: "%1$@'s spaces and pins were all here already", source)
             case let .arc(spaces, pins, tabs):
                 return language.format("import.result.arc", fallback: "%1$@, %2$@, %3$@", language.count("count.new_spaces", spaces), language.count("count.pins", pins), language.count("count.pinned_tabs", tabs))
+            case .arcNoKey(let source):
+                return language.format("import.result.arc_no_key", fallback: "%1$@'s spaces couldn't be read — allow macOS to hand over its key and try again", source)
             case .sessionAlready(let source):
                 return language.format("import.result.session_already", fallback: "%1$@'s open tabs were all here already", source)
             case let .session(tabs, groups, pins):
@@ -211,6 +213,10 @@ struct ImportPanel: View {
                     Spacer(minLength: 8)
                     Pill("ui.file") { browser.importFile() }
                         .disabled(bringing)
+                    // A bookmarks file in place of the bookmarks here, not
+                    // added to them (Browser.importFile).
+                    Pill(language.text("import.replace_bookmarks", fallback: "Replace Bookmarks…")) { browser.importFile(replacing: true) }
+                        .disabled(bringing)
                 }
             }
         }
@@ -250,6 +256,15 @@ struct ImportPanel: View {
         let favourites = source.name == "Zen"
             ? language.text("import.favourites.essentials", fallback: "Essentials")
             : language.text("import.favourites", fallback: "favourites")
+        // Counted only once its key is handed over, on Bring them in.
+        if source.sidebarAsksKey {
+            if browser.prefs.listsPins && browser.prefs.pinFolders {
+                return language.format("import.arc.key_folders", fallback: "Its spaces, pinned tabs and folders, read with %1$@'s key when you bring them in — each a space here, the %2$@ as pins, its pinned pages as rows under them, in its folders as folders of rows", source.name, favourites)
+            }
+            return browser.prefs.listsPins
+                ? language.format("import.arc.key_rows", fallback: "Its spaces, pinned tabs and folders, read with %1$@'s key when you bring them in — each a space here, the %2$@ as pins, its pinned pages as rows under them, and the ones it filed in a folder as tabs in a group of that name", source.name, favourites)
+                : language.format("import.arc.key_sleeping", fallback: "Its spaces, pinned tabs and folders, read with %1$@'s key when you bring them in — each a space here, the %2$@ as pins, its pinned tabs asleep in it", source.name, favourites)
+        }
         if browser.prefs.listsPins && browser.prefs.pinFolders {
             return language.format("import.arc.folders", fallback: "%1$@, %2$@ — each a space here, the %3$@ as pins, its pinned pages as rows under them, in its folders as folders of rows", spaces, pinned, favourites)
         }
@@ -281,11 +296,11 @@ struct ImportPanel: View {
         if case .mozilla(let mozilla) = source { keepsSpaces = mozilla.keepsSpaces }
         if session.groups.isEmpty {
             return keepsSpaces
-                ? language.format("import.tabs_spaces_detail", fallback: "%1$@ — asleep at the end of this space; its pinned tabs come with its spaces", tabs)
+                ? language.format("import.tabs_spaces_detail", fallback: "%1$@ — asleep, each in the space of its Zen space's name or else this one; its pinned tabs come with its spaces", tabs)
                 : language.format("import.tabs_detail", fallback: "%1$@ — asleep at the end of this space, pinned tabs as pins", tabs)
         }
         return keepsSpaces
-            ? language.format("import.tabs_spaces_groups_detail", fallback: "%1$@ in %2$@ — asleep at the end of this space; its pinned tabs come with its spaces", tabs, language.count("count.groups", session.groups.count))
+            ? language.format("import.tabs_spaces_groups_detail", fallback: "%1$@ in %2$@ — asleep, each in the space of its Zen space's name or else this one; its pinned tabs come with its spaces", tabs, language.count("count.groups", session.groups.count))
             : language.format("import.tabs_groups_detail", fallback: "%1$@ in %2$@ — asleep at the end of this space, pinned tabs as pins", tabs, language.count("count.groups", session.groups.count))
     }
 
@@ -506,7 +521,7 @@ struct ImportPanel: View {
             parts.append(language.count(key, n))
         }
         if preview.session.found > 0 { parts.append(language.count("count.open_tabs", preview.session.found)) }
-        if let arc = arcCounts[key(source, profile(of: source))], arc.spaces > 0 {
+        if let arc = arcCounts[key(source, profile(of: source))], arc.spaces > 0, !source.sidebarAsksKey {
             parts.append(language.count("count.spaces", arc.spaces))
         }
         if let record = ImportRecords.of(source.name) {
@@ -641,11 +656,29 @@ struct ImportPanel: View {
             Task { for id in extensions { await Extensions.shared.install(id: id) } }
             said[3] = .extensions(extensions.count)
         }
-        if wantsArc, arcCounts[key(source, profile)] != nil, let sidebar = source.arcSidebar(profile: profile) {
+        func land(_ sidebar: ArcSidebar) {
             let (spaces, pins, tabs) = browser.takeArc(sidebar, from: source, profile: profile)
             ImportRecords.note(source.name, spaces: spaces, pinned: pins + tabs)
             arcLanded = source.sessionRepeatsSpaces
             said[4] = spaces + pins + tabs == 0 ? .arcAlready(source.name) : .arc(spaces, pins, tabs)
+        }
+        if wantsArc, arcCounts[key(source, profile)] != nil {
+            if source.sidebarAsksKey {
+                // Dia's spaces are behind its key: read off the main thread,
+                // where macOS asks for it (once, with the passwords).
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let sidebar = source.arcSidebar(profile: profile)
+                    DispatchQueue.main.async {
+                        if let sidebar { land(sidebar) } else {
+                            said[4] = .arcNoKey(source.name)
+                        }
+                        group.leave()
+                    }
+                }
+            } else if let sidebar = source.arcSidebar(profile: profile) {
+                land(sidebar)
+            }
         }
         // From what was read when the sheet counted, not read again here.
         if wantsTabs, bringsTabs(source), let session = preview?.session {

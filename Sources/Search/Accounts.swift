@@ -131,9 +131,15 @@ struct AccountList: View {
                 name: login.user.isEmpty ? language.text("account.no_name", fallback: "No name") : login.user, detail: login.host, lit: lit) { browser.choose(login) }
         case .apple(let login):
             // The Mac's Passwords app, when turned on (ApplePasswords.swift):
-            // marked as Apple's.
+            // the entry's title or site, marked as Apple's.
+            let suffix = " · Apple Passwords"
+            let detail = login.detail.hasSuffix(suffix)
+                ? language.format("account.apple_detail", fallback: "%1$@ · Apple Passwords", String(login.detail.dropLast(suffix.count)))
+                : (login.detail == "Apple Passwords"
+                    ? language.text("account.apple_passwords", fallback: "Apple Passwords")
+                    : login.detail)
             Row(mark: .letter(login.user.first.map { String($0).uppercased() } ?? "•"),
-                name: login.user.isEmpty ? language.text("account.no_name", fallback: "No name") : login.user, detail: language.text("account.apple_passwords", fallback: "Apple Passwords"), lit: lit) { browser.choose(login) }
+                name: login.user.isEmpty ? language.text("account.no_name", fallback: "No name") : login.user, detail: detail, lit: lit) { browser.choose(login) }
         case .code(let code):
             Row(mark: .symbol("number"), name: code.user.isEmpty ? language.text("account.code", fallback: "Verification code") : code.user,
                 detail: code.user.isEmpty ? language.text("account.apple_passwords", fallback: "Apple Passwords") : language.text("account.code_apple", fallback: "Verification code · Apple Passwords"), lit: lit) { browser.choose(code) }
@@ -148,13 +154,17 @@ struct AccountList: View {
                 browser.choose(contact, alone: NSEvent.modifierFlags.contains(.shift))
             }
             .help(Text("ui.fills_the_form_shift_click_fills_only_this_box", bundle: Language.resources))
+        case .card(let card):
+            // Touch ID first, then the form's card boxes; never the code.
+            Row(mark: .symbol("creditcard"), name: card.title, detail: card.detail, lit: lit) { browser.choose(card) }
+                .help(language.text("account.card_help", fallback: "Asks for Touch ID, then fills the card. Type the security code yourself."))
         }
     }
 
     /// Nothing but the offer: no footer under it, the row says it all.
     private var offerOnly: Bool {
         asked.appleOffer != nil && asked.logins.isEmpty && asked.passkeys.isEmpty && asked.apple.isEmpty && asked.codes.isEmpty && !asked.appleConnect
-            && asked.contacts.isEmpty
+            && asked.contacts.isEmpty && asked.cards.isEmpty
     }
 
     /// Nothing but your card's rows.
@@ -164,7 +174,12 @@ struct AccountList: View {
     }
 
     private var footer: String {
-        if contactsOnly { return language.text("account.from_contacts", fallback: "From your card in Contacts") }
+        if !asked.cards.isEmpty { return language.text("account.saved_in_search_touch_id", fallback: "Saved in Search · Touch ID to fill") }
+        if contactsOnly {
+            return asked.contacts.allSatisfy { $0.id.hasPrefix("saved-") }
+                ? language.text("account.saved_in_search", fallback: "Saved in Search")
+                : language.text("account.from_contacts", fallback: "From your card in Contacts")
+        }
         if asked.logins.isEmpty && asked.apple.isEmpty && asked.codes.isEmpty && !asked.appleConnect { return language.text("account.passkeys_mac", fallback: "Passkeys on this Mac") }
         if asked.logins.isEmpty { return language.text("account.from_apple", fallback: "From Apple Passwords") }
         return asked.apple.isEmpty ? language.text("From your keychain", fallback: "From your keychain") : language.text("account.from_both", fallback: "From your keychain and Apple Passwords")
@@ -298,6 +313,7 @@ extension Browser.Suggesting {
         /// "Use your Apple passwords?"
         case offer
         case contact(MeCard.Offer)
+        case card(SavedCard)
     }
 
     /// The rows top to bottom, as drawn and as ↓ walks them.
@@ -305,6 +321,7 @@ extension Browser.Suggesting {
         passkeys.map(Choice.passkey) + ownLogins.map(Choice.login) + ownApple.map(Choice.apple)
             + siteLogins.map(Choice.login) + siteApple.map(Choice.apple) + codes.map(Choice.code)
             + (appleConnect ? [.connect] : []) + (appleOffer != nil ? [.offer] : []) + contacts.map(Choice.contact)
+            + cards.map(Choice.card)
     }
 
     /// Where "Other accounts on …" goes, before the first of the rest of the

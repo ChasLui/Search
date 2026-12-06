@@ -34,6 +34,7 @@ extension Browser {
     func followPeek() {
         guard let page = peekTab else { return }
         let shown = peekInFront
+        if #available(macOS 15.4, *) { Extensions.shared.peekChanged(in: self) }
         if let web = page.built {
             web.setAllMediaPlaybackSuspended(!shown) {}
             // A view out of its window goes on capturing (see Tab.close).
@@ -44,7 +45,11 @@ extension Browser {
             if web.cameraCaptureState == from { web.setCameraCaptureState(to) {} }
             if web.microphoneCaptureState == from { web.setMicrophoneCaptureState(to) {} }
         }
-        if !shown { settleCapture(for: page) }
+        if !shown {
+            putAwayPeekField()
+            settleCapture(for: page)
+            if let web = page.built { cancelDisplay(for: web) }
+        }
         if shown, let held = heldDialogs.removeValue(forKey: page.id) {
             DispatchQueue.main.async { held.forEach { $0.present() } }
         }
@@ -61,11 +66,15 @@ extension Browser {
                        configuration: tab.shy ? Web.configuration(shy: true) : Web.configuration(space: spaceID))
         prepare(page)
         page.go(to: url)
-        // Not in the row, so extensions are told of it here (see openedAside).
-        if #available(macOS 15.4, *) { Extensions.shared.openedAside(page) }
         withAnimation(Motion.settle) {
             peekTab = page
             peekFrom = tab.id
+        }
+        // Not in the row, so extensions are told of it here (see openedAside),
+        // once it is up: in front, it is its window's tab in front to them.
+        if #available(macOS 15.4, *) {
+            Extensions.shared.openedAside(page)
+            Extensions.shared.peekChanged(in: self)
         }
     }
 
@@ -75,11 +84,63 @@ extension Browser {
     /// the site go as they always have, so moving about Gmail or Notion
     /// stays in the pin.
     func peeksFromPin(_ url: URL, in tab: Tab, on page: URL?) -> Bool {
-        guard prefs.pinsPeek, tab.pin != nil, !peekInFront, Browser.peekable(url),
+        guard tab.pin != nil, !peekInFront else { return false }
+        return Browser.pinWay(url, from: page, newWindow: false,
+                              pinsPeek: prefs.pinsPeek, linksNewTab: prefs.pinLinksOpenTabs) == .peek
+    }
+
+    /// Where a plain click in a pin's page takes `url`.
+    enum PinWay: Equatable {
+        /// Loads in the pin, as any tab's link does.
+        case stays
+        /// A loose tab of its own (Links from pinned tabs open in a new tab).
+        case tab
+        /// The peek over the pin (Open links from pins in a peek).
+        case peek
+    }
+
+    /// The one answer for every way a pin's link can go: a link in the
+    /// page, the same click asked about again at a redirect (Google's
+    /// /goto, t.co), and a new window the click asked for — a
+    /// target="_blank" link or window.open, as all of X's links out are.
+    /// `newWindow` is that last one. Links from pinned tabs open in a new
+    /// tab, when on, outranks the peek on all of them: a new window was a
+    /// peek before, the only way a pin's link still escaped the setting.
+    static func pinWay(_ url: URL, from page: URL?, newWindow: Bool,
+                       pinsPeek: Bool, linksNewTab: Bool) -> PinWay {
+        if newWindow {
+            if linksNewTab { return .tab }
+            return pinsPeek && peekable(url) ? .peek : .tab
+        }
+        if linksNewTab { return leavesPin(url, from: page) ? .tab : .stays }
+        guard pinsPeek, peekable(url),
               let there = url.host()?.lowercased(),
               let here = page?.host()?.lowercased()
-        else { return false }
-        return there != here && Vault.registrable(there) != Vault.registrable(here)
+        else { return .stays }
+        return there != here && Vault.registrable(there) != Vault.registrable(here) ? .peek : .stays
+    }
+
+    /// Whether a click from a pin's page at `page` to `url` takes it to
+    /// another page that belongs in a tab of its own, with Links from pinned
+    /// tabs open in a new tab on: a web page, not the same one with another
+    /// #fragment, and not a sign-in, which a site expects in the tab it
+    /// started from (its own /login, accounts.google.com from Gmail).
+    static func leavesPin(_ url: URL, from page: URL?) -> Bool {
+        guard peekable(url), let host = url.host()?.lowercased() else { return false }
+        if let page, var here = URLComponents(url: page, resolvingAgainstBaseURL: false),
+           var there = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            here.fragment = nil
+            there.fragment = nil
+            if here.url == there.url { return false }
+        }
+        let signIn = ["login", "log-in", "log_in", "logon", "signin", "sign-in", "sign_in", "signon",
+                      "logout", "log-out", "signout", "sign-out", "auth", "oauth", "oauth2", "sso", "saml", "authorize"]
+        let first = host.split(separator: ".").first.map(String.init) ?? ""
+        if signIn.contains(first) || ["accounts", "account", "id", "idp"].contains(first) { return false }
+        let parts = url.path.lowercased().split(separator: "/").map(String.init)
+        return !parts.contains { part in
+            signIn.contains(part) || signIn.contains { part.hasPrefix($0 + ".") }
+        }
     }
 
     /// What a pin may open in a peek: a web page, never about:blank, data:,
@@ -99,10 +160,13 @@ extension Browser {
         page.opener = tab.id
         page.setAddressOptimistically(url)
         if let host = url.host()?.lowercased() { tab.peeked = (Vault.registrable(host), Date()) }
-        if #available(macOS 15.4, *) { Extensions.shared.openedAside(page) }
         withAnimation(Motion.settle) {
             peekTab = page
             peekFrom = tab.id
+        }
+        if #available(macOS 15.4, *) {
+            Extensions.shared.openedAside(page)
+            Extensions.shared.peekChanged(in: self)
         }
         return page
     }
@@ -118,9 +182,18 @@ extension Browser {
         return Vault.registrable(host) == peeked.site
     }
 
+    /// The field raised for the peek, if it is up, goes with the peek: left
+    /// up, it would edit the tab that comes after it (see Browser.edit).
+    private func putAwayPeekField() {
+        guard editingPeek else { return }
+        editing = false
+        typed = ""
+    }
+
     /// Put away: the page goes with the panel.
     func closePeek() {
         guard let page = peekTab else { return }
+        putAwayPeekField()
         peekPinch = 0
         peekFill = false
         withAnimation(Motion.quick) {
@@ -130,14 +203,16 @@ extension Browser {
         heldDialogs.removeValue(forKey: page.id)?.forEach { $0.dismiss() }
         dropCertificateAsks(for: page.id)
         settleCapture(for: page)
+        if let web = page.built { cancelDisplay(for: web) }
         page.close()
+        if #available(macOS 15.4, *) { Extensions.shared.peekChanged(in: self) }
     }
 
     /// A pinch spread past the line: the panel grows to the page's size,
     /// and once there it is the tab, in place — the zoom seen to its end.
     func openPeekGrown() {
         guard peekTab != nil, !peekFill else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if Motion.reduced {
             peekPinch = 0
             return keepPeek(instant: true)
         }
@@ -172,6 +247,7 @@ extension Browser {
             peekFrom = nil
             peekFill = false
         }
+        if #available(macOS 15.4, *) { Extensions.shared.peekChanged(in: self) }
         insert(page, at: place)
         if beside, prefs.splitView, let from, canJoin(page, beside: from) {
             pair(page, with: from, onLeft: false)

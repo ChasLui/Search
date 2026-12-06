@@ -1,5 +1,6 @@
 import Combine
 import ImageIO
+import os
 import SwiftUI
 import WebKit
 
@@ -30,7 +31,8 @@ enum Web {
     @MainActor static func release(_ controller: WKUserContentController) {
         for name in [ScrollRelay.name, VeilRelay.name, FormRelay.name, ImageRelay.name, MediaKeys.name,
                      StoreRelay.name, PasskeyRelay.name, MiddleRelay.name, IconRelay.name, PopupGestureRelay.name, DuskRelay.name,
-                     TranslateRelay.name, PageDrafts.name] {
+                     TranslateRelay.name, PageDrafts.name, MeetPiPRelay.name, SelectionRelay.name, YouTubeAmbient.name,
+                     CardRelay.name] {
             controller.removeScriptMessageHandler(forName: name, contentWorld: world)
             controller.removeScriptMessageHandler(forName: name, contentWorld: .page)
         }
@@ -137,6 +139,7 @@ enum Web {
         if Store.testing, !Store.measuring { config.preferences.inactiveSchedulingPolicy = .none }
         inspector(config.preferences)
         backspaceStays(config.preferences)
+        tabLinks(config.preferences)
         NativePiP.allow(config.preferences)
         return config
     }
@@ -147,35 +150,83 @@ enum Web {
         Store.settings.bool(forKey: Preferences.waitsKey) ? .all : .audio
     }
 
-    /// Every page view there is, for the bench.
+    /// Every live page view, for preferences that apply across windows and for the bench.
     @MainActor static let pages = NSHashTable<PageView>.weakObjects()
 
-    /// WebKit's "developer extras": Inspect Element in a page's right-click
-    /// menu, and the Web Inspector the View menu opens (see Inspector.swift).
-    /// isInspectable alone only lets Safari's Develop menu reach the page.
-    /// The name is outside the public framework, so it is asked first.
-    /// A page the Web Inspector reaches, as every tab's is: Safari's Develop
-    /// menu and Inspect Element both. The side panel's website follows the
-    /// same rule through this.
+    private static let closeSelector = NSSelectorFromString("_close")
+    private static let webProcessIdentifierKey = "_webProcessIdentifier"
+    private static let webProcessIdentifierSelector = NSSelectorFromString("_webProcessIdentifier")
+    private static let developerExtrasSelector = NSSelectorFromString("_setDeveloperExtrasEnabled:")
+    private static let backspaceNavSelector = NSSelectorFromString("_setBackspaceKeyNavigationEnabled:")
+
+    @MainActor static func close(_ web: WKWebView) {
+        if web.responds(to: closeSelector) { web.perform(closeSelector) }
+    }
+
+    /// How long a view a tab let go of may stay in memory before its page
+    /// is closed by hand (#1806): time for WebKit's own answers to the
+    /// view's last calls, which hold it, to come back.
+    static let heldGrace: TimeInterval = 2
+
+    /// Closes the page of a view nobody should be using any more, if
+    /// something still holds the view after `delay` (#1806). The view is
+    /// never shown again: a tab builds a new one when it wakes.
+    @MainActor static func close(_ web: WKWebView, ifHeldFor delay: TimeInterval) {
+        weak let held = web
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            MainActor.assumeIsolated {
+                if let held { close(held) }
+            }
+        }
+    }
+
+    @MainActor static func closed(_ web: WKWebView) -> Bool {
+        guard web.responds(to: webProcessIdentifierSelector) else { return false }
+        return (web.value(forKey: webProcessIdentifierKey) as? Int ?? 0) <= 0
+    }
+
     @MainActor static func inspectable(_ web: WKWebView) {
         if #available(macOS 13.3, *) { web.isInspectable = true }
         inspector(web.configuration.preferences)
     }
 
     static func inspector(_ preferences: WKPreferences, on: Bool = true) {
-        let set = NSSelectorFromString("_setDeveloperExtrasEnabled:")
+        let set = developerExtrasSelector
         guard preferences.responds(to: set) else { return }
         typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
         unsafeBitCast(preferences.method(for: set), to: Setter.self)(preferences, set, on)
     }
 
-    /// WebKit's ⌫ as Back and ⇧⌫ as Forward, off as in Safari. Back is ⌘[,
-    /// or what Settings gives it.
     static func backspaceStays(_ preferences: WKPreferences) {
-        let set = NSSelectorFromString("_setBackspaceKeyNavigationEnabled:")
+        backspace(preferences, goesBack: Store.settings.bool(forKey: Preferences.backspaceKey))
+    }
+
+    static func backspace(_ preferences: WKPreferences, goesBack: Bool) {
+        let set = backspaceNavSelector
         guard preferences.responds(to: set) else { return }
         typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
-        unsafeBitCast(preferences.method(for: set), to: Setter.self)(preferences, set, false)
+        unsafeBitCast(preferences.method(for: set), to: Setter.self)(preferences, set, goesBack)
+    }
+
+    /// The switch turned: every page open now follows it, without a reload.
+    /// A page's preferences are its configuration's, shared, and WebKit
+    /// hands a change on to the page.
+    @MainActor static func backspaceEverywhere() {
+        for page in pages.allObjects { backspaceStays(page.configuration.preferences) }
+    }
+
+    /// Tab goes to every link on a page too, not only to fields and
+    /// buttons: Safari's "Press Tab to highlight each item on a webpage",
+    /// off there as here (#2107). ⌥Tab does the other one either way, which
+    /// WebKit decides. Buttons and other controls also follow the Mac's own
+    /// System Settings › Keyboard › Keyboard navigation, as in Safari.
+    static func tabLinks(_ preferences: WKPreferences) {
+        preferences.tabFocusesLinks = Store.settings.bool(forKey: Preferences.tabLinksKey)
+    }
+
+    /// The switch turned: every page open now follows it, without a reload.
+    @MainActor static func tabLinksEverywhere() {
+        for page in pages.allObjects { tabLinks(page.configuration.preferences) }
     }
 }
 
@@ -186,12 +237,12 @@ enum Web {
 /// for first, the way `inspector(_:on:)` above asks, and a WebKit without
 /// them leaves the tab heard rather than falling over.
 enum Muter {
-    /// `_mediaMutedState` is a bitmask. Its low bit is the page's own
-    /// sound, the only one a tab's speaker should touch: the others are the
-    /// camera and the microphone, someone else's to turn off.
+    private static let getSelector = NSSelectorFromString("_mediaMutedState")
+    private static let setSelector = NSSelectorFromString("_setPageMuted:")
+
     static func set(_ muted: Bool, on web: WKWebView) {
-        let get = NSSelectorFromString("_mediaMutedState")
-        let set = NSSelectorFromString("_setPageMuted:")
+        let get = getSelector
+        let set = setSelector
         guard web.responds(to: get), web.responds(to: set) else { return }
         typealias Read = @convention(c) (AnyObject, Selector) -> UInt
         typealias Write = @convention(c) (AnyObject, Selector, UInt) -> Void
@@ -236,6 +287,8 @@ enum Autoplay {
     /// copy of its configuration — kept the old answer until it slept: with
     /// the switch off again, its videos still waited for a click. The page's
     /// own policy says what the switch says instead, from its next load.
+    private static let autoplayPolicySelector = NSSelectorFromString("_setAutoplayPolicy:")
+
     static func apply(to preferences: WKWebpagePreferences, for url: URL, shy: Bool,
                       made: WKAudiovisualMediaTypes) {
         let waits = Store.settings.bool(forKey: Preferences.waitsKey)
@@ -249,7 +302,7 @@ enum Autoplay {
         } else {
             return
         }
-        let set = NSSelectorFromString("_setAutoplayPolicy:")
+        let set = autoplayPolicySelector
         guard preferences.responds(to: set) else { return }
         typealias Setter = @convention(c) (AnyObject, Selector, Int) -> Void
         unsafeBitCast(preferences.method(for: set), to: Setter.self)(preferences, set, policy)
@@ -264,6 +317,14 @@ enum Autoplay {
 @MainActor
 final class Reading: ObservableObject {
     @Published var value: Double = 0
+}
+
+/// Kept off `Tab`, so a load redraws only the views that show it.
+@MainActor
+final class Navigation: ObservableObject {
+    @Published fileprivate(set) var loading = false
+    @Published fileprivate(set) var canGoBack = false
+    @Published fileprivate(set) var canGoForward = false
 }
 
 /// A tab's sideways swipe, for its disc alone (see `Tab.pulling`).
@@ -281,12 +342,12 @@ struct ReadingFill: View {
         Rectangle()
             .fill(Palette.ink.opacity(0.055))
             .frame(width: width * meter.value)
-            .animation(.easeOut(duration: 0.15), value: meter.value)
+            .animation(Motion.timed(.easeOut(duration: 0.15)), value: meter.value)
     }
 }
 
 @MainActor
-final class Tab: ObservableObject, Identifiable {
+final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     let id = UUID()
 
     /// The page. Built the first time anyone asks for it, not when the tab
@@ -301,13 +362,31 @@ final class Tab: ObservableObject, Identifiable {
     /// The web view if there is one yet, for the callers that must not be
     /// the reason there is.
     private(set) var built: PageView? {
-        didSet { contentController = built?.configuration.userContentController }
+        didSet { contentController = built?.storedController }
     }
     /// The page's scripts and rules, kept from when it was built: a web
     /// view's `configuration` is a copy made afresh at every reading, which
     /// cost more than everything else done at a link followed.
     private(set) var contentController: WKUserContentController?
-    private var configuration: WKWebViewConfiguration
+    /// How its page is to be made. A tab brought back from the last
+    /// session has none until it is built: each configuration is a few
+    /// WebKit objects (preferences, a content controller, the page's own
+    /// preferences), and with hundreds of tabs that sleep all day they were
+    /// most of what a tab cost. Only the store is decided at once, because
+    /// it says where the tab's sign-ins are (see `store`).
+    private var made: WKWebViewConfiguration?
+    private var configuration: WKWebViewConfiguration {
+        get {
+            if let made { return made }
+            let config = Web.configuration(shy: shy, store: store)
+            made = config
+            return config
+        }
+        set {
+            made = newValue
+            store = newValue.websiteDataStore
+        }
+    }
     let extensionReturn = ExtensionReturnNavigation()
 
     /// Whether its page was made with the extension controller in it — every
@@ -316,7 +395,7 @@ final class Tab: ObservableObject, Identifiable {
     @available(macOS 15.4, *)
     var carriesExtensions: Bool { configuration.webExtensionController != nil }
     /// Where its cookies and sign-ins are kept.
-    var store: WKWebsiteDataStore { configuration.websiteDataStore }
+    private(set) var store: WKWebsiteDataStore
     /// Whoever handles navigation and windows for this page; applied when
     /// the page is built, whenever that is.
     weak var delegate: (WKNavigationDelegate & WKUIDelegate)? {
@@ -330,8 +409,8 @@ final class Tab: ObservableObject, Identifiable {
     private var pageDelegate: NSObject?
 
     private func uiDelegate(_ delegate: (WKNavigationDelegate & WKUIDelegate)?) -> WKUIDelegate? {
-        guard #available(macOS 15.4, *), let pages = MainActor.assumeIsolated({ Extensions.pages }),
-              configuration.userContentController === pages else { return delegate }
+        guard #available(macOS 15.4, *), let config = made, let pages = MainActor.assumeIsolated({ Extensions.pages }),
+              config.userContentController === pages else { return delegate }
         let made = pageDelegate as? ExtensionPageDelegate ?? ExtensionPageDelegate()
         made.next = delegate
         pageDelegate = made
@@ -340,8 +419,17 @@ final class Tab: ObservableObject, Identifiable {
     /// The stylesheet a page not yet built is to be armed with.
     private var veils = ""
 
-    @Published private(set) var title = ""
-    @Published private(set) var address: URL?
+    @Published private(set) var title = "" {
+        didSet {
+            if title != oldValue {
+                TidyTitles.saw(self)
+                sessionStamp &+= 1
+            }
+        }
+    }
+    @Published private(set) var address: URL? {
+        didSet { if address != oldValue { sessionStamp &+= 1 } }
+    }
     /// The address of the page that is actually on screen. `address` moves
     /// to where the tab is going as soon as a load starts, while the page
     /// and its certificate are still the old one's: what is said about the
@@ -358,16 +446,41 @@ final class Tab: ObservableObject, Identifiable {
     /// opened this tab can write into it while the address it asked for is
     /// still loading, and that address must not vouch for what it wrote.
     /// A tab with no view (asleep, restored) has only its address to say.
-    var restAddress: URL? { built == nil ? address : committed }
+    var restAddress: URL? {
+        if failure != nil, let failedAt { return failedAt }
+        return built == nil ? address : committed
+    }
+
+    /// Where the last load was going when it failed before arriving — a
+    /// refused connection, a host that isn't there, a broken certificate —
+    /// as WebKit's error names it (NSURLErrorFailingURLErrorKey), never as
+    /// the page says it. WebKit puts its own address back to the page still
+    /// underneath; the tab says, copies and reloads this one instead, as
+    /// Safari and Chrome do (idea 1080): an OAuth code sent to a localhost
+    /// port nothing listens on can be copied out. Only while the failure is
+    /// up over the page: anything else that moves the tab lets it go.
+    private(set) var failedAt: URL? {
+        didSet { steps() }
+    }
+
+    /// The failure that `Browser.fail` has just put up was a load to `url`.
+    func failed(at url: URL?) {
+        guard let url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
+        failedAt = url
+        address = url
+    }
 
     private(set) var documentGeneration: UInt64 = 0
 
     func didCommit() {
         documentGeneration &+= 1
+        lastHeard = nil
         built?.draftFrames.removeAll()
         popupGesture.clear()
-        // A woken page has its sessionStorage back; later ones don't get it.
-        if KeptSession.committed(self) { arm(hiding: veils) }
+        // A woken page has its sessionStorage and its place back; later
+        // ones don't get them.
+        let session = KeptSession.committed(self), place = KeptPlace.committed(self)
+        if session || place { arm(hiding: veils) }
         // What the old page was refused went with it.
         if !blockedPopups.isEmpty { blockedPopups = [] }
         // A translated page is gone; its frames with it.
@@ -375,15 +488,28 @@ final class Tab: ObservableObject, Identifiable {
         // A new document: whatever the old one waited for under its field
         // went with it.
         if let built { Passkeys.shared.forget(built) }
+        // What was paused from the tab went with the old page's tracks, and
+        // what it waited for with the old page.
+        dropWaiting()
+        cameraPaused = false
+        microphonePaused = false
         // Its videos too: the new one says when one of its own plays.
         playingVideo = false
         // about:blank too: a document another page wrote into (an opener
         // sending its window there, then writing) is that page's, not the
         // one before it, and is offered nothing that belonged to it.
-        if let url = built?.url { committed = url }
+        if let built {
+            if let url = built.url { committed = url }
+            DevToolsPackages.documentChanged(built)
+        }
         // A link followed out of an article is a page, not an article: ⇧⌘R
         // reads it rather than reloading it, and the article's corner goes.
         reader = false
+        // Whatever failed before it, this page is the one on screen now.
+        if failedAt != nil {
+            failedAt = nil
+            if let url = built?.url, url.absoluteString != "about:blank" { address = url }
+        }
         // A page arrived after all: the address is its own again.
         if held != nil, let url = built?.url, url.absoluteString != "about:blank" {
             held = nil
@@ -397,7 +523,9 @@ final class Tab: ObservableObject, Identifiable {
     /// a move, so the observer below lets it pass. The page is WebKit's own
     /// current item, not `committed`, which a same-site load in progress has
     /// already moved on.
-    private(set) var held: URL?
+    private(set) var held: URL? {
+        didSet { if held != oldValue { sessionStamp &+= 1 } }
+    }
     private var heldOver: URL?
 
     func hold(_ url: URL) {
@@ -406,15 +534,39 @@ final class Tab: ObservableObject, Identifiable {
         address = url
         failure = nil
     }
-    @Published private(set) var loading = false
-    @Published private(set) var canGoBack = false
-    @Published private(set) var canGoForward = false
+    /// Views read these from `nav`: read through the tab, a view isn't redrawn when they change.
+    let nav = Navigation()
+    private(set) var loading: Bool {
+        get { nav.loading }
+        set { if nav.loading != newValue { nav.loading = newValue } }
+    }
+    private(set) var canGoBack: Bool {
+        get { nav.canGoBack }
+        set { if nav.canGoBack != newValue { nav.canGoBack = newValue } }
+    }
+    private(set) var canGoForward: Bool {
+        get { nav.canGoForward }
+        set { if nav.canGoForward != newValue { nav.canGoForward = newValue } }
+    }
     /// Set when the page never arrived — no host, no network, a refused
     /// connection, a process that kept dying. Shown in place of the page
     /// rather than in a dialog.
     @Published var failure: String? {
-        didSet { if failure == nil { dead = false } }
+        didSet {
+            if failure == nil {
+                dead = false
+                if failedAt != nil { failedAt = nil }
+                // A page came, or the tab went elsewhere: no more tries.
+                if dnsRetryMade { dnsRetry.stop() }
+            }
+        }
     }
+    /// Tries at a page that failed on its lookup (DNSRetry.swift).
+    private(set) lazy var dnsRetry: DNSRetry = {
+        dnsRetryMade = true
+        return DNSRetry(tab: self)
+    }()
+    private var dnsRetryMade = false
     /// How far down the page you are, nought to one. The tab's own pill fills
     /// with it. Kept apart from the rest of the tab (see Reading): it changes
     /// all the way down a page, and only the fill has any use for it.
@@ -542,7 +694,116 @@ final class Tab: ObservableObject, Identifiable {
     let immersion = PassthroughSubject<Bool, Never>()
 
     /// True while this tab's page is out in the little window.
-    @Published var floating = false
+    @Published var floating = false {
+        // Back in its tab, paused: the media keys go back as after any pause.
+        didSet { if oldValue, !floating { rearmQuiet() } }
+    }
+    /// True while WebKit reports a video of this tab is out in macOS's native
+    /// picture in picture (`_webView:hasVideoInPictureInPictureDidChange:`).
+    @Published private(set) var inPictureInPicture = false
+    /// Grace timer while `webkitSetPresentationMode('picture-in-picture')`
+    /// settles asynchronously into WebKit's delegate callback.
+    private var pictureInPictureGrace: DispatchWorkItem?
+    /// True while window occlusion detection was turned off by us (see
+    /// settleAwake), so it is restored only when we changed it.
+    private var pausedOcclusion = false
+    /// Whether the page is using the camera, the microphone or the screen
+    /// (StageView.onCall), kept current by `callWatch`.
+    @Published private(set) var onCall = false
+    /// The camera and the microphone the page holds, each live, paused or
+    /// not in use: what the tab's marks show (CaptureSign), kept current by
+    /// `callWatch` with `onCall`.
+    @Published private(set) var capture = Capture()
+    private var callWatch: CallWatch?
+
+    struct Capture: Equatable {
+        var camera: WKMediaCaptureState = .none
+        var microphone: WKMediaCaptureState = .none
+        var any: Bool { camera != .none || microphone != .none }
+    }
+
+    /// The camera paused, or live again: the page keeps it, its picture
+    /// black meanwhile, as a call's own camera button does. Only a camera
+    /// the tab shows.
+    ///
+    /// A pause holds until it is undone from the tab: the page asking for
+    /// the camera or the microphone again waits meanwhile (holdWhilePaused),
+    /// and never has a live frame or sound. It goes with the document, as
+    /// the page's tracks do.
+    func pauseCamera(_ paused: Bool) {
+        guard let built, built.cameraCaptureState != .none || capture.camera != .none else { return }
+        cameraPaused = paused
+        if built.cameraCaptureState != .none { built.setCameraCaptureState(paused ? .muted : .active) {} }
+        if !paused { resumed() }
+    }
+
+    /// The microphone paused, or live again, the same way.
+    func pauseMicrophone(_ paused: Bool) {
+        guard let built, built.microphoneCaptureState != .none || capture.microphone != .none else { return }
+        microphonePaused = paused
+        if built.microphoneCaptureState != .none { built.setMicrophoneCaptureState(paused ? .muted : .active) {} }
+        if !paused { resumed() }
+    }
+
+    /// Paused from the tab, and not resumed there yet.
+    private var cameraPaused = false
+    private var microphonePaused = false
+    /// What the page asked for meanwhile: asked again once nothing is
+    /// paused, or refused when the page goes.
+    private var waiting: [(again: () -> Void, drop: () -> Void)] = []
+
+    /// The page asking for the camera or the microphone (the same again, or
+    /// either after stopping what it had) while either is paused from the
+    /// tab: held until both are resumed there. WebKit's yes makes every
+    /// device of the page live again at once, the paused ones included, so
+    /// muting them after would let the page have them live meanwhile.
+    func holdWhilePaused(again: @escaping () -> Void, drop: @escaping () -> Void) -> Bool {
+        guard cameraPaused || microphonePaused else { return false }
+        waiting.append((again, drop))
+        showCapture()
+        return true
+    }
+
+    private func resumed() {
+        if !cameraPaused, !microphonePaused, !waiting.isEmpty {
+            let asked = waiting
+            waiting = []
+            asked.forEach { $0.again() }
+        }
+        showCapture()
+    }
+
+    private func dropWaiting() {
+        let asked = waiting
+        waiting = []
+        asked.forEach { $0.drop() }
+    }
+
+    private func showCapture() {
+        guard let built else { return }
+        let held = keepPaused(built)
+        if capture != held { capture = held }
+    }
+
+    /// The marks: WebKit's states, with what is paused from the tab kept
+    /// paused. A paused device live again by some other way is muted again
+    /// at once; one the page waits for shows paused, to be resumed.
+    private func keepPaused(_ web: WKWebView) -> Capture {
+        var held = Capture(camera: web.cameraCaptureState, microphone: web.microphoneCaptureState)
+        if cameraPaused, held.camera == .active {
+            web.setCameraCaptureState(.muted) {}
+            held.camera = .muted
+        }
+        if microphonePaused, held.microphone == .active {
+            web.setMicrophoneCaptureState(.muted) {}
+            held.microphone = .muted
+        }
+        if !waiting.isEmpty {
+            if cameraPaused, held.camera == .none { held.camera = .muted }
+            if microphonePaused, held.microphone == .none { held.microphone = .muted }
+        }
+        return held
+    }
 
     /// A sideways swipe in progress, for the disc that shows it. Kept apart
     /// from the rest of the tab, as the meter is: it changes with every event
@@ -600,12 +861,21 @@ final class Tab: ObservableObject, Identifiable {
     /// True while something on the page is making noise, so the row can say
     /// which tab it is coming from.
     @Published var noisy = false
+    /// When this page's sound last stopped, or last started: a player left
+    /// paused in the middle of a track waits longer to sleep (#1906, see
+    /// Browser.leftLongEnough). Dropped with the document.
+    var lastHeard: Date?
     /// A video of the page's own document is playing, as the page last
     /// said (see MediaKeys.watch). Sound or none: a muted one counts.
     var playingVideo = false
     /// Paused from the player at the foot of the sidebar, to be played again
     /// from there (see Player.swift).
     @Published var stilled = false
+    /// WebKit's media suspension, put on by the player's pause for what a
+    /// script can't reach, and lifted by its play or `handPause` (Player.swift).
+    private var suspended = false {
+        didSet { if suspended != oldValue { Tab.livePageVersion &+= 1 } }
+    }
     /// Darkened by Search, as its page last said (see Dusk.swift).
     @Published var dusked = false
     /// What the page measured: true, dark by itself; nil, not yet measured.
@@ -618,7 +888,9 @@ final class Tab: ObservableObject, Identifiable {
     /// is not heard. WebKit keeps the mute on the view from one page to the
     /// next, so it is set on a view built new before that view begins loading
     /// the tab's page (see build()).
-    @Published var muted = false
+    @Published var muted = false {
+        didSet { if muted != oldValue { sessionStamp &+= 1 } }
+    }
     /// An extension is recording from this tab's page (see RecordingIndicator).
     @Published var recording = false
     /// A coding agent is working in this tab now (AgentControl): a dot on
@@ -633,7 +905,9 @@ final class Tab: ObservableObject, Identifiable {
     }
 
     /// What the page hands back when you point at something and click it.
-    var onPick: ((Tab, String, String, String) -> Void)?
+    var onPick: ((Tab, Veil) -> Void)?
+    /// What the page hands back when you drag it instead: moved or resized.
+    var onShape: ((Tab, Veil) -> Void)?
     /// The page has a sign-in on it; the page has just sent one.
     var onSignIn: ((Tab) -> Void)?
     /// The caret has entered or left one of the sign-in boxes; where the box
@@ -650,6 +924,9 @@ final class Tab: ObservableObject, Identifiable {
         /// autocomplete names it ("email", "postal-code"…), and the page's
         /// number for the box, which a pick has to find the caret still in.
         case contact(String, box: Int)
+        /// A payment card's box (CardRelay.core): its kind ("cc-number",
+        /// "cc-exp"…) and the page's number for it.
+        case card(String, box: Int)
     }
     /// The site the sign-in was sent from — not the one it landed on —
     /// then the name and the password, and whether that page came over
@@ -664,10 +941,22 @@ final class Tab: ObservableObject, Identifiable {
     /// WebKit's Copy Image (true) or Download Image (false) chosen over a
     /// picture that is also a link, done as the image menu does them.
     var onImageItem: ((Tab, URL, Bool) -> Void)?
+    /// The picture menu's items, in place of WebKit's menu over a picture
+    /// that is no link (PictureMenu).
+    var onPictureItems: ((Tab, URL) -> [NSMenuItem])?
     /// Where the last image right-clicked came from (see ImageMenu.swift).
     var imageFrame: WKFrameInfo? { images.frame }
     var searchName: (() -> String?)?
     var onSearch: ((Tab, String) -> Void)?
+    /// Go to a selected address, from the page's right-click menu.
+    var onGoTo: ((Tab, URL) -> Void)?
+    /// ⌘+two-finger swipe on the page: opens the previous/next history page
+    /// in a new tab without leaving this one (#1924).
+    var onOpenHistory: ((Tab, URL, Bool) -> Void)?
+    /// Bookmark This Page in the page's right-click menu (Browser.bookmark),
+    /// and whether the page is kept already, for its title.
+    var onBookmark: ((Tab) -> Void)?
+    var isKept: ((Tab) -> Bool)?
     /// "Add to Search" was pressed on the Chrome Web Store page this tab shows.
     var onStoreAdd: ((Tab) -> Void)?
     /// The middle button was let go over a link. The browser opens it in a
@@ -690,7 +979,9 @@ final class Tab: ObservableObject, Identifiable {
     private let relay = ScrollRelay()
     private let veils_ = VeilRelay()
     private let forms = FormRelay()
+    private let cardRelay = CardRelay()
     private let images = ImageRelay()
+    private let selections = SelectionRelay()
     private let media = MediaKeys()
     /// Counting down once the page's sound stops, to give the media keys
     /// back (see MediaKeys.swift). One at most.
@@ -701,6 +992,13 @@ final class Tab: ObservableObject, Identifiable {
     private let iconChanges = IconRelay()
     private let middles = MiddleRelay()
     private let dusk = DuskRelay()
+    private let meetPiP = MeetPiPRelay()
+    /// Google Meet's own little window (MeetPiP.swift): the page gave
+    /// mediaSession the handler Chrome calls on a tab switch; it asked for
+    /// its window just now; and when Search's tab switch asked for one.
+    var meetPiPArmed = false
+    var meetPiPAsk: (at: TimeInterval, width: Double, height: Double)?
+    var meetPiPAuto: TimeInterval?
     var popupGesture = PopupGesture()
     /// Windows this page asked for and was refused, newest last, a few at
     /// most: the quiet sign beside its title offers them (BlockedPopups.swift).
@@ -709,6 +1007,9 @@ final class Tab: ObservableObject, Identifiable {
     /// A private tab's own Always Allow: only for as long as the tab, never
     /// written anywhere, as its Keep This Site Awake.
     var popupSites: Set<String> = []
+    /// A private tab's own Always allow to open an app (AppSites.swift):
+    /// only for as long as the tab, never written anywhere.
+    var appSites: [String: Set<String>] = [:]
     /// Translate Page (Translate.swift): what the sign beside the title
     /// shows, the run while there is one, the frames that said they're
     /// there, a private tab's own Always Translate, and the page a tab put
@@ -722,6 +1023,8 @@ final class Tab: ObservableObject, Identifiable {
     private let passkeyRelay = PasskeyRelay()
     private let hovered = HoveredLink()
     private let ears = AudioWatch()
+    /// Its hidden page's timers kept at full pace while it plays (fullPace).
+    private(set) var pacing = false
 
     // Private exceptions belong only to this tab, never its session record.
     @Published var awakeSites: Set<String> = []
@@ -763,13 +1066,95 @@ final class Tab: ObservableObject, Identifiable {
     /// at the head of the row and gives up its title for that letter — which
     /// is all you need for the five or six pages you keep open all day.
     @Published var pin: String? {
-        didSet { if pin == nil, oldValue != nil { letGo = Date() } }
+        didSet {
+            if pin == nil, oldValue != nil { letGo = Date() }
+            if (pin == nil) != (oldValue == nil) { Tab.membership &+= 1 }
+            if pin != oldValue { sessionStamp &+= 1 }
+        }
+    }
+    /// Pinned by an extension (chrome.tabs.create or tabs.update with
+    /// pinned: true), not by you: Coupert opens its affiliate redirect that
+    /// way on every checkout page, and each one became a pin, written to
+    /// pins.json, synced and back at every launch (idea 1462). It is an
+    /// ordinary tab at the top of the row instead, which reads back pinned
+    /// to extensions (ExtensionTab.isPinned) for as long as it is open. Kept
+    /// in memory only: the session doesn't write it.
+    @Published var extensionPinned = false
+    /// Counts every change of any tab's group or of whether it is a pin:
+    /// what the row worked out by group stays good until it moves
+    /// (Browser.grouped).
+    static var membership: UInt64 = 0
+    static var livePageVersion: UInt64 = 0
+    private var sessionStamp: UInt64 = 0
+    private var cachedSessionBase: (stamp: UInt64, mirrorsTabs: Bool, entry: Session.Entry?)?
+
+    func sessionBaseEntry(mirrorsTabs: Bool) -> Session.Entry? {
+        if let cached = cachedSessionBase, cached.stamp == sessionStamp, cached.mirrorsTabs == mirrorsTabs {
+            return cached.entry
+        }
+        if shy || bench || held != nil {
+            cachedSessionBase = (sessionStamp, mirrorsTabs, nil)
+            return nil
+        }
+        let baseURL = pending ?? address
+        let isKeptURL: Bool
+        if let baseURL {
+            if baseURL.isFileURL {
+                isKeptURL = true
+            } else if let scheme = baseURL.scheme {
+                isKeptURL = scheme.hasPrefix("http")
+            } else {
+                isKeptURL = false
+            }
+        } else {
+            isKeptURL = false
+        }
+        let pageURL = isKeptURL ? nil : page?.url
+        guard isKeptURL || pageURL != nil, let url = baseURL ?? pageURL else {
+            if isKeptURL {
+                cachedSessionBase = (sessionStamp, mirrorsTabs, nil)
+            } else {
+                cachedSessionBase = nil
+            }
+            return nil
+        }
+        let entry = Session.Entry(
+            url: url.absoluteString,
+            title: title,
+            pin: pin,
+            name: name,
+            home: pin == nil ? nil : home?.absoluteString,
+            groupID: groupID,
+            pinID: pin == nil ? nil : pinID,
+            touched: touched,
+            letGo: pin == nil ? letGo : nil,
+            listed: pin != nil && listed ? true : nil,
+            muted: muted,
+            keepsake: nil,
+            twinID: mirrorsTabs && pin == nil && page == nil && isKeptURL ? twinID : nil,
+            lifted: nil,
+            unseen: pin != nil && !looked ? true : nil
+        )
+        if isKeptURL {
+            cachedSessionBase = (sessionStamp, mirrorsTabs, entry)
+        } else {
+            cachedSessionBase = nil
+        }
+        return entry
     }
     /// For a pin, the page it was pinned at: a double-click on it goes back
-    /// there (Browser.goHome).
-    var home: URL?
+    /// there (Browser.goHome). Said when it moves, and only then: a pinned
+    /// row draws itself by it (PinIconHome), and Replace Pinned Page with
+    /// Current URL, in this window or another, changes nothing else the
+    /// row watches.
+    var home: URL? {
+        willSet { if newValue != home { objectWillChange.send() } }
+        didSet { if home != oldValue { sessionStamp &+= 1 } }
+    }
     /// For a pin, which of the pins it is, in every window (see Pins.swift).
-    var pinID: UUID?
+    var pinID: UUID? {
+        didSet { if pinID != oldValue { sessionStamp &+= 1 } }
+    }
     /// For a pin, the title it is kept with in pins.json (PinDef.title), and
     /// what its row says at rest on its pinned page: the page's title when
     /// it was pinned, or the name a pin renamed in Arc or Zen was brought in
@@ -790,7 +1175,14 @@ final class Tab: ObservableObject, Identifiable {
     /// way: put down by ⌘W, the same in every window, never in a group.
     /// Drawn as a square while Settings › Tabs › Pinned rows is off, or
     /// with the tabs across the top.
-    @Published var listed = false
+    @Published var listed = false {
+        didSet {
+            if listed != oldValue {
+                Tab.livePageVersion &+= 1
+                sessionStamp &+= 1
+            }
+        }
+    }
     /// For a pinned row, the folder among the rows that holds it (see
     /// PinFolders.swift). Set when the row is built, from pins.json.
     var pinFolder: UUID?
@@ -798,11 +1190,19 @@ final class Tab: ObservableObject, Identifiable {
     /// For an open tab that isn't a pin, which of the open tabs it is, in
     /// every window, while Settings › Tabs › Same tabs in every window is on
     /// (see Twins.swift). Each window holds its own tab for it, as for a pin.
-    var twinID: UUID?
+    var twinID: UUID? {
+        didSet { if twinID != oldValue { sessionStamp &+= 1 } }
+    }
 
     /// The group that holds this ordinary tab in the sidebar.
     @Published var groupID: UUID? {
-        didSet { if groupID == nil, oldValue != nil { letGo = Date() } }
+        didSet {
+            if groupID == nil, oldValue != nil { letGo = Date() }
+            if groupID != oldValue {
+                Tab.membership &+= 1
+                sessionStamp &+= 1
+            }
+        }
     }
 
     /// A name you gave it, in place of whatever the page calls itself. It
@@ -814,18 +1214,56 @@ final class Tab: ObservableObject, Identifiable {
     /// them starts its time from then (letGo), not from whenever it was
     /// last left.
     @Published var name: String? {
-        didSet { if name == nil, oldValue != nil { letGo = Date() } }
+        didSet {
+            if name != oldValue { sessionStamp &+= 1 }
+            guard name == nil, oldValue != nil else { return }
+            letGo = Date()
+            TidyTitles.saw(self)
+        }
+    }
+
+    struct Tidied: Equatable {
+        let of: String
+        let text: String
+        let quiet: Bool
+    }
+    @Published var tidy: Tidied?
+
+    var worn: String? {
+        guard let tidy, Shared.prefs.tidiesTitles, tidy.of == TidyTitles.plain(title) else { return nil }
+        return tidy.text
+    }
+
+    var glint: String? {
+        tidy?.quiet == true ? nil : worn
     }
 
     /// When you last looked at it. The summon lists pages by this, because
     /// what you were just reading is what you are most likely to want back.
     /// Written into the session, so a tab's time away counts across quits.
-    private(set) var touched = Date()
+    private(set) var touched = Date() {
+        didSet {
+            if touched != oldValue {
+                Tab.livePageVersion &+= 1
+                sessionStamp &+= 1
+            }
+        }
+    }
+    /// What the window it is in listens to in it (Browser.prepare): it goes
+    /// with the tab.
+    var subscriptions = Set<AnyCancellable>()
+    /// Whether `touched` says a look at all: a tab made this run and never
+    /// looked at has only the time it was made there (see FolderPeek).
+    private(set) var looked = false {
+        didSet { if looked != oldValue { sessionStamp &+= 1 } }
+    }
     /// When it was last let go of: unpinned, taken out of its group, its
     /// name taken away. Kept apart from `touched`, which says when you last
     /// looked, for ⌃Tab and for where ⌘W on a pin lands; letting go of a
     /// tab isn't looking at it. In the session too (see Closing.swift).
-    var letGo: Date?
+    var letGo: Date? {
+        didSet { if letGo != oldValue { sessionStamp &+= 1 } }
+    }
     /// Since when a tab that closes itself counts as left: the later of the
     /// last look and the last letting go.
     var leftSince: Date { max(touched, letGo ?? .distantPast) }
@@ -839,7 +1277,28 @@ final class Tab: ObservableObject, Identifiable {
     /// has a name and an address in the row, and costs nothing until you go to
     /// it — which is the difference between a browser that starts in half a
     /// second with twenty tabs and one that doesn't.
-    private(set) var pending: URL?
+    private(set) var pending: URL? {
+        didSet {
+            if pending == nil, oldValue != nil { TidyTitles.saw(self) }
+            if pending == nil { restored = false }
+            if pending == nil, sleepConfirmation != nil { sleepConfirmation = nil }
+            if (pending == nil) != (oldValue == nil) { Tab.livePageVersion &+= 1 }
+            if pending != oldValue { sessionStamp &+= 1 }
+        }
+    }
+
+    /// Holding no page only because it hasn't been opened since it came
+    /// back (from the last session, or reopened): not let go of, as a tab
+    /// put down with ⌘W or put to sleep is.
+    private(set) var restored = false
+
+    /// Shown faded, as a tab holding no page is: not a pin that is only
+    /// waiting to be opened since launch. Pins stay awake, and one that was
+    /// never let go looked asleep (faded with Dim sleeping tabs on, and its
+    /// square too) until first opened; a pin put down with ⌘W, put to sleep
+    /// by hand, or let go in another space or with every window closed still
+    /// looks it.
+    var looksAsleep: Bool { asleep && !(pin != nil && restored) }
 
     /// For a tab put to sleep for not being looked at: the page's own history
     /// — the back list, the page, where it was scrolled to — handed to the
@@ -855,10 +1314,12 @@ final class Tab: ObservableObject, Identifiable {
         guard let built else { return memory }
         return built.isLoading ? nil : built.interactionState
     }
-    /// The last picture of that page, compressed, for the moment it wakes.
-    private var picture: Data?
+    /// The last picture of that page, compressed, for the moment it wakes:
+    /// kept in a file, so the hundreds a long run leaves cost the app none of
+    /// its memory (see KeptPicture).
+    private var picture: KeptPicture?
     /// For the bench.
-    var keptPicture: Data? { picture }
+    var keptPicture: Data? { picture?.bytes }
     /// That picture, over the stage while the page is rebuilt underneath it:
     /// coming back to a tab that slept starts from what you left, not white.
     @Published private(set) var cover: NSImage?
@@ -876,7 +1337,12 @@ final class Tab: ObservableObject, Identifiable {
 
     /// Settings, History and the rest, shown in this tab in place of a web
     /// page. Never with a web view behind it.
-    @Published private(set) var page: InternalPage?
+    @Published private(set) var page: InternalPage? {
+        didSet {
+            if (page == nil) != (oldValue == nil) { Tab.livePageVersion &+= 1 }
+            sessionStamp &+= 1
+        }
+    }
     /// The pages Back and Forward go to, between Search's own pages.
     private var trail: [InternalPage] = []
     private var ahead: [InternalPage] = []
@@ -922,7 +1388,7 @@ final class Tab: ObservableObject, Identifiable {
 
     /// Back and Forward as this tab has them now.
     private func steps() {
-        let back = page != nil ? !trail.isEmpty : (built?.canGoBack ?? false) || behind != nil
+        let back = page != nil ? !trail.isEmpty : (built?.canGoBack ?? false) || behind != nil || (failedAt != nil && committed != nil)
         let forward = page != nil ? !ahead.isEmpty : built?.canGoForward ?? false
         if canGoBack != back { canGoBack = back }
         if canGoForward != forward { canGoForward = forward }
@@ -938,6 +1404,7 @@ final class Tab: ObservableObject, Identifiable {
         if popup, let host = address?.host(), !host.isEmpty {
             return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
         }
+        if let worn { return worn }
         if !title.isEmpty { return title }
         if let address { return Address.pretty(address) }
         return "New Tab"
@@ -959,7 +1426,19 @@ final class Tab: ObservableObject, Identifiable {
     init(shy: Bool = false, bench: Bool = false, configuration: WKWebViewConfiguration? = nil) {
         self.shy = shy
         self.bench = bench
-        self.configuration = configuration ?? Web.configuration(shy: shy)
+        let configuration = configuration ?? Web.configuration(shy: shy)
+        made = configuration
+        store = configuration.websiteDataStore
+        if Store.testing { Tab.live.add(self) }
+    }
+
+    /// A tab of space `space` whose configuration is made only when its
+    /// page is: one brought back from the last session, most of which are
+    /// never opened before the next quit.
+    init(space: UUID) {
+        shy = false
+        bench = false
+        store = Spaces.store(for: space)
         if Store.testing { Tab.live.add(self) }
     }
 
@@ -991,15 +1470,29 @@ final class Tab: ObservableObject, Identifiable {
         web.onMenuClosed = { [weak self] in self?.popupGesture.menuClosed() }
         web.onKeys = { [weak self] in if let self { self.onKeys?(self) } }
         web.searchName = { [weak self] in self?.searchName?() }
+        web.bookmarked = { [weak self] in self.flatMap { $0.isKept?($0) } ?? false }
+        web.onBookmark = { [weak self] in if let self { self.onBookmark?(self) } }
         web.translating = { [weak self] in self.map { $0.translator != nil && $0.translation?.failed != true } ?? false }
         web.onTranslate = { [weak self] in self?.toggleTranslation() }
         web.onImage = { [weak self] url, copy in
             guard let self else { return }
             self.onImageItem?(self, url, copy)
         }
+        web.pictureItems = { [weak self] url in
+            guard let self else { return [] }
+            return self.onPictureItems?(self, url) ?? []
+        }
         web.onSearch = { [weak self] text in
             guard let self else { return }
             self.onSearch?(self, text)
+        }
+        web.onGoTo = { [weak self] url in
+            guard let self else { return }
+            self.onGoTo?(self, url)
+        }
+        web.onOpenStep = { [weak self] url, foreground in
+            guard let self else { return }
+            self.onOpenHistory?(self, url, foreground)
         }
         web.onFirstFrame = { [weak self] in
             self?.painted = true
@@ -1020,34 +1513,46 @@ final class Tab: ObservableObject, Identifiable {
         // prefers-color-scheme goes dark with the frame, and not otherwise.
         // Safari's Develop menu can reach it, and so can the page's own
         // Inspect Element — a configuration handed over by an opener included.
-        Web.inspectable(web)
+        if #available(macOS 13.3, *) { web.isInspectable = true }
+        let webPreferences = web.configuration.preferences
+        Web.inspector(webPreferences)
         Web.pages.add(web)
-        NativePiP.allow(web.configuration.preferences)
+        NativePiP.allow(webPreferences)
         web.navigationDelegate = delegate
         web.uiDelegate = uiDelegate(delegate)
         if #available(macOS 15.4, *) { ExtensionCapture.shared.watchScreen(web) }
+        callWatch?.stop()
+        callWatch = CallWatch(web) { [weak self, weak web] in
+            guard let self, let web, web === self.built else { return }
+            let now = StageView.onCall(web)
+            if self.onCall != now { self.onCall = now }
+            let held = self.keepPaused(web)
+            if self.capture != held { self.capture = held }
+            self.settleAwake()
+        }
         if !shy { PageNotifications.provide(web) }
 
-        // Each name is cleared before being claimed — registering one twice is
-        // a hard crash rather than an error. A tab opened by a link gets a
-        // controller of its own (Browser's createWebViewWith), never its
-        // opener's.
-        let controller = web.configuration.userContentController
+        let controller = web.storedController
         Web.release(controller)
         controller.add(relay, contentWorld: Web.world, name: ScrollRelay.name)
         controller.add(veils_, contentWorld: Web.world, name: VeilRelay.name)
         controller.add(images, contentWorld: Web.world, name: ImageRelay.name)
+        controller.add(selections, contentWorld: Web.world, name: SelectionRelay.name)
         controller.add(media, contentWorld: Web.world, name: MediaKeys.name)
         controller.add(shop, contentWorld: Web.world, name: StoreRelay.name)
         controller.add(iconChanges, contentWorld: Web.world, name: IconRelay.name)
         controller.add(forms, contentWorld: Web.world, name: FormRelay.name)
+        controller.add(cardRelay, contentWorld: Web.world, name: CardRelay.name)
         controller.add(PageDrafts.shared, contentWorld: Web.world, name: PageDrafts.name)
+        controller.add(YouTubeAmbient.shared, contentWorld: Web.world, name: YouTubeAmbient.name)
         controller.addScriptMessageHandler(passkeyRelay, contentWorld: Web.world, name: PasskeyRelay.name)
         hovered.tab = self
         controller.add(hovered, contentWorld: .defaultClient, name: HoveredLink.name)
         controller.add(middles, contentWorld: Web.world, name: MiddleRelay.name)
         controller.add(dusk, contentWorld: Web.world, name: DuskRelay.name)
         controller.add(translateRelay, contentWorld: Web.world, name: TranslateRelay.name)
+        meetPiP.tab = self
+        controller.add(meetPiP, contentWorld: Web.world, name: MeetPiPRelay.name)
         PopupGestureRelay.install(on: controller)
         Shield.shared.protect(controller)
         built = web
@@ -1058,7 +1563,11 @@ final class Tab: ObservableObject, Identifiable {
 
         watch = [
             web.observe(\.title, options: [.new]) { [weak self] _, _ in
-                MainActor.assumeIsolated { self?.title = self?.built?.title ?? "" }
+                MainActor.assumeIsolated {
+                    self?.title = self?.built?.title ?? ""
+                    // Its full-screen window keeps its name (FullScreenTitle.swift).
+                    if let page = self?.built, page.fullscreenState == .inFullscreen { FullScreenTitle.follow(page) }
+                }
             },
             web.observe(\.url, options: [.new]) { [weak self] _, _ in
                 MainActor.assumeIsolated {
@@ -1072,6 +1581,14 @@ final class Tab: ObservableObject, Identifiable {
                     if self.held != nil {
                         if fresh == self.heldOver { return }
                         self.held = nil
+                    }
+                    // WebKit going back to the page underneath a failed load
+                    // is not a move: the tab keeps saying where it failed.
+                    // Anything else — a new load, the page's own pushState —
+                    // is, and the failed address goes.
+                    if self.failedAt != nil {
+                        if fresh == self.committed { return }
+                        self.failedAt = nil
                     }
                     // By site, port included: localhost:3000 to localhost:5173
                     // is another project, with another icon. Another path on
@@ -1112,6 +1629,8 @@ final class Tab: ObservableObject, Identifiable {
                     guard let self, let state = self.built?.fullscreenState else { return }
                     let on = state == .enteringFullscreen || state == .inFullscreen
                     if self.immersed != on { self.immersed = on }
+                    // WebKit's full-screen window named, for screen-share pickers.
+                    if state == .inFullscreen, let page = self.built { FullScreenTitle.follow(page) }
                     // Home behind another tab: its stage puts it away.
                     if state == .notInFullscreen { self.built?.superview?.needsLayout = true }
                 }
@@ -1121,7 +1640,9 @@ final class Tab: ObservableObject, Identifiable {
         relay.tab = self
         veils_.tab = self
         forms.tab = self
+        cardRelay.tab = self
         images.tab = self
+        selections.tab = self
         media.tab = self
         shop.tab = self
         iconChanges.tab = self
@@ -1154,9 +1675,10 @@ final class Tab: ObservableObject, Identifiable {
     /// maximum zoom), which its bar's − and + stop at.
     static let pdfZooms: ClosedRange<CGFloat> = 0.2...6
 
-    /// Whether the page is a PDF that WebKit draws itself, its bar over it.
+    private static let isDisplayingPDFSelector = NSSelectorFromString("_isDisplayingPDF")
+
     var showsPDF: Bool {
-        guard let web = built, web.responds(to: NSSelectorFromString("_isDisplayingPDF")) else { return false }
+        guard let web = built, web.responds(to: Self.isDisplayingPDFSelector) else { return false }
         return (web.value(forKey: "_isDisplayingPDF") as? Bool) == true
     }
 
@@ -1181,120 +1703,353 @@ final class Tab: ObservableObject, Identifiable {
     /// `to`: where the next document comes from, when that isn't the page up
     /// now (a navigation just decided). Dark pages hand that one site's
     /// answer over, and nothing at all to a page that isn't to be darkened.
+    private struct ArmFast {
+        let controllerID: ObjectIdentifier
+        let css: String
+        let url: URL?
+        let agent: Bool
+        let shy: Bool
+        let settingsEpoch: UInt64
+        let shieldRev: UInt64
+        let siteStylesRev: UInt64
+        let userScriptsRev: UInt64
+        let extHasCtx: Bool
+        let extHasUnmask: Bool
+        let extCount: Int
+        let externalScript: String?
+        let contactsOrCards: Bool
+        let cards: Bool
+        let autoScroll: Bool
+        let videoKeys: Bool
+        let hoveredLink: Bool
+        let meetPiPOn: Bool
+        let passkeysOffered: Bool
+        let securityKeys: Bool
+        let translatorEnabled: Bool
+    }
+
+    private struct ArmKey: Equatable {
+        let settingsVersion: UInt64
+        let contactsOrCards: Bool
+        let cards: Bool
+        let autoScroll: Bool
+        let videoKeys: Bool
+        let keepMenu: Bool
+        let hoveredLink: Bool
+        let meetPiP: Bool
+        let externalScript: String?
+        let unmask: Bool
+        let passkeysOffered: Bool
+        let securityKeys: Bool
+        let translatorEnabled: Bool
+        let duskState: Dusk.ArmState?
+        let shieldActive: Bool
+        let host: String?
+        let css: String
+        let siteStyle: String?
+        let agent: Bool
+        let shy: Bool
+        let userScriptsRevision: UInt64
+        let userScriptsURL: URL?
+    }
+
+    private var lastArmFast: ArmFast?
+    private var lastArmKey: ArmKey?
+    private weak var lastArmController: WKUserContentController?
+    private var lastArmScripts: [WKUserScript] = []
+
     func arm(hiding css: String, to url: URL? = nil) {
         veils = css
         guard let controller = contentController else { return }
-        var scripts: [WKUserScript] = []
-        func add(_ source: String, _ time: WKUserScriptInjectionTime, mainFrameOnly: Bool, in world: WKContentWorld,
-                 line: UInt = #line) {
-            scripts.append(Armed.script(source, time, mainFrameOnly: mainFrameOnly, in: world, line: line))
-        }
-        add(PopupGestureRelay.script, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        add(ScrollRelay.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        // At the start, so its pageshow runs ahead of the page's own
-        // (see KeptScroll.swift).
-        add(KeptScroll.script, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        add(Veiling.picker, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        add(PageDrafts.script, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame: one of the page's own origin offers its sign-in's
-        // boxes the page's accounts; any other returns at once (see the
-        // script's first lines).
-        add(FormRelay.script, .atDocumentEnd, mainFrameOnly: false, in: Web.world)
-        // The form script looks at boxes for your card only with Fill in
-        // your contact details on.
-        if FormRelay.contacts {
-            add(FormRelay.contactsOn, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        }
-        add(IconRelay.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        if AutoScroll.on {
-            add(AutoScroll.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        }
-        // Every frame: a swipe over an embedded map is the map's, and only the
-        // map's own document can say so.
-        add(Swipe.watch, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        if #available(macOS 15.4, *),
-           Extensions.shared.contexts.values.contains(where: { $0.hasPermission(.contextMenus) }) {
-            add(ImageRelay.keepMenu, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        }
-        add(ImageRelay.watch, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame, in Search's world: a paused video gives the media keys
-        // back (see MediaKeys.swift).
-        add(MediaKeys.watch, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // The main frame, where the float looks: a video WebKit paused as
-        // the page went out of sight still floats (see Isolate.watch).
-        add(Isolate.watch, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        // The store's "Add to Search" only where Search can add extensions.
-        // Before macOS 15.4 it was drawn all the same, and pressing it did
-        // nothing at all; Settings › Extensions says what they need instead.
+        let targetURL = url ?? pageAddress
+        let settingsEpoch = SettingsEpoch.current
+        let shieldRev = Shield.shared.revision
+        let duskActive = Dusk.shared.active
+        let siteStylesRev = SiteStyles.shared.revision
+        let userScripts = UserScripts.shared
+        let userScriptsRev = userScripts.revision
+        let devToolsIdle = DevToolsPackages.idle
+        let contactsOrCards = FormRelay.contacts || FormRelay.cards
+        let cards = FormRelay.cards
+        let autoScroll = AutoScroll.on
+        let videoKeys = VideoKeys.on
+        let hoveredLink = HoveredLink.on
+        let meetPiPOn = MeetPiP.on
+        let passkeysOffered = FormRelay.passkeysOffered
+        let securityKeys = !passkeysOffered && Passkeys.securityKeysPossible
+        let translatorEnabled = PageTranslator.enabled
+        let keepMenu: Bool
+        let hasUnmask: Bool
+        let extCount: Int
+        let sharedController: Bool
         if #available(macOS 15.4, *) {
-            add(StoreRelay.script, .atDocumentEnd, mainFrameOnly: true, in: Web.world)
-        }
-        // Only while Settings says so: off, pages get nothing at all.
-        if HoveredLink.on {
-            add(HoveredLink.script, .atDocumentStart, mainFrameOnly: false, in: .defaultClient)
-        }
-        // The main frame only: a middle-click on a link inside an ad iframe is
-        // that frame's own business, and its link is not this tab's to open.
-        add(MiddleRelay.watch, .atDocumentStart, mainFrameOnly: true, in: Web.world)
-        // Every frame, in the page's own world and ahead of its scripts: a
-        // live player's speed nudges go through it (see LiveRate.swift).
-        add(LiveRate.script, .atDocumentStart, mainFrameOnly: false, in: .page)
-        // Every frame, in the page's own world: a page an extension lists
-        // reaches it as chrome.runtime (see ExtensionExternal.swift).
-        if let external = ExtensionExternal.script {
-            add(external, .atDocumentStart, mainFrameOnly: false, in: .page)
-        }
-        // Passkeys stand in the page's own world — they replace the page's
-        // functions — and reach Search through a bridge in Search's, off or on:
-        // an extension's page script can carry the patch either way (see
-        // Passkeys.swift and ExtensionShims.passkeys).
-        if !FormRelay.passkeysOffered {
-            // A security key still works with passkeys off: Search's handling
-            // goes first, and the off patch hands it only what a key answers.
-            if Passkeys.securityKeysPossible {
-                add(PasskeyRelay.keysOnly, .atDocumentStart, mainFrameOnly: false, in: .page)
-            }
-            add(FormRelay.withoutPasskeys, .atDocumentStart, mainFrameOnly: false, in: .page)
+            sharedController = controller === Extensions.pages
+            let ext = Extensions.shared
+            keepMenu = ext.hasContextMenus
+            hasUnmask = ext.hasWebAccessibleResources
+            extCount = ext.contexts.count
         } else {
-            add(PasskeyRelay.page, .atDocumentStart, mainFrameOnly: false, in: .page)
+            sharedController = false
+            keepMenu = false
+            hasUnmask = false
+            extCount = 0
         }
-        add(PasskeyRelay.bridge, .atDocumentStart, mainFrameOnly: false, in: Web.world)
-        // Every frame but the top, only while Translate Page is switched on:
-        // a frame of another site says it's there, to be translated too.
-        if PageTranslator.enabled {
-            add(PageTranslator.announce, .atDocumentEnd, mainFrameOnly: false, in: Web.world)
+        let external: String? = extCount == 0 ? nil : ExtensionExternal.script
+        let keptSession = KeptSession.script(for: self)
+        let keptPlace = KeptPlace.script(for: self)
+        let canCache = !sharedController && devToolsIdle && keptSession == nil && keptPlace == nil
+
+        if canCache, !duskActive, let fast = lastArmFast,
+           fast.controllerID == ObjectIdentifier(controller),
+           controller === lastArmController,
+           fast.settingsEpoch == settingsEpoch,
+           fast.shieldRev == shieldRev,
+           fast.siteStylesRev == siteStylesRev,
+           fast.userScriptsRev == userScriptsRev,
+           fast.agent == agent,
+           fast.shy == shy,
+           fast.css == css,
+           fast.url == targetURL,
+           fast.extHasCtx == keepMenu,
+           fast.extHasUnmask == hasUnmask,
+           fast.extCount == extCount,
+           fast.externalScript == external,
+           fast.contactsOrCards == contactsOrCards,
+           fast.cards == cards,
+           fast.autoScroll == autoScroll,
+           fast.videoKeys == videoKeys,
+           fast.hoveredLink == hoveredLink,
+           fast.meetPiPOn == meetPiPOn,
+           fast.passkeysOffered == passkeysOffered,
+           fast.securityKeys == securityKeys,
+           fast.translatorEnabled == translatorEnabled {
+            return
         }
-        // Only while it is on and not paused: otherwise pages get nothing
-        // (see Dusk.swift). Before the document, so a site known to be light
-        // is never seen white. Every frame: a frame darkens its own document,
-        // led by its page.
-        if let dusk = Dusk.shared.script(for: Dusk.host(of: url ?? pageAddress)) {
-            add(dusk, .atDocumentStart, mainFrameOnly: false, in: Web.world)
+
+        let host = Dusk.host(of: targetURL)
+        let meetPiP = meetPiPOn && MeetPiP.applies(targetURL)
+        let duskState = duskActive ? Dusk.shared.armState(for: host) : nil
+        let shieldActive = Shield.shared.enabled && !Shield.shared.isPaused(on: host)
+        let siteStyle = SiteStyles.shared.css(on: host)
+        let userScriptsActive = !agent && !shy && userScripts.on && !userScripts.loaded.isEmpty
+        let key = ArmKey(
+            settingsVersion: settingsEpoch,
+            contactsOrCards: contactsOrCards,
+            cards: cards,
+            autoScroll: autoScroll,
+            videoKeys: videoKeys,
+            keepMenu: keepMenu,
+            hoveredLink: hoveredLink,
+            meetPiP: meetPiP,
+            externalScript: external,
+            unmask: hasUnmask,
+            passkeysOffered: passkeysOffered,
+            securityKeys: securityKeys,
+            translatorEnabled: translatorEnabled,
+            duskState: duskState,
+            shieldActive: shieldActive,
+            host: host,
+            css: css,
+            siteStyle: siteStyle,
+            agent: agent,
+            shy: shy,
+            userScriptsRevision: userScriptsRev,
+            userScriptsURL: userScriptsActive ? targetURL : nil
+        )
+        if canCache, controller === lastArmController, lastArmKey == key {
+            if !duskActive {
+                lastArmFast = ArmFast(
+                    controllerID: ObjectIdentifier(controller),
+                    css: css,
+                    url: targetURL,
+                    agent: agent,
+                    shy: shy,
+                    settingsEpoch: settingsEpoch,
+                    shieldRev: shieldRev,
+                    siteStylesRev: siteStylesRev,
+                    userScriptsRev: userScriptsRev,
+                    extHasCtx: keepMenu,
+                    extHasUnmask: hasUnmask,
+                    extCount: extCount,
+                    externalScript: external,
+                    contactsOrCards: contactsOrCards,
+                    cards: cards,
+                    autoScroll: autoScroll,
+                    videoKeys: videoKeys,
+                    hoveredLink: hoveredLink,
+                    meetPiPOn: meetPiPOn,
+                    passkeysOffered: passkeysOffered,
+                    securityKeys: securityKeys,
+                    translatorEnabled: translatorEnabled
+                )
+            }
+            return
         }
-        // YouTube's ads, while Shield is on for the site this tab is on
-        // (see YouTubeAds.swift). Every frame; each script does nothing in a
-        // frame that isn't YouTube's.
-        scripts += YouTubeAds.scripts(for: Dusk.host(of: url ?? pageAddress))
+
+        var scripts: [WKUserScript] = []
+        scripts.reserveCapacity(36)
+        scripts.append(StaticArmScripts.popupGesture)
+        scripts.append(StaticArmScripts.scrollRelay)
+        scripts.append(StaticArmScripts.keptScroll)
+        scripts.append(StaticArmScripts.veilingPicker)
+        scripts.append(StaticArmScripts.pageDrafts)
+        scripts.append(StaticArmScripts.frameZoom)
+        scripts.append(StaticArmScripts.compositionReturn)
+        scripts.append(StaticArmScripts.formRelay)
+        if contactsOrCards {
+            scripts.append(StaticArmScripts.formContactsOn)
+        }
+        if cards {
+            scripts.append(StaticArmScripts.cardCardsOn)
+            scripts.append(StaticArmScripts.cardFrameScript)
+        }
+        scripts.append(StaticArmScripts.iconRelay)
+        if autoScroll {
+            scripts.append(StaticArmScripts.autoScroll)
+        }
+        if videoKeys {
+            scripts.append(StaticArmScripts.videoKeys)
+        }
+        scripts.append(StaticArmScripts.swipeWatch)
+        if keepMenu {
+            scripts.append(StaticArmScripts.imageKeepMenu)
+        }
+        scripts.append(StaticArmScripts.imageWatch)
+        scripts.append(StaticArmScripts.selectionWatch)
+        scripts.append(StaticArmScripts.mediaKeysWatch)
+        scripts.append(StaticArmScripts.isolateWatch)
+        if #available(macOS 15.4, *) {
+            scripts.append(StaticArmScripts.storeRelay)
+        }
+        if hoveredLink {
+            scripts.append(StaticArmScripts.hoveredLink)
+        }
+        scripts.append(StaticArmScripts.middleWatch)
+        scripts.append(StaticArmScripts.liveRate)
+        if meetPiP {
+            scripts.append(MeetPiP.pageScript)
+            scripts.append(MeetPiP.bridgeScript)
+        }
+        if let external {
+            scripts.append(Armed.script(external, .atDocumentStart, mainFrameOnly: false, in: .page))
+        }
+        if #available(macOS 15.4, *), hasUnmask {
+            scripts.append(StaticArmScripts154.unmask)
+        }
+        if !passkeysOffered {
+            if securityKeys {
+                scripts.append(StaticArmScripts.passkeyKeysOnly)
+            }
+            scripts.append(StaticArmScripts.withoutPasskeys)
+        } else {
+            scripts.append(StaticArmScripts.passkeyPage)
+        }
+        scripts.append(StaticArmScripts.passkeyBridge)
+        if translatorEnabled {
+            scripts.append(StaticArmScripts.translatorAnnounce)
+        }
+        if let duskState {
+            scripts.append(Dusk.shared.userScript(for: duskState))
+        }
+        scripts.append(StaticArmScripts.imageBackdrop)
+        scripts.append(StaticArmScripts.dataPages)
+        if shieldActive {
+            scripts += YouTubeAds.scriptsWhenShielded()
+        }
+        scripts.append(YouTubeMenus.userScript())
+        scripts.append(YouTubeAmbient.userScript())
+        if shieldActive {
+            scripts += AdWalls.scriptsWhenShielded(for: host)
+        }
         if !css.isEmpty {
-            add(Veiling.style(css), .atDocumentStart, mainFrameOnly: true, in: Web.world)
+            scripts.append(Armed.script(Veiling.style(css), .atDocumentStart, mainFrameOnly: true, in: Web.world))
         }
-        // Your own style for this site, the same way and in the same place:
-        // only with the setting on, and only a site you wrote one for (see
-        // SiteStyles.swift).
-        if let style = SiteStyles.shared.css(on: SiteStyles.host(of: url ?? pageAddress)) {
-            add(SiteStyles.script(style), .atDocumentStart, mainFrameOnly: true, in: Web.world)
+        if let siteStyle {
+            scripts.append(Armed.script(SiteStyles.script(siteStyle), .atDocumentStart, mainFrameOnly: true, in: Web.world))
         }
-        // A woken page's sessionStorage, back before its scripts (KeptSession).
-        if let kept = KeptSession.script(for: self) {
-            add(kept, .atDocumentStart, mainFrameOnly: true, in: Web.world)
+        if userScriptsActive {
+            scripts += userScripts.scripts(for: targetURL, shy: shy)
         }
-        // The same scripts as the document before's, the usual case, are
-        // left where they are: taken out and put back, every one was sent to
-        // the page's process again on every link followed.
-        guard !controller.userScripts.elementsEqual(scripts, by: ===) else { return }
-        controller.removeAllUserScripts()
-        scripts.forEach(controller.addUserScript)
+        if let keptSession {
+            scripts.append(Armed.script(keptSession, .atDocumentStart, mainFrameOnly: true, in: Web.world))
+        }
+        if let keptPlace {
+            scripts.append(Armed.script(keptPlace, .atDocumentStart, mainFrameOnly: true, in: Web.world))
+        }
+        if !devToolsIdle {
+            scripts += DevToolsPackages.scripts(for: self)
+        }
+
+        if !sharedController, controller === lastArmController, lastArmScripts.elementsEqual(scripts, by: ===) {
+            lastArmKey = canCache ? key : nil
+            lastArmFast = canCache && !duskActive ? ArmFast(
+                controllerID: ObjectIdentifier(controller),
+                css: css,
+                url: targetURL,
+                agent: agent,
+                shy: shy,
+                settingsEpoch: settingsEpoch,
+                shieldRev: shieldRev,
+                siteStylesRev: siteStylesRev,
+                userScriptsRev: userScriptsRev,
+                extHasCtx: keepMenu,
+                extHasUnmask: hasUnmask,
+                extCount: extCount,
+                externalScript: external,
+                contactsOrCards: contactsOrCards,
+                cards: cards,
+                autoScroll: autoScroll,
+                videoKeys: videoKeys,
+                hoveredLink: hoveredLink,
+                meetPiPOn: meetPiPOn,
+                passkeysOffered: passkeysOffered,
+                securityKeys: securityKeys,
+                translatorEnabled: translatorEnabled
+            ) : nil
+            return
+        }
+        if !controller.userScripts.elementsEqual(scripts, by: ===) {
+            controller.removeAllUserScripts()
+            scripts.forEach(controller.addUserScript)
+        }
+        if canCache {
+            lastArmKey = key
+            lastArmFast = !duskActive ? ArmFast(
+                controllerID: ObjectIdentifier(controller),
+                css: css,
+                url: targetURL,
+                agent: agent,
+                shy: shy,
+                settingsEpoch: settingsEpoch,
+                shieldRev: shieldRev,
+                siteStylesRev: siteStylesRev,
+                userScriptsRev: userScriptsRev,
+                extHasCtx: keepMenu,
+                extHasUnmask: hasUnmask,
+                extCount: extCount,
+                externalScript: external,
+                contactsOrCards: contactsOrCards,
+                cards: cards,
+                autoScroll: autoScroll,
+                videoKeys: videoKeys,
+                hoveredLink: hoveredLink,
+                meetPiPOn: meetPiPOn,
+                passkeysOffered: passkeysOffered,
+                securityKeys: securityKeys,
+                translatorEnabled: translatorEnabled
+            ) : nil
+            lastArmController = controller
+            lastArmScripts = scripts
+        } else {
+            lastArmKey = nil
+            lastArmFast = nil
+            lastArmController = sharedController ? nil : controller
+            lastArmScripts = sharedController ? [] : scripts
+        }
     }
+
+    /// The next document's scripts again, as they now stand.
+    func rearm() { arm(hiding: veils) }
 
     /// The same stylesheet, for the page that is already up.
     func applyVeils(_ css: String) {
@@ -1316,7 +2071,11 @@ final class Tab: ObservableObject, Identifiable {
             """, arguments: ["selector": selector]) { shows in then(shows as? Bool ?? false) }
     }
 
-    func startPicking() { web.evaluateInSearch("window.__officeVeil && window.__officeVeil.on()") }
+    /// `shaping`: a drag moves or resizes what is outlined, a click still
+    /// hides it (Settings › Browsing › Pages).
+    func startPicking(shaping: Bool = false) {
+        web.evaluateInSearch("window.__officeVeil && window.__officeVeil.on(\(shaping))")
+    }
     func stopPicking() { web.evaluateInSearch("window.__officeVeil && window.__officeVeil.off()") }
 
     func foundSignIn() { onSignIn?(self) }
@@ -1330,6 +2089,136 @@ final class Tab: ObservableObject, Identifiable {
     /// isn't the page itself: an offer is only made from the page's own site
     /// (ApplePasswordsOffer). Set before `fieldFocused` by FormRelay.
     var fieldFrameHost: String?
+
+    // MARK: cards (Cards.swift)
+
+    /// The frame the card box with the caret is in: the page's own (nil
+    /// frame info means the page) or a payment frame CardRelay let through.
+    /// A pick fills that frame and no other.
+    var fieldFrame: WKFrameInfo?
+    /// A payment frame of another origin has the caret in a card box: the
+    /// page's own "no box here", about the frame's element, isn't heard.
+    private(set) var cardFrameFocused = false
+    /// Payment frames that had the caret in a card box, newest last: asked
+    /// for the card typed in when the page sends its form (cardSent).
+    private var cardFrames: [WKFrameInfo] = []
+    /// A card typed into the page (or a payment frame) and sent: the site,
+    /// then the card's details by kind. Browser offers to save it.
+    var onCardSent: ((Tab, String, [String: String]) -> Void)?
+
+    func cardFrameLeft() { cardFrameFocused = false }
+
+    /// A payment frame's word about its card box (CardRelay): where it is in
+    /// the frame, or nil once the caret has left it.
+    func cardFrameFocus(_ frame: WKFrameInfo, body: [String: Any]) {
+        let origin = frame.securityOrigin
+        let gate = CardGate.Frame(scheme: origin.protocol, host: origin.host, port: origin.port)
+        guard FormRelay.cards,
+              CardGate.offers(page: pageAddress, privateTab: shy, agent: agent, frame: gate,
+                              extra: Store.testing ? CardGate.testPaymentOrigins : [], site: Vault.registrable)
+        else { return }
+        guard let inner = body["rect"] as? [String: Double], let kind = body["card"] as? String,
+              let x = inner["x"], let y = inner["y"], let w = inner["w"], let h = inner["h"]
+        else {
+            guard cardFrameFocused else { return }
+            cardFrameFocused = false
+            fieldFrame = nil
+            fieldFocused(nil)
+            return
+        }
+        cardFrameFocused = true
+        // The same frame, told by its origin and address (a message brings a
+        // new WKFrameInfo each time).
+        let same: (WKFrameInfo) -> Bool = { $0.securityOrigin.host == origin.host && $0.securityOrigin.port == origin.port
+            && $0.securityOrigin.protocol == origin.protocol && $0.request.url == frame.request.url }
+        cardFrames = Array((cardFrames.filter { !same($0) } + [frame]).suffix(4))
+        let box = body["box"] as? Int ?? 0
+        // Where the frame sits on the page, asked of the page: a frame of
+        // another origin can't see it.
+        built?.evaluateInSearch("window.__officeForms && window.__officeForms.frameBox()") { [weak self] at in
+            MainActor.assumeIsolated {
+                guard let self, self.cardFrameFocused else { return }
+                let place = at as? [String: Double]
+                self.fieldFrameHost = origin.host
+                self.fieldFrame = frame
+                self.fieldFocused(CGRect(x: x + (place?["x"] ?? 0), y: y + (place?["y"] ?? 0), width: w, height: h),
+                                  passwords: false, wide: false, fill: .card(kind, box: box))
+            }
+        }
+    }
+
+    /// A form went out. `card`: what the page's own boxes held, or nil, and
+    /// then the payment frames that had a card box are asked (in their own
+    /// frame, Search's world) for theirs. Each answer is the frame's alone:
+    /// a number from one frame of one origin goes with an expiry from
+    /// another frame of that same origin only.
+    func cardSent(_ card: [String: Any]?) {
+        guard FormRelay.cards, !shy, !agent, let page = pageAddress, let host = page.host()?.lowercased() else { return }
+        func strings(_ any: [String: Any]?) -> [String: String] {
+            (any ?? [:]).compactMapValues { $0 as? String }.filter { $0.key == "number" || $0.key.hasPrefix("cc-") }
+        }
+        let own = strings(card)
+        if own["number"] != nil {
+            onCardSent?(self, host, own)
+            return
+        }
+        guard let built else { return }
+        let frames = cardFrames
+        var found: [String: [String: String]] = [:]
+        var waiting = frames.count
+        guard waiting > 0 else { return }
+        for frame in frames {
+            let origin = frame.securityOrigin
+            let key = CardGate.origin(scheme: origin.protocol, host: origin.host, port: origin.port)
+            built.callAsyncJavaScript("""
+                if (location.origin !== origin) return null;
+                var c = window.__searchCards;
+                return c && c.found ? c.found() : null;
+                """, arguments: ["origin": key], in: frame, in: Web.world) { [weak self] result in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let got = try? result.get() as? [String: Any] {
+                        found[key, default: [:]].merge(strings(got)) { mine, _ in mine }
+                    }
+                    waiting -= 1
+                    guard waiting == 0, self.pageAddress.flatMap(Tab.origin(of:)) == Tab.origin(of: page) else { return }
+                    if let whole = found.values.first(where: { $0["number"] != nil }) {
+                        self.onCardSent?(self, host, whole)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The kinds of card box the form of the box the list hung from has,
+    /// asked of `frame` (nil: the page) still on `origin`.
+    func cardKinds(box: Int?, frame: WKFrameInfo?, origin: String, done: @escaping ([String]) -> Void) {
+        guard let built else { done([]); return }
+        built.callAsyncJavaScript("""
+            if (location.origin !== origin) return [];
+            var c = window.__searchCards;
+            return c ? c.kinds(box) : [];
+            """, arguments: ["origin": origin, "box": box.map { $0 as Any } ?? NSNull()], in: frame, in: Web.world) { result in
+            done(((try? result.get()) as? [String]) ?? [])
+        }
+    }
+
+    /// A card's details into the form of the box the list hung from, in
+    /// `frame` (nil: the page), only if it is still on `origin`. `done`
+    /// hears how many boxes took one (0 or less: none).
+    func fillCard(_ values: [String: String], box: Int?, frame: WKFrameInfo?, origin: String, flash: Bool,
+                  done: @escaping (Int) -> Void) {
+        guard let built else { done(-1); return }
+        let tint: Any = flash ? MeCard.tint : NSNull()
+        built.callAsyncJavaScript("""
+            if (location.origin !== origin) return -1;
+            var c = window.__searchCards;
+            return c ? c.fill(values, box, tint) : -1;
+            """, arguments: ["origin": origin, "values": values, "box": box.map { $0 as Any } ?? NSNull(), "tint": tint],
+            in: frame, in: Web.world) { result in
+            done(((try? result.get()) as? Int) ?? -1)
+        }
+    }
 
     /// `wide`: clearly a sign-in's box, so accounts kept for the site's
     /// other hosts (its registrable domain) may come; otherwise only this
@@ -1443,7 +2332,7 @@ final class Tab: ObservableObject, Identifiable {
     /// something about: the sign-in fields that were there a moment ago,
     /// when this was offered, are gone by the time it actually runs.
     /// With `onlyOn`, the page checks for itself, when the script runs, that
-    /// it is still that scheme and host: a document that changed after the
+    /// it is still that origin, port and all: a document that changed after the
     /// last check on this side gets nothing.
     func fill(user: String, password: String, onlyOn page: URL? = nil, done: ((Bool) -> Void)? = nil) {
         callForms("fill(user, password)", ["user": user, "password": password], onlyOn: page, done: done)
@@ -1462,17 +2351,17 @@ final class Tab: ObservableObject, Identifiable {
 
     /// One of the page script's calls, its values handed over as arguments,
     /// never written into the source. With a page, the script first checks
-    /// it is still that scheme and host; a page that can't be checked gets
-    /// nothing.
+    /// it is still that origin — scheme, host and port, as `fillContact`
+    /// does; a page that can't be checked gets nothing.
     private func callForms(_ call: String, _ values: [String: Any], onlyOn page: URL?, done: ((Bool) -> Void)?) {
-        var arguments = values.merging(["scheme": "", "host": ""]) { own, _ in own }
+        var origin = ""
         if let page {
-            guard let scheme = page.scheme?.lowercased(), let host = page.host()?.lowercased() else { done?(false); return }
-            arguments["scheme"] = scheme + ":"
-            arguments["host"] = host
+            guard let known = Self.origin(of: page) else { done?(false); return }
+            origin = known
         }
+        let arguments = values.merging(["origin": origin]) { own, _ in own }
         web.callInSearch("""
-            if (scheme && (location.protocol !== scheme || location.hostname.toLowerCase() !== host)) return false;
+            if (origin && location.origin !== origin) return false;
             return !!(window.__officeForms && window.__officeForms.\(call));
             """, arguments: arguments) { done?(($0 as? Bool) ?? false) }
     }
@@ -1511,8 +2400,12 @@ final class Tab: ObservableObject, Identifiable {
         return "\(scheme)://\(bracketed)" + (port.map { ":\($0)" } ?? "")
     }
 
-    func picked(selector: String, label: String, note: String) {
-        onPick?(self, selector, label, note)
+    func picked(_ veil: Veil) {
+        onPick?(self, veil)
+    }
+
+    func shaped(_ veil: Veil) {
+        onShape?(self, veil)
     }
 
     /// Show one hidden thing while the pointer rests on its row in the list.
@@ -1534,16 +2427,18 @@ final class Tab: ObservableObject, Identifiable {
     func pickingEnded() { onPickEnd?(self) }
     func pickingFailed(_ reason: String) { onPickTrouble?(self, reason) }
 
-    /// Called from the page, a few dozen times a second at most — the script
-    /// already waits for a frame before it says anything.
+    /// Called from the page at most ten times a second during scrolling.
     func scrolled(to y: Double, of ceiling: Double, screens: Double? = nil) {
-        if let screens { self.screens = (max(1, screens) * 10).rounded() / 10 }
-        // In hundredths, and only when that changes. The page reports once a
-        // frame while it scrolls — 120 times a second on a 120 Hz screen — and
-        // each new value had the window redraw the tab's fill, a third of a
-        // core on the thread WebKit needs to put the scrolled page on screen.
+        if let screens { measured(screens: screens) }
+        // In hundredths, and only when that changes, so a small movement
+        // doesn't redraw the fill.
         let fraction = ceiling > 0 ? (min(1, max(0, y / ceiling)) * 100).rounded() / 100 : 0
         if fraction != reading { reading = fraction }
+    }
+
+    /// How many screens tall the page is, for the tab switcher.
+    func measured(screens: Double) {
+        self.screens = (max(1, screens) * 10).rounded() / 10
     }
 
     func go(to url: URL) {
@@ -1598,11 +2493,46 @@ final class Tab: ObservableObject, Identifiable {
         loadGeneration &+= 1
         // Not before Shield's list is ready, at launch (see Shield.whenReady).
         let token = loadGeneration
-        Shield.shared.whenReady { [weak self] in
+        whenExternalReady(for: url, token: token) { tab in
+            // After the session cookies of the last run, while they are
+            // still being set back at launch (#1953), and Shield's list:
+            // both waited for at once, the load after the later of them.
+            var left = 2
+            let ready: @MainActor () -> Void = { [weak tab] in
+                left -= 1
+                guard left == 0 else { return }
+                guard let tab, tab.loadGeneration == token else { return }
+                // Out of sight, in its turn (LoadTurns).
+                let view = tab.web
+                view.inTurn { [weak tab, weak view] in
+                    guard let tab, let view, tab.loadGeneration == token, tab.built === view else { return false }
+                    view.open(url)
+                    // Back, from a page that came out of one of Search's own, goes there.
+                    tab.steps()
+                    return true
+                }
+            }
+            SessionCookies.beforeLoad(in: tab.store) { ready() }
+            Shield.shared.whenReady { ready() }
+        }
+    }
+
+    private var waitingForExternal: UInt64?
+
+    /// At launch a page may need an extension's bridge from its first script.
+    private func whenExternalReady(for url: URL, token: UInt64, _ load: @escaping (Tab) -> Void) {
+        guard #available(macOS 15.4, *), !shy || carriesExtensions else { return load(self) }
+        let extensions = Extensions.shared
+        let ids = extensions.pendingExternalIDs(for: url)
+        guard !ids.isEmpty else { return load(self) }
+        waitingForExternal = token
+        extensions.whenLoaded(ids: ids, within: Extensions.externalStartupLimit) { [weak self] in
             guard let self, self.loadGeneration == token else { return }
-            self.web.open(url)
-            // Back, from a page that came out of one of Search's own, goes there.
-            self.steps()
+            self.waitingForExternal = nil
+            // The stage may already have made the view. Give its first
+            // document the listings now, including when restoring its history.
+            self.arm(hiding: self.veils, to: url)
+            load(self)
         }
     }
 
@@ -1620,6 +2550,7 @@ final class Tab: ObservableObject, Identifiable {
         self.title = title
         self.name = name
         pending = url
+        restored = true
         memory = state
         adoptIcon()
     }
@@ -1635,6 +2566,14 @@ final class Tab: ObservableObject, Identifiable {
     /// True for a tab that has a place and an address but is holding no page —
     /// brought back from the last session, or put down with ⌘W while pinned.
     var asleep: Bool { pending != nil }
+
+    /// Where a grouped tab was when its page was put away (Browser.putAway):
+    /// gone back to and still there, Close Tab closes it for real.
+    var putAwayAt: URL?
+
+    /// The brief moon after a successful manual sleep.
+    @Published private var sleepConfirmation: UUID?
+    var showsSleepMoon: Bool { sleepConfirmation != nil }
 
     /// ⌘W on a pinned tab. The letter keeps its place in the row and the
     /// address is remembered; everything the page was holding is let go, so a
@@ -1654,6 +2593,7 @@ final class Tab: ObservableObject, Identifiable {
             title = home.host ?? ""
         }
         pending = url
+        restored = false
         memory = nil
         picture = nil
         reading = 0
@@ -1666,7 +2606,7 @@ final class Tab: ObservableObject, Identifiable {
         // that would never answer, and the second waited for it until you
         // gave up and reloaded by hand. Only tearing the view down ends the
         // page; the next wake() builds a fresh one, and a fresh one boots.
-        discard()
+        discard(closing: true)
         if let websiteConfiguration { configuration = websiteConfiguration }
     }
 
@@ -1675,14 +2615,24 @@ final class Tab: ObservableObject, Identifiable {
     /// view built to wake it opens the same page, at the same place, with
     /// Back still going back. What was typed and not sent is the one thing
     /// that can't come back, which is why the browser asks `unsaved` first.
-    func sleep(picture: Data?) {
+    func sleep(picture: Data?, showingConfirmation: Bool = false) {
         guard let url = address, let built else { return }
         memory = built.interactionState
-        self.picture = picture
+        // A private tab's stays in memory: nothing of one is written down.
+        self.picture = picture.map { KeptPicture($0, inMemory: shy) }
         pending = url
+        restored = false
         stale = false
         pull = nil
         discard()
+        if showingConfirmation {
+            let confirmation = UUID()
+            sleepConfirmation = confirmation
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                guard let self, self.sleepConfirmation == confirmation else { return }
+                self.sleepConfirmation = nil
+            }
+        }
     }
 
     /// A page moved to another space must use that space's cookies. WebKit
@@ -1705,7 +2655,8 @@ final class Tab: ObservableObject, Identifiable {
     /// WebKit fixes it then — and its next page follows through its own
     /// autoplay policy (see Autoplay.apply).
     func playbackChanged() {
-        configuration.mediaTypesRequiringUserActionForPlayback = Web.playback
+        // One not made yet is made with what Settings says then.
+        made?.mediaTypesRequiringUserActionForPlayback = Web.playback
     }
 
     /// A document without hand-edited fields (including a PDF or image) has nothing to ask.
@@ -1740,7 +2691,7 @@ final class Tab: ObservableObject, Identifiable {
     func preview(width: CGFloat, _ done: @escaping (NSImage?) -> Void) {
         if let picture {
             DispatchQueue.global(qos: .userInitiated).async {
-                let source = CGImageSourceCreateWithData(picture as CFData, nil)
+                let source = picture.bytes.flatMap { CGImageSourceCreateWithData($0 as CFData, nil) }
                 let options = [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceThumbnailMaxPixelSize: Int(width * 2)
@@ -1858,13 +2809,28 @@ final class Tab: ObservableObject, Identifiable {
     /// take — no error, no navigation, just a view that goes on sitting on
     /// about:blank with nothing left to say so. Still there, or still
     /// answering for a process that's already gone, is asked once more.
-    private func loadAndVerify(_ url: URL, state: Any? = nil) {
+    private func loadAndVerify(_ url: URL, state: Any? = nil, waking: Bool = false) {
         loadGeneration &+= 1
         let token = loadGeneration
         let view = web
-        // Not before Shield's list is ready, at launch (see Shield.whenReady).
-        Shield.shared.whenReady { [weak self] in
-            self?.continueLoadAndVerify(url, state: state, view: view, token: token, waited: false)
+        let load: (Tab) -> Void = { [weak view] tab in
+            // Not before Shield's list is ready, at launch (see Shield.whenReady).
+            Shield.shared.whenReady { [weak tab] in
+                guard let view else { return }
+                tab?.continueLoadAndVerify(url, state: state, view: view, token: token, waited: false)
+            }
+        }
+        // Waking, its sign-ins first: session cookies lost with a network
+        // process that ended while it slept come back (idea 1518). Any
+        // load also waits, a second at most, while those of the last run
+        // are still being set back at launch (#1953); at once otherwise.
+        let store = view.configuration.websiteDataStore
+        if waking {
+            whenExternalReady(for: url, token: token) { tab in
+                SessionCookies.beforeLoad(in: store) { [weak tab] in tab.map(load) }
+            }
+        } else {
+            SessionCookies.beforeLoad(in: store) { [weak self] in self.map(load) }
         }
     }
 
@@ -1892,33 +2858,39 @@ final class Tab: ObservableObject, Identifiable {
             }
             return
         }
-        // A tab that slept has its own history to go back to — the page, its
-        // back list and its scroll position, in one. Anything else starts
-        // from the address. A file does too: its history comes back without
-        // the folder it may read, and showed nothing.
-        if let state, !url.isFileURL {
-            view.interactionState = state
-        } else {
-            view.open(url)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak view] in
-            // A page that has said why it isn't there (recoverFromCrash gave
-            // up, or it never arrived) isn't asked for again behind that.
-            guard let self, let view, self.loadGeneration == token, self.built === view, self.failure == nil else { return }
-            guard self.built?.url?.absoluteString != "about:blank" else {
+        // Out of sight, in its turn (LoadTurns): the check after it too,
+        // timed from when it was asked for.
+        view.inTurn { [weak self, weak view] in
+            guard let self, let view, self.loadGeneration == token, self.built === view else { return false }
+            // A tab that slept has its own history to go back to — the page, its
+            // back list and its scroll position, in one. Anything else starts
+            // from the address. A file does too: its history comes back without
+            // the folder it may read, and showed nothing.
+            if let state, !url.isFileURL {
+                view.interactionState = state
+            } else {
                 view.open(url)
-                return
             }
-            view.evaluateJavaScript("document.readyState") { [weak self, weak view] _, error in
-                MainActor.assumeIsolated {
-                    guard let self, let view, self.loadGeneration == token, self.built === view, self.failure == nil,
-                          let error = error as NSError? else { return }
-                    guard error.domain == WKErrorDomain,
-                          error.code == WKError.webContentProcessTerminated.rawValue
-                    else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak view] in
+                // A page that has said why it isn't there (recoverFromCrash gave
+                // up, or it never arrived) isn't asked for again behind that.
+                guard let self, let view, self.loadGeneration == token, self.built === view, self.failure == nil else { return }
+                guard self.built?.url?.absoluteString != "about:blank" else {
                     view.open(url)
+                    return
+                }
+                view.evaluateJavaScript("document.readyState") { [weak self, weak view] _, error in
+                    MainActor.assumeIsolated {
+                        guard let self, let view, self.loadGeneration == token, self.built === view, self.failure == nil,
+                              let error = error as NSError? else { return }
+                        guard error.domain == WKErrorDomain,
+                              error.code == WKError.webContentProcessTerminated.rawValue
+                        else { return }
+                        view.open(url)
+                    }
                 }
             }
+            return true
         }
     }
 
@@ -1928,6 +2900,7 @@ final class Tab: ObservableObject, Identifiable {
     /// Asked anything at all, the page answers with one particular error, and
     /// the answer to that is to load it again.
     func revive() {
+        guard waitingForExternal != loadGeneration else { return }
         if stale {
             stale = false
             recoverFromCrash()
@@ -1938,7 +2911,12 @@ final class Tab: ObservableObject, Identifiable {
         // address is what to show, and reload alone would have nothing to do.
         if hollow, let address {
             loadGeneration &+= 1
-            web.open(address)
+            let token = loadGeneration, view = web
+            view.inTurn { [weak self, weak view] in
+                guard let self, let view, self.loadGeneration == token, self.built === view else { return false }
+                view.open(address)
+                return true
+            }
             return
         }
         guard let built else { return }
@@ -1995,13 +2973,13 @@ final class Tab: ObservableObject, Identifiable {
         immersed = false
         let state = memory
         memory = nil
-        if let picture, let image = NSImage(data: picture) {
+        if let data = picture?.bytes, let image = NSImage(data: data) {
             cover = image
             // Whatever happens to the page, the picture doesn't outstay it.
             uncover(after: 4)
         }
         picture = nil
-        loadAndVerify(url, state: state)
+        loadAndVerify(url, state: state, waking: true)
         return true
     }
 
@@ -2022,7 +3000,12 @@ final class Tab: ObservableObject, Identifiable {
         icon = nil
     }
 
-    func touch(at when: Date = Date()) { touched = when }
+    /// `looked`: false for a time that was no look, as a session keeps for
+    /// a pin never looked at.
+    func touch(at when: Date = Date(), looked: Bool = true) {
+        touched = when
+        if looked { self.looked = true }
+    }
 
     /// True when the web view holds nothing — never loaded, or emptied —
     /// while the tab still names a page. The white page, in other words.
@@ -2035,13 +3018,22 @@ final class Tab: ObservableObject, Identifiable {
     /// A view that has lost its document is given the address back instead:
     /// there is nothing else for it to reload.
     func reload(fromOrigin: Bool = false) {
+        // Developer Mode's cache turned off for the site (DevMode.swift).
+        let fromOrigin = fromOrigin || DevMode.shared.skipsCache(pageAddress)
         (delegate as? Browser)?.certificateDeclined.remove(id)
         // Search's own pages are drawn from what is there now, always.
         guard page == nil else { return }
         // A pin put down with ⌘W has no view left to reload; waking it is
         // the reload.
-        guard !wake() else { return }
+        guard !wake(), waitingForExternal != loadGeneration else { return }
         reader = false
+        // Try again where it failed, not the page underneath (idea 1080).
+        // The failure stays up until that load arrives or fails again.
+        if let failedAt, failure != nil, built != nil {
+            loadGeneration &+= 1
+            web.open(failedAt)
+            return
+        }
         // Try again on a page that kept crashing: its process is gone, so
         // the address, checked as recoverFromCrash checks it.
         if dead, let address {
@@ -2050,15 +3042,19 @@ final class Tab: ObservableObject, Identifiable {
             return
         }
         // A file is read again with the folder it may read (see open).
-        if let address, hollow || address.isFileURL {
-            loadGeneration &+= 1
-            web.open(address)
-        } else if fromOrigin {
-            loadGeneration &+= 1
-            web.reloadFromOrigin()
-        } else {
-            loadGeneration &+= 1
-            web.reload()
+        // Out of sight, in its turn (LoadTurns).
+        loadGeneration &+= 1
+        let token = loadGeneration, view = web, again = address.flatMap { hollow || $0.isFileURL ? $0 : nil }
+        view.inTurn { [weak self, weak view] in
+            guard let self, let view, self.loadGeneration == token, self.built === view else { return false }
+            if let again {
+                view.open(again)
+            } else if fromOrigin {
+                view.reloadFromOrigin()
+            } else {
+                view.reload()
+            }
+            return true
         }
     }
     func stop() {
@@ -2075,6 +3071,13 @@ final class Tab: ObservableObject, Identifiable {
             title = last.title
             adoptIcon()
             steps()
+            return
+        }
+        // Back from a load that failed: the page it left, still underneath,
+        // with its own address — as Safari's error page steps back to it.
+        if failedAt != nil, failure != nil, let there = committed {
+            failure = nil
+            address = there
             return
         }
         // At the first web page after one of Search's own: back to it.
@@ -2106,6 +3109,13 @@ final class Tab: ObservableObject, Identifiable {
         guard let built, page == nil else { return [] }
         return back ? built.backForwardList.backList.reversed() : built.backForwardList.forwardList
     }
+    /// The URL one step back or forward would reach, for opening that page in
+    /// a new tab instead of navigating this one (#1924).
+    func stepURL(back: Bool) -> URL? {
+        guard page == nil else { return nil }
+        if back, failedAt != nil, failure != nil, let committed { return committed }
+        return back ? built?.backForwardList.backItem?.url : built?.backForwardList.forwardItem?.url
+    }
     /// Straight to a page several steps away, as one step.
     func go(to item: WKBackForwardListItem) {
         (delegate as? Browser)?.certificateDeclined.remove(id)
@@ -2116,16 +3126,18 @@ final class Tab: ObservableObject, Identifiable {
     /// Called when the tab is thrown away. Without it the view keeps running
     /// whatever the page left behind — timers, video, sockets.
     func close() {
+        TidyTitles.closed(self)
         onZoom = nil
         onLink = nil
         onPick = nil
+        onShape = nil
         onPickEnd = nil
         onSignIn = nil
         onField = nil
         onCredentials = nil
         // A peek or a small window put away: gone for the extensions too.
         if #available(macOS 15.4, *) { Extensions.shared.closedAside(self) }
-        discard()
+        discard(closing: true)
         // The last private tab gone, in every window: what its pages wore
         // goes with it.
         guard shy else { return }
@@ -2138,11 +3150,23 @@ final class Tab: ObservableObject, Identifiable {
     private func heard(_ on: Bool) {
         let was = noisy
         noisy = on
-        // Playing again, from the player or from the page: nothing paused.
-        if on { stilled = false }
+        if on || was { lastHeard = Date() }
+        // Playing again, from the player or from the page: nothing paused,
+        // and nothing left suspended.
+        if on {
+            stilled = false
+            if suspended {
+                suspended = false
+                built?.setAllMediaPlaybackSuspended(false) {}
+            }
+        }
         quiet?.invalidate()
         quiet = nil
+        if on { MediaKeysKeeper.shared.played(self); fullPace(true) }
         guard was, !on else { return }
+        // The tab that kept the keys while Search was in front gives them
+        // up: this one is paused last now (see MediaKeys.swift).
+        MediaKeysKeeper.shared.paused(self)?.handBack()
         quiet = Timer.scheduledTimer(withTimeInterval: MediaKeys.wait, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.hush() }
         }
@@ -2154,40 +3178,171 @@ final class Tab: ObservableObject, Identifiable {
         quiet?.invalidate()
         quiet = nil
         media.forget()
-        stilled = false
+        handPause()
     }
 
     /// The player's pause (Player.swift): what plays is paused and
     /// remembered, in each frame that played and then in the page, and once
-    /// the page has done that, WebKit pauses what a script can't reach.
-    /// Nothing remembered anywhere, and the player has nothing to play again.
+    /// the page has done that, WebKit suspends what a script can't reach — a
+    /// player in a shadow root, one never put in the page — to be resumed by
+    /// the player's play.
     func still() {
         guard noisy, let built else { return }
         stilled = true
+        Store.interacted(with: built)
         for frame in media.frames {
             built.evaluateJavaScript(Player.still, in: frame, in: Web.world) { _ in }
         }
-        let frames = !media.frames.isEmpty
-        built.evaluateJavaScript(Player.still, in: nil, in: Web.world) { [weak self] result in
-            if !frames, ((try? result.get()) as? Int ?? 0) == 0 { self?.stilled = false }
-            built.pauseAllMediaPlayback {}
+        built.evaluateJavaScript(Player.still, in: nil, in: Web.world) { [weak self] _ in
+            // Played again or gone in the meantime: nothing to suspend.
+            guard let self, self.built === built, self.stilled, !self.suspended else { return }
+            self.suspended = true
+            built.setAllMediaPlaybackSuspended(true) {}
         }
     }
 
-    /// The player's play: what its pause stopped, playing again.
+    /// The player's play: what its pause stopped, playing again — WebKit's
+    /// suspension lifted first, which resumes only what was still playing
+    /// when it began, then what the script paused.
     func playAgain() {
         guard stilled, let built else { return }
+        Store.interacted(with: built)
+        if suspended {
+            suspended = false
+            built.setAllMediaPlaybackSuspended(false) {}
+        }
         for frame in media.frames {
             built.evaluateJavaScript(Player.again, in: frame, in: Web.world) { _ in }
         }
         built.evaluateJavaScript(Player.again, in: nil, in: Web.world) { _ in }
     }
 
+    /// The player's pause given up — put away with its cross, the tab gone
+    /// to, its page leaving: what WebKit suspended is paused as by the
+    /// page's own button, and the suspension lifted, so the page plays and
+    /// pauses as it would and the next page starts with nothing held.
+    func handPause() {
+        stilled = false
+        guard suspended else { return }
+        suspended = false
+        guard let built else { return }
+        // Paused while suspended, a player stays paused once it is lifted.
+        // Sent one after the other, they reach the page in that order.
+        built.pauseAllMediaPlayback {}
+        built.setAllMediaPlaybackSuspended(false) {}
+    }
+
+    /// A page in picture in picture or on a call stays awake with its window
+    /// covered: out of App Nap, and with WebKit's occlusion detection off.
+    /// Covered by another app, the window made the page one nobody sees, and
+    /// a call site's own camera loop stalled as it did with the page out of
+    /// the window (see StageView.calls); Google Meet's mini window, drawn
+    /// from that page, froze with it.
+    func settleAwake() {
+        let needed = inPictureInPicture || onCall
+        NativePiP.keepAwake(for: self, active: needed)
+        guard let web = built else { return }
+        if needed {
+            if !pausedOcclusion, NativePiP.occlusionDetectionEnabled(web) {
+                NativePiP.setOcclusionDetection(web, enabled: false)
+                pausedOcclusion = true
+            }
+        } else if pausedOcclusion {
+            pausedOcclusion = false
+            NativePiP.setOcclusionDetection(web, enabled: true)
+        }
+    }
+
+    /// WebKit's report that this tab's page entered or left macOS's picture
+    /// in picture. Keeps the page alive in its stage and out of App Nap while
+    /// PiP is up, and releases both the moment PiP closes.
+    func setPictureInPicture(_ on: Bool) {
+        pictureInPictureGrace?.cancel()
+        pictureInPictureGrace = nil
+        if inPictureInPicture != on { inPictureInPicture = on }
+        built?.inPictureInPicture = on
+        settleAwake()
+        if on {
+            quiet?.invalidate()
+            quiet = nil
+            if suspended {
+                stilled = false
+                suspended = false
+                built?.setAllMediaPlaybackSuspended(false) {}
+            }
+        } else {
+            (built?.superview as? StageView)?.updateHeld()
+            // Paused in picture in picture, its timer was dropped on the way
+            // in: without another, the media keys stayed Search's for good.
+            rearmQuiet()
+        }
+    }
+
+    /// The countdown to `hush` again, for a page paused while its video was
+    /// out, where `hush` would not act and nothing else restarts it.
+    private func rearmQuiet() {
+        guard !noisy, !floating, !inPictureInPicture, built != nil, quiet == nil else { return }
+        quiet = Timer.scheduledTimer(withTimeInterval: MediaKeys.wait, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hush() }
+        }
+    }
+
+    /// Hold this tab's view in its stage briefly after asking WebKit to enter
+    /// macOS picture in picture, bridging the async gap until WebKit fires
+    /// `_webView:hasVideoInPictureInPictureDidChange:`.
+    func expectPictureInPicture() {
+        guard !inPictureInPicture, let web = built else { return }
+        web.inPictureInPicture = true
+        pictureInPictureGrace?.cancel()
+        let clear = DispatchWorkItem { [weak self, weak web] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pictureInPictureGrace = nil
+                guard !self.inPictureInPicture else { return }
+                web?.inPictureInPicture = false
+                (web?.superview as? StageView)?.updateHeld()
+            }
+        }
+        pictureInPictureGrace = clear
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: clear)
+    }
+
     /// Quiet long enough: the paused media muted, in the page and in each
-    /// frame that played, so the Mac hands the media keys back.
+    /// frame that played, so the Mac hands the media keys back. Never while
+    /// the video is out in the floating window or macOS picture in picture.
     private func hush() {
         quiet = nil
-        guard !noisy, let built else { return }
+        if !noisy { fullPace(false) }
+        guard !noisy, !floating, !inPictureInPicture, built != nil else { return }
+        // Paused last, with Search in front: it keeps the keys (idea 1350).
+        guard MediaKeysKeeper.shared.handsBack(self) else { return }
+        handBack()
+    }
+
+    /// A page that plays sound keeps its timers at full pace while it is out
+    /// of sight, as Chrome keeps an audible tab's, and for the ten seconds
+    /// after its sound stops (hush), long enough for a player to move on to
+    /// the next track. WebKit otherwise slows a hidden page's timers to one a
+    /// second even while it plays, and a player that takes a few dozen timer
+    /// hops between tracks — Spotify's, pinned behind another tab — sat
+    /// silent between songs (idea 997). Nothing else changes: a hidden page
+    /// still draws no frames.
+    private func fullPace(_ on: Bool) {
+        guard let built, pacing != on else { return }
+        pacing = on
+        let preferences = built.configuration.preferences
+        let selector = NSSelectorFromString("_setHiddenPageDOMTimerThrottlingEnabled:")
+        guard preferences.responds(to: selector),
+              let method = class_getMethodImplementation(type(of: preferences), selector) else { return }
+        typealias Set = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(method, to: Set.self)(preferences, selector, !on)
+    }
+
+    /// The media keys given back now: what played here, paused, is muted
+    /// (MediaKeys.watch). Never while the video is out in the floating window
+    /// or macOS picture in picture.
+    func handBack() {
+        guard !noisy, !floating, !inPictureInPicture, let built else { return }
         built.evaluateJavaScript(MediaKeys.hush, in: nil, in: Web.world) { _ in }
         for frame in media.frames {
             built.evaluateJavaScript(MediaKeys.hush, in: frame, in: Web.world) { _ in }
@@ -2198,7 +3353,9 @@ final class Tab: ObservableObject, Identifiable {
     /// sockets, and the document WebKit would otherwise keep in its
     /// back-forward cache. The tab keeps its address; `web` builds again the
     /// next time anyone asks for it.
-    private func discard() {
+    /// `closing`: the tab is closed or put down for good, nothing of its
+    /// page wanted any more, and the page is closed at once (see the end).
+    private func discard(closing: Bool = false) {
         loadGeneration &+= 1
         seekingTwin = false
         sent = nil
@@ -2210,33 +3367,60 @@ final class Tab: ObservableObject, Identifiable {
         // first: its stopLoading below is heard by no one. Left set, a pin
         // put down mid-load spun on its row for good.
         if loading { loading = false }
+        pacing = false
         ears.stop()
         noisy = false
         quiet?.invalidate()
         quiet = nil
         media.forget()
-        // What the player paused went with the page: nothing to play again.
+        // What the player paused went with the page: nothing to play again,
+        // and the suspension with the view.
         stilled = false
-        guard let web = built else { return }
+        suspended = false
+        pictureInPictureGrace?.cancel()
+        pictureInPictureGrace = nil
+        if inPictureInPicture { inPictureInPicture = false }
+        callWatch?.stop()
+        callWatch = nil
+        if onCall { onCall = false }
+        if capture.any { capture = Capture() }
+        dropWaiting()
+        cameraPaused = false
+        microphonePaused = false
+        NativePiP.keepAwake(for: self, active: false)
+        guard let web = built else {
+            pausedOcclusion = false
+            return
+        }
+        web.inPictureInPicture = false
+        if pausedOcclusion {
+            pausedOcclusion = false
+            NativePiP.setOcclusionDetection(web, enabled: true)
+        }
+        DevToolsPackages.unload(web)
         (delegate as? Browser)?.cancelDisplay(for: web)
         built = nil
+        // A process too busy to hear the view go would outlive it (#1264).
+        Stuck.watch(web)
         // Back and Forward said what the view let go of could do. The next
         // view starts with nothing to go back to, and its observers only hear
         // a change: left as it was, a pin put down showed Back lit, and Back
         // did nothing. A tab that slept says it again as its history returns.
         steps()
         Passkeys.shared.forget(web)
-        let controller = web.configuration.userContentController
+        lastArmFast = nil
+        lastArmKey = nil
+        lastArmController = nil
+        lastArmScripts.removeAll(keepingCapacity: false)
+        let controller = web.storedController
         Web.release(controller)
         controller.removeAllUserScripts()
         web.draftFrames.removeAll()
-        // Other extension tabs still use this controller. Their existing
-        // listeners need the relay, and their next documents need its script.
         if #available(macOS 15.4, *), controller === Extensions.pages {
             PopupGestureRelay.install(on: controller)
-            controller.addUserScript(PopupGestureRelay.userScript)
+            controller.addUserScript(StaticArmScripts.popupGesture)
             controller.add(PageDrafts.shared, contentWorld: Web.world, name: PageDrafts.name)
-            controller.addUserScript(Armed.script(PageDrafts.script, .atDocumentStart, mainFrameOnly: false, in: Web.world))
+            controller.addUserScript(StaticArmScripts.pageDrafts)
         }
         web.onMenuClosed = nil
         web.onPull = nil
@@ -2244,10 +3428,15 @@ final class Tab: ObservableObject, Identifiable {
         web.onTouch = nil
         web.onKeys = nil
         web.searchName = nil
+        web.bookmarked = nil
+        web.onBookmark = nil
         web.translating = nil
         web.onTranslate = nil
         web.onImage = nil
+        web.pictureItems = nil
         web.onSearch = nil
+        web.onGoTo = nil
+        web.onOpenStep = nil
         web.stopLoading()
         // Every handler below is an empty closure rather than nil: some WebKit
         // builds (seen on macOS 14 and 15) call the handler without checking it,
@@ -2259,7 +3448,32 @@ final class Tab: ObservableObject, Identifiable {
         web.setMicrophoneCaptureState(.none) {}
         web.navigationDelegate = nil
         web.uiDelegate = nil
+        SecureInput.resign(web)
         web.removeFromSuperview()
+        SecureInput.scheduleRelease()
+        // WebKit closes a page only when its view is freed, and a view let
+        // go here can still be held a long while: by a call into the page
+        // still waiting for its answer (going to sleep asks the page three
+        // things, and each answer's closure holds the view), a picture being
+        // taken, anything else that kept it. A page that doesn't answer — one
+        // blocked or stuck — then never let go of its view, nor its view of
+        // its process: closed and slept tabs left page processes of hundreds
+        // of megabytes running for good (#1806). A view still there a moment
+        // on has its page closed by hand: its process, with no page left,
+        // ends (one too stuck to hear is ended by WebKit ten seconds later),
+        // and whatever still waits on the page hears it is gone and lets the
+        // view go. One freed by then went the usual way, untouched.
+        //
+        // A tab closed has nothing to wait for, and its page is closed now,
+        // as Safari closes a tab's. Left to whatever let go of the view
+        // last, that could be WebKit itself, in the middle of drawing: a
+        // page still loading has asked to hear of its next frame (the first
+        // frame's fade-in, a picture being taken), and WebKit holds the view
+        // until that frame comes in. Freed there, the page went from under
+        // the frame being drawn, and Search crashed in WebKit's display link
+        // (#1863: ⌘W over tabs still loading). Closed here, the page stops
+        // drawing first, and the view goes later with nothing left to draw.
+        if closing { Web.close(web) } else { Web.close(web, ifHeldFor: Web.heldGrace) }
     }
 }
 
@@ -2449,7 +3663,31 @@ final class MiddleRelay: NSObject, WKScriptMessageHandler {
 
 /// A web view that reads the two-finger swipe for itself.
 final class PageView: WKWebView {
+    let storedController: WKUserContentController
+
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        storedController = configuration.userContentController
+        Store.network()
+        super.init(frame: frame, configuration: configuration)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
     var draftFrames: [WKFrameInfo] = []
+
+    /// The page's document is in, WebKit's DOMContentLoaded: from here on
+    /// the page is there to read, and what it still loads is its images,
+    /// scripts and trackers. The loading line ends here, rather than waiting
+    /// on them a third of the way along (LoadingLine). Set by the navigation
+    /// delegate; watched, so `dynamic`.
+    @objc dynamic var documentIn = false
+
+    /// In the room off every screen (PageRoom), and seen there.
+    private var inRoom = false
+
+    /// True while a video in this view is out in macOS's picture in picture
+    /// (or entering it), so StageView keeps the view in its window unseen.
+    var inPictureInPicture = false
 
     var onMenuClosed: (() -> Void)?
 
@@ -2508,6 +3746,23 @@ final class PageView: WKWebView {
     /// page in it itself; Search adding them again showed each one twice.
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
+        // Over a picture (ImageRelay, told just before this menu, for this
+        // menu only): one that is no link gets this app's picture menu; one
+        // that is keeps this one, its Copy Image and Download Image, which
+        // on some sites do nothing, done by this app's own (PictureMenu).
+        if let kept = picture, Date().timeIntervalSince(kept.at) < PictureMenu.fresh {
+            picture = nil
+            let replaced = PictureMenu.shape(menu, picture: kept.url, keep: kept.keep, items: { [weak self] in
+                self?.pictureItems?($0) ?? []
+            }, retarget: { [weak self] item in
+                guard let self else { return }
+                item.target = self
+                item.action = item.identifier?.rawValue == "WKMenuItemIdentifierCopyImage" ? #selector(copyImage(_:)) : #selector(downloadImage(_:))
+                item.representedObject = kept.url
+            })
+            if replaced { return }
+        }
+        picture = nil
         // WebKit's Open Link, first in the menu, does just what a click on
         // the link does, a new tab for a target=_blank link and a peek from
         // a pin included. In the top place it was what a hand used to
@@ -2588,20 +3843,37 @@ final class PageView: WKWebView {
             clean.representedObject = url
             menu.insertItem(clean, at: index + 1)
         }
-        // A picture that is also a link keeps this menu (ImageRelay), and
-        // with it WebKit's Copy Image and Download Image, which on some sites
-        // do nothing: this app's own do them instead, as its picture menu
-        // does. Told of the picture just before this menu, for this menu only.
-        if let image = keptImage {
-            keptImage = nil
-            for (id, action) in [("WKMenuItemIdentifierCopyImage", #selector(copyImage(_:))),
-                                 ("WKMenuItemIdentifierDownloadImage", #selector(downloadImage(_:)))] {
-                guard let item = menu.items.first(where: { $0.identifier?.rawValue == id }) else { continue }
-                item.target = self
-                item.action = action
-                item.representedObject = image
-            }
+        // Bookmark This Page (Settings › Bookmarks from the right-click
+        // menu): on the page itself, where Reload is, after Copy Clean Link
+        // if that is there. Not over a link or a picture, whose menus are
+        // theirs; a private page can be bookmarked from the Bookmarks menu
+        // too, so it is here as well.
+        if Shared.prefs.bookmarksFromMenu, onBookmark != nil,
+           let reload = menu.items.firstIndex(where: { $0.identifier?.rawValue == "WKMenuItemIdentifierReload" }) {
+            var at = reload + 1
+            if at < menu.items.count, menu.items[at].identifier?.rawValue == "SearchCopyCleanLink" { at += 1 }
+            let title = bookmarked?() == true
+                ? Language.shared.text("context.edit_bookmark", fallback: "Edit Bookmark\u{2026}")
+                : Language.shared.text("context.bookmark_this_page", fallback: "Bookmark This Page")
+            let item = NSMenuItem(title: title, action: #selector(bookmarkPage(_:)), keyEquivalent: "")
+            item.identifier = NSUserInterfaceItemIdentifier("SearchBookmarkPage")
+            item.target = self
+            menu.insertItem(item, at: at)
         }
+        // Go to example.com (GoToSelection.swift): above Search with, when
+        // the words selected where the right-click was are an address, or
+        // have one in them. Told by the page just before this menu.
+        if Shared.prefs.goToSelection, onGoTo != nil,
+           let kept = selected, Date().timeIntervalSince(kept.at) < SelectedAddress.fresh,
+           let target = SelectedAddress.url(in: kept.text),
+           let search = menu.items.firstIndex(where: { $0.identifier?.rawValue == "WKMenuItemIdentifierSearchWeb" }) {
+            let item = NSMenuItem(title: SelectedAddress.localizedTitle(for: target), action: #selector(goToSelection(_:)), keyEquivalent: "")
+            item.identifier = NSUserInterfaceItemIdentifier("SearchGoToSelection")
+            item.target = self
+            item.representedObject = target
+            menu.insertItem(item, at: search)
+        }
+        selected = nil
         // The bench's linkmenu: the item it names is chosen as the menu
         // comes up, the way a hand would choose it, and the menu goes.
         if Store.testing, let title = PageView.picking {
@@ -2638,6 +3910,7 @@ final class PageView: WKWebView {
         // View menu. Handed on, and then the coat, if one was asked for.
         if let item = menu.items.first(where: { $0.identifier?.rawValue == "WKMenuItemIdentifierInspectElement" }) {
             inspectItem = (item.target, item.action)
+            inspectPoint = convert(event.locationInWindow, from: nil)
             item.target = self
             item.action = #selector(inspectFromPage(_:))
         }
@@ -2668,6 +3941,19 @@ final class PageView: WKWebView {
     var searchName: (() -> String?)?
     var onSearch: ((String) -> Void)?
     private var selection: String?
+    /// Go to a selected address: the selection the page told of as the
+    /// right-click came (SelectionRelay), and when.
+    var onGoTo: ((URL) -> Void)?
+    private var selected: (text: String, at: Date)?
+    func keepSelection(_ text: String) { selected = (text, Date()) }
+    @objc private func goToSelection(_ item: NSMenuItem) {
+        if let url = item.representedObject as? URL { onGoTo?(url) }
+    }
+    /// Bookmark This Page, or Edit Bookmark… once it is kept: with
+    /// Settings › Bookmarks from the right-click menu on.
+    var bookmarked: (() -> Bool)?
+    var onBookmark: (() -> Void)?
+    @objc private func bookmarkPage(_ item: NSMenuItem) { onBookmark?() }
 
     /// The words selected where the right-click was, read when the menu
     /// opens. The selection of a text field is its own, not the page's, so a
@@ -2696,8 +3982,13 @@ final class PageView: WKWebView {
 
     /// WebKit's Inspect Element, handed on so the inspector's coat follows.
     private var inspectItem: (target: AnyObject?, action: Selector?) = (nil, nil)
+    /// Where the menu was opened, for a developer tools package that
+    /// inspects (DevToolsPackages.inspect).
+    private var inspectPoint: NSPoint?
 
     @objc private func inspectFromPage(_ item: NSMenuItem) {
+        if let point = inspectPoint, let browser, DevToolsPackages.inspect(at: point, in: self, browser: browser) { return }
+        DevToolsPackages.yieldInspector(self)
         guard let action = inspectItem.action else { return }
         NSApp.sendAction(action, to: inspectItem.target, from: item)
         browser?.dressInspector(of: self)
@@ -2737,9 +4028,17 @@ final class PageView: WKWebView {
         CleanLink.copy(url)
     }
 
-    /// The picture under the right-click, when this menu is WebKit's over
-    /// one (see ImageRelay), or nil.
-    var keptImage: URL?
+    /// The picture under the right-click, told as WebKit's menu over it
+    /// comes up (see ImageRelay): its address, or nil for none this app can
+    /// act on, whether the menu stays WebKit's, and when.
+    private(set) var picture: (url: URL?, keep: Bool, at: Date)?
+
+    func keepPicture(_ url: URL?, keep: Bool) {
+        picture = url == nil && !keep ? nil : (url, keep, Date())
+    }
+
+    /// The picture menu's items for a picture (Browser.pictureItems).
+    var pictureItems: ((URL) -> [NSMenuItem])?
     /// Copy Image (true) or Download Image (false), this app's own.
     var onImage: ((URL, Bool) -> Void)?
 
@@ -2796,6 +4095,9 @@ final class PageView: WKWebView {
 
     /// Told where a sideways swipe has got to, and nil when there is none.
     var onPull: ((Pull?) -> Void)?
+    /// ⌘ held during a sideways swipe: opens the previous/next (or picked)
+    /// history URL in a new tab instead of navigating this page (#1924).
+    var onOpenStep: ((URL, Bool) -> Void)?
     /// What a swipe back means with nothing to go back to, where it means
     /// anything: a small window's first page was, a step back, no window at
     /// all (see Little.swift). Nil everywhere else, where back there does
@@ -2825,10 +4127,40 @@ final class PageView: WKWebView {
         // still on its way, what was typed next went into the page's search
         // box instead (idea 495). The page says no and the field has them
         // back, where they were; a click on the page still takes them.
-        if !Self.clicked, let browser, browser.editing, let window, AddressField.keepsKeys(for: browser, in: window) { return false }
+        if !Self.clicked, let browser, browser.fieldShowing, let window, AddressField.keepsKeys(for: browser, in: window) { return false }
         let took = super.becomeFirstResponder()
         if took { onKeys?() }
         return took
+    }
+
+    override func resignFirstResponder() -> Bool {
+        // The page keeps its selection when the keys go elsewhere in the
+        // window, as a page in a window that isn't in front keeps it in
+        // Safari (idea 1176). WebKit's default clears it, and when the keys
+        // come back it puts the caret at the very start of the box being
+        // written in: a Google Doc beside another page jumped up, or to its
+        // top, when clicked again after copying from the other one, and a
+        // caret left for the address field came back at the start. WebKit
+        // forgets the setting on a new page, so it is said each time.
+        if let keep = Self.keepSelection, let page = Self.pageRef(of: self) { keep(page, true) }
+        return super.resignFirstResponder()
+    }
+
+    private typealias PageRef = @convention(c) (AnyObject, Selector) -> UnsafeRawPointer?
+
+    /// WKPageSetMaintainsInactiveSelection, WebKit's C call for it; nil if
+    /// it's gone, and pages clear their selection as before.
+    private static let keepSelection: (@convention(c) (UnsafeRawPointer, Bool) -> Void)? = {
+        let webkit = dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_NOW)
+        return dlsym(webkit, "WKPageSetMaintainsInactiveSelection").map { unsafeBitCast($0, to: (@convention(c) (UnsafeRawPointer, Bool) -> Void).self) }
+    }()
+
+    private static let pageRefSelector = NSSelectorFromString("_pageRefForTransitionToWKWebView")
+
+    private static func pageRef(of web: WKWebView) -> UnsafeRawPointer? {
+        let selector = pageRefSelector
+        guard web.responds(to: selector), let method = class_getMethodImplementation(type(of: web), selector) else { return nil }
+        return unsafeBitCast(method, to: PageRef.self)(web, selector)
     }
 
     /// The keys handed to a page as a click on it would leave them: the
@@ -2848,7 +4180,7 @@ final class PageView: WKWebView {
         // A press that reaches the page under a peek is a press beside the
         // panel, which puts the peek away (see Peek.swift); under the column
         // it is nobody's.
-        if underCover(event) {
+        if underCover(event, press: true) {
             if let browser, browser.peekInFront, browser.peekTab?.built !== self { browser.closePeek() }
             return
         }
@@ -2900,22 +4232,35 @@ final class PageView: WKWebView {
     /// hears nothing more of it until it is back.
     private(set) var covered = false
 
-    /// The browser of the window the page is in.
+    private weak var cachedBrowser: Browser?
+
     private var browser: Browser? {
         guard let window else { return nil }
-        return Browsers.all.first { $0.window === window }
+        if let cachedBrowser, cachedBrowser.window === window { return cachedBrowser }
+        let found = Browsers.all.first { $0.window === window }
+        cachedBrowser = found
+        return found
     }
 
-    /// Whether the event is under cover, and if so, the page told so.
-    private func underCover(_ event: NSEvent) -> Bool {
+    /// Whether the event is under cover, and if so, the page told so. A
+    /// `press` is under cover only where something lies on the page: the
+    /// column's edge while it is away, and the column sliding back in,
+    /// hold back the pointer's moves alone (Browser.covers).
+    private func underCover(_ event: NSEvent, press: Bool = false) -> Bool {
         guard let window, event.window == nil || event.window === window,
-              browser?.covers(self, at: event.locationInWindow) == true
+              let cover = browser?.cover(self, at: event.locationInWindow, press: press)
         else {
             covered = false
             return false
         }
         guard !covered else { return true }
         covered = true
+        // Under the column the page keeps the pointer where it last heard
+        // it, as Arc's does (Browser.Cover.column, idea 1703).
+        guard PageView.toldGone(by: cover) else {
+            NSCursor.arrow.set()
+            return true
+        }
         // WebKit reads a pointer leaving as one more move, where it left:
         // told it left from far outside the page, nothing in the page is
         // under it any more, and the pointer goes back to an arrow.
@@ -2929,6 +4274,12 @@ final class PageView: WKWebView {
         NSCursor.arrow.set()
         return true
     }
+
+    /// Whether the page is told the pointer has gone as `cover` comes over
+    /// it: under a peek, a field or a panel, so nothing stays lit up; not
+    /// under the column, so a hover menu the pointer was on as it went for
+    /// the edge (Gmail's rail) opens under it, as in Arc (idea 1703).
+    static func toldGone(by cover: Browser.Cover) -> Bool { cover == .over }
 
     /// Whether a move, an entry or a cursor update for the page is to go
     /// through: not under cover (see PointerGate).
@@ -2945,9 +4296,53 @@ final class PageView: WKWebView {
         gateTrackingAreas()
     }
 
+    /// `load` now, or in its turn while the page is out of sight (LoadTurns).
+    func inTurn(_ load: @escaping LoadTurns.Load) { LoadTurns.shared.start(self, load) }
+
+    /// WebKit draws the page in a view of its own, sized with this one, and
+    /// AppKit rounds a view it sizes to the screen's pixels as it is seen at
+    /// that moment. A peek is sized as it grows in, seen at 98%, so that view
+    /// stayed a fraction of a pixel off once the peek was full size, and the
+    /// page's text was soft until the window next changed size. Sized while
+    /// seen scaled, a view meant to fill this one, off by no more than that
+    /// rounding, is given this one's bounds, as at full size. Seen at its
+    /// own size, AppKit's rounding is kept: it puts a side of a split half a
+    /// point wide on whole pixels.
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        for view in subviews where view.autoresizingMask.contains([.width, .height]) && view.frame != bounds {
+            let off = [view.frame.minX - bounds.minX, view.frame.minY - bounds.minY,
+                       view.frame.maxX - bounds.maxX, view.frame.maxY - bounds.maxY]
+            if off.allSatisfy({ abs($0) < 1.5 }), seenScaled { view.frame = bounds }
+        }
+    }
+
+    /// Seen at another size than its own, as in a peek growing into place.
+    private var seenScaled: Bool {
+        let seen = convert(bounds, to: nil).size
+        return abs(seen.width - bounds.width) > 0.01 || abs(seen.height - bounds.height) > 0.01
+    }
+
     override func viewDidMoveToWindow() {
+        cachedBrowser = nil
         super.viewDidMoveToWindow()
         gateTrackingAreas()
+        // In the room off every screen (PageRoom), an agent's or a script's
+        // page counts as seen: WebKit took that window for covered, so the
+        // page said `hidden`, stopped its animation frames and left a UI
+        // that fades in invisible to read and outline (#1910). Out of it,
+        // as any page again.
+        let roomed = window != nil && window === PageRoom.shared.window
+        if roomed != inRoom {
+            inRoom = roomed
+            PageRoom.seen(self, always: roomed)
+        }
+        // In sight now: a load waiting its turn starts (LoadTurns), and so
+        // does a try at a site that couldn't be found (DNSRetry).
+        if LoadTurns.inSight(self) {
+            LoadTurns.shared.shown(self)
+            DNSRetry.shown(self)
+        }
         guard window != nil, onWindow != nil else { return }
         // Not in this very step: the stage puts the view in its window and
         // only then gives it its size, and a page asked to load before that
@@ -3009,7 +4404,7 @@ final class PageView: WKWebView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        if underCover(event) { return }
+        if underCover(event, press: true) { return }
         super.rightMouseDown(with: event)
     }
 
@@ -3019,7 +4414,7 @@ final class PageView: WKWebView {
     /// drivers settled on regardless, so it's what a mouse's own firmware
     /// is tuned to send.
     override func otherMouseDown(with event: NSEvent) {
-        if underCover(event) { return }
+        if underCover(event, press: true) { return }
         switch event.buttonNumber {
         case 3 where canGoBack: goBack()
         case 4 where canGoForward: goForward()
@@ -3082,7 +4477,7 @@ final class PageView: WKWebView {
     /// in once WebKit says there is something on it worth seeing.
     var unpainted: Bool { firstFrame != .shown }
 
-    private enum FirstFrame { case shown, held, presenting }
+    private enum FirstFrame { case shown, held, looking, presenting }
     private var firstFrame = FirstFrame.shown
 
     /// WebKit says when the first frame is only through names outside the
@@ -3097,13 +4492,36 @@ final class PageView: WKWebView {
         alphaValue = 0
     }
 
+    /// The first frame, shown once `look` has had it: dark pages (Dusk.swift)
+    /// look at a page on a site not measured yet before it comes in, so a
+    /// light one comes in already dark rather than white and then turned.
+    /// Never more than a moment: a page isn't kept from you for a measure.
+    /// A view not held still has `look` run, for what it does besides.
+    func showFirstFrame(after look: (@escaping () -> Void) -> Void) {
+        guard firstFrame == .held else { return look {} }
+        firstFrame = .looking
+        var done = false
+        let show = { [weak self] in
+            guard !done, let self, self.firstFrame == .looking else { return }
+            done = true
+            self.present()
+        }
+        look(show)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: show)
+    }
+
     /// In, quickly: the page is there, and the fade only covers the frame
     /// between WebKit laying it out and putting it on screen.
     ///
     /// It waits until that frame has reached the window. WebKit reports it a
     /// few frames earlier, and fading in then showed the view's blank white.
+    /// A view still being looked at (above) waits for that instead.
     func showFirstFrame() {
         guard firstFrame == .held else { return }
+        present()
+    }
+
+    private func present() {
         firstFrame = .presenting
         afterNextPresentation { [weak self] in
             guard let self else { return }
@@ -3172,8 +4590,13 @@ final class PageView: WKWebView {
     /// taking it back is a shorter move than making it (#1389).
     private var peak: CGFloat = 0
     private var armedNow = false
+    /// The page was told to listen to the wheel for this gesture (armSwipe).
+    private var listening = false
     private var showing = false
     private var going = false
+    /// ⌘ held during an active two-finger swipe: releasing opens the destination
+    /// page in a new tab instead of replacing this one (#1924).
+    private var swipeNewTab = false
     /// This gesture went back or forward. The glide that follows the fingers
     /// lifting arrives after the page has gone, and WebKit hands it to the
     /// page coming back: it pulled that page sideways past its edge, where it
@@ -3194,6 +4617,10 @@ final class PageView: WKWebView {
     /// Settings › General › Hold a swipe to pick from history. Off unless
     /// asked for; off, a held swipe is a swipe like any other.
     static var holdsHistory = false
+    /// Settings › Mouse and key habits › Trackpad taps on back and forward
+    /// swipes. On unless turned off; off, a swipe arms, steps back and walks
+    /// the list without a tap from the trackpad.
+    static var swipeTaps = true
     /// How long armed before the list, and how far up or down a step is.
     private static let hold: TimeInterval = 0.45
     private static let step: CGFloat = 22
@@ -3342,7 +4769,9 @@ final class PageView: WKWebView {
             afterScroll = scrolledDown.map { Date().timeIntervalSince($0) < PageView.scrollingOn } ?? false
             peak = 0
             armedNow = false
+            listening = false
             showing = false
+            swipeNewTab = event.modifierFlags.contains(.command)
             holding?.cancel()
             holding = nil
             stops = nil
@@ -3358,6 +4787,16 @@ final class PageView: WKWebView {
         case .changed:
             guard !spent else { return }
             if axis == nil {
+                // The page listens from the first move that leans sideways,
+                // before the gesture has said which way it means to go, so a
+                // box or a grid that takes the start of a sideways gesture is
+                // heard taking it (#1219); never for one that starts up or
+                // down, the scrolling it would cost (armSwipe).
+                if !listening, abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),
+                   canGoBack || canGoForward || leave != nil {
+                    listening = true
+                    armSwipe(keep: 2)
+                }
                 // A few points in, the gesture has shown which way it means
                 // to go. Only a clearly sideways one is read further.
                 gatheredX += abs(event.scrollingDeltaX)
@@ -3379,15 +4818,21 @@ final class PageView: WKWebView {
                     return
                 }
                 asked = Date()
+                if !listening { listening = true; armSwipe(keep: 2) }
                 tell()
                 return
             }
             sideways += event.scrollingDeltaX
+            swipeNewTab = event.modifierFlags.contains(.command)
             if stops != nil { climb(event) }
             tell()
         case .ended:
-            release()
+            listening = false
+            swipeNewTab = event.modifierFlags.contains(.command)
+            release(modifiers: event.modifierFlags)
         case .cancelled:
+            listening = false
+            swipeNewTab = false
             spent = true
             settle(nil)
         default:
@@ -3455,7 +4900,7 @@ final class PageView: WKWebView {
                 DispatchQueue.main.asyncAfter(deadline: .now() + PageView.hold, execute: hold)
             }
         }
-        if armed != armedNow, stops == nil {
+        if armed != armedNow, stops == nil, PageView.swipeTaps {
             // Two different taps: one for reaching it, a lighter one for
             // stepping back from it, so you know without looking that
             // letting go now is safe.
@@ -3464,7 +4909,16 @@ final class PageView: WKWebView {
             )
         }
         armedNow = armed
-        settle(Pull(back: back, travel: travel, armed: armed, going: false, stops: stops, picked: picked, leaves: leaves))
+        settle(Pull(back: back, travel: travel, armed: armed, going: false, stops: stops, picked: picked, leaves: leaves, newTab: swipeNewTab && !leaves))
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        guard showing, !going else { return }
+        let held = event.modifierFlags.contains(.command)
+        guard held != swipeNewTab else { return }
+        swipeNewTab = held
+        tell()
     }
 
     /// Held long enough: the pages that way, nearest to the fingers — at the
@@ -3478,7 +4932,7 @@ final class PageView: WKWebView {
         stops = list.map { Stop(title: $0.title ?? "", url: $0.url) }
         picked = back ? list.count - 1 : 0
         climbed = 0
-        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        if PageView.swipeTaps { NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now) }
         tell()
     }
 
@@ -3504,10 +4958,10 @@ final class PageView: WKWebView {
         }
         // At either end, the fingers going on further count for nothing.
         climbed = max(-PageView.step, min(PageView.step, climbed))
-        if moved { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
+        if moved, PageView.swipeTaps { NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now) }
     }
 
-    private func release() {
+    private func release(modifiers: NSEvent.ModifierFlags) {
         defer { spent = true }
         // Let go before the list came: it doesn't come now.
         holding?.cancel()
@@ -3536,18 +4990,38 @@ final class PageView: WKWebView {
                 settle(nil)
                 return
             }
-            go()
+            go(modifiers: modifiers)
         }
     }
 
-    private func go() {
+    /// Resolves the URL the current swipe gesture would open, if any.
+    func swipeTargetURL(back overrideBack: Bool? = nil) -> URL? {
+        if stops != nil, items.indices.contains(picked) { return items[picked].url }
+        let goingBack = overrideBack ?? back
+        return goingBack ? backForwardList.backItem?.url : backForwardList.forwardItem?.url
+    }
+
+    /// Commits a swipe step in the given direction with `modifiers`: ⌘ opens
+    /// the destination page in a new tab (in front with ⇧⌘), leaving this tab
+    /// untouched (#1924). Returns true when handled as a new-tab open.
+    @discardableResult
+    func commitSwipeInNewTab(back overrideBack: Bool? = nil, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard modifiers.contains(.command), let url = swipeTargetURL(back: overrideBack) else { return false }
+        onOpenStep?(url, modifiers.contains(.shift))
+        return true
+    }
+
+    private func go(modifiers: NSEvent.ModifierFlags) {
+        let inNewTab = modifiers.contains(.command)
         going = true
-        settle(Pull(back: back, travel: travel, armed: true, going: true, stops: stops, picked: picked, leaves: leaves))
-        if stops != nil, items.indices.contains(picked) {
+        settle(Pull(back: back, travel: travel, armed: true, going: true, stops: stops, picked: picked, leaves: leaves, newTab: inNewTab && !leaves))
+        if commitSwipeInNewTab(modifiers: modifiers) {
+            // Opened in a new tab; keep this tab where it is.
+        } else if stops != nil, items.indices.contains(picked) {
             let item = items[picked]
             afterTheBounce { [weak self] in self?.go(to: item) }
         } else if leaves {
-            leaveSoon()
+            if !inNewTab { leaveSoon() }
         } else if back {
             afterTheBounce { [weak self] in self?.goBack() }
         } else {
@@ -3558,7 +5032,37 @@ final class PageView: WKWebView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
             guard let self, pulls == mine else { return }
             going = false
+            swipeNewTab = false
             settle(nil)
+        }
+    }
+
+    /// The page's every frame told to listen to the wheel for `keep`
+    /// seconds, or to stop now (Swipe.watch): only a gesture that may be a
+    /// swipe needs the page's word, and a page listening to the wheel all
+    /// the time costs every scroll.
+    private func armSwipe(keep: Double) {
+        let arm = "window.__officeSwipeArm && window.__officeSwipeArm(\(Int(keep * 1000))); true"
+        // The main frame at once; the others once WebKit has said which
+        // they are.
+        evaluateJavaScript(arm, in: nil, in: Web.world) { _ in }
+        let pick = NSSelectorFromString("_frames:")
+        guard responds(to: pick) else { return }
+        typealias Frames = @convention(c) (AnyObject, Selector, @escaping @convention(block) (AnyObject?) -> Void) -> Void
+        let frames = unsafeBitCast(method(for: pick), to: Frames.self)
+        frames(self, pick) { [weak self] root in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                var nodes: [AnyObject] = root.map { [$0] } ?? []
+                var seen = 0
+                while let node = nodes.popLast(), seen < 200 {
+                    seen += 1
+                    if let info = node.value(forKey: "info") as? WKFrameInfo, !info.isMainFrame {
+                        self.evaluateJavaScript(arm, in: info, in: Web.world) { _ in }
+                    }
+                    nodes += (node.value(forKey: "childFrames") as? [AnyObject]) ?? []
+                }
+            }
         }
     }
 
@@ -3673,6 +5177,15 @@ final class PointerGate: NSResponder {
 final class ScrollRelay: NSObject, WKScriptMessageHandler {
     static let name = "officeScroll"
 
+    // Installed when the first page reports. Little windows and peeks
+    // have their own views, so follow the shared setting across all pages.
+    @MainActor private static let readingChanges = Shared.prefs.$showsReading
+        .removeDuplicates()
+        .dropFirst()
+        .sink { on in
+            for page in Web.pages.allObjects { page.evaluateInSearch(setReading(on)) }
+        }
+
     weak var tab: Tab?
 
     func userContentController(
@@ -3684,31 +5197,85 @@ final class ScrollRelay: NSObject, WKScriptMessageHandler {
             MainActor.assumeIsolated { tab?.built?.answer(free: side == "free") }
             return
         }
-        guard let y = body["y"] as? Double,
-              let ceiling = body["max"] as? Double
-        else { return }
-        let screens = body["screens"] as? Double
-        MainActor.assumeIsolated { tab?.scrolled(to: y, of: ceiling, screens: screens) }
+        MainActor.assumeIsolated {
+            _ = ScrollRelay.readingChanges
+            let reading = Shared.prefs.showsReading
+            let screens = body["screens"] as? Double
+            if reading, let y = body["y"] as? Double, let ceiling = body["max"] as? Double {
+                tab?.scrolled(to: y, of: ceiling, screens: screens)
+            } else if let screens {
+                tab?.measured(screens: screens)
+            }
+            // A page restored from WebKit's back/forward cache can have missed
+            // a change to the setting while it was away.
+            if body["ready"] as? Bool == true, reading {
+                message.webView?.evaluateInSearch(ScrollRelay.setReading(true))
+            }
+        }
     }
 
-    /// Reports at most once a frame, and passively, so a page that scrolls
-    /// smoothly without us keeps scrolling smoothly with us.
+    private static func setReading(_ on: Bool) -> String {
+        "window.__officeScrollReading?.(\(on));"
+    }
+
+    /// Page height is useful to the switcher even with the reading fill off.
+    /// Only the fill needs a scroll listener. Its reports can force layout
+    /// and wake the app's main thread, so keep them at ten per second at
+    /// most and always report the last place once scrolling stops.
     static let script = """
     (function () {
-      var waiting = false;
-      function tell() {
-        var root = document.documentElement;
-        var y = window.scrollY || root.scrollTop || 0;
-        var ceiling = Math.max(1, (root.scrollHeight || 0) - window.innerHeight);
-        var screens = (root.scrollHeight || 0) / Math.max(1, window.innerHeight);
-        window.webkit.messageHandlers.\(name).postMessage({ y: y, max: ceiling, screens: screens });
+      var listening = false, timer = null, frame = null, last = 0, lastSize = -1;
+      var relay = window.webkit.messageHandlers.\(name);
+      function height() { return document.documentElement.scrollHeight || 0; }
+      function screens(height) { return height / Math.max(1, window.innerHeight); }
+      function measure(ready) {
+        var size = screens(height());
+        var rounded = Math.round(Math.max(1, size) * 10);
+        if (!ready && rounded === lastSize) return;
+        lastSize = rounded;
+        relay.postMessage({ screens: size, ready: ready });
       }
-      window.addEventListener('scroll', function () {
-        if (waiting) return;
-        waiting = true;
-        requestAnimationFrame(function () { waiting = false; tell(); });
-      }, { passive: true });
-      tell();
+      function tell() {
+        var tall = height();
+        var y = window.scrollY || document.documentElement.scrollTop || 0;
+        relay.postMessage({ y: y, max: Math.max(1, tall - window.innerHeight), screens: screens(tall) });
+      }
+      function onScroll() {
+        if (timer !== null || frame !== null) return;
+        var wait = Math.max(0, 100 - (Date.now() - last));
+        timer = setTimeout(function () {
+          timer = null;
+          frame = requestAnimationFrame(function () {
+            frame = null;
+            last = Date.now();
+            tell();
+          });
+        }, wait);
+      }
+      function setReading(on) {
+        if (on === listening) return;
+        listening = on;
+        if (on) {
+          window.addEventListener('scroll', onScroll, { passive: true });
+          last = Date.now();
+          tell();
+        } else {
+          window.removeEventListener('scroll', onScroll);
+          if (timer !== null) clearTimeout(timer);
+          if (frame !== null) cancelAnimationFrame(frame);
+          timer = frame = null;
+        }
+      }
+      window.__officeScrollReading = setReading;
+      window.addEventListener('resize', function () { measure(false); }, { passive: true });
+      // Lazy content can grow the page without a resize of the window.
+      var sizes = new ResizeObserver(function () { measure(false); });
+      sizes.observe(document.documentElement);
+      if (document.body) sizes.observe(document.body);
+      window.addEventListener('pageshow', function (event) {
+        if (event.persisted) { setReading(false); measure(true); }
+      });
+      measure(true);
     })();
     """
 }
@@ -3726,15 +5293,27 @@ extension WKWebView {
             // folder is the home folder, the disk or a volume, where the
             // file alone is what was opened.
             let folder = url.deletingLastPathComponent().standardizedFileURL
+            let page = WKWebView.spelledLike(folder, url)
             let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
             let tooWide = folder == home || ["/", "/Users", "/Volumes"].contains(folder.path)
                 || folder.deletingLastPathComponent().path == "/Volumes"
                 || WKWebView.sameItem(folder, home) || WKWebView.sameItem(folder, URL(fileURLWithPath: "/Users"))
                 || WKWebView.isVolume(folder)
-            loadFileURL(url, allowingReadAccessTo: tooWide ? url : WKWebView.readRoot(folder, home: home))
+            loadFileURL(page, allowingReadAccessTo: tooWide ? page : WKWebView.readRoot(folder, home: home))
         } else {
             load(URLRequest(url: url))
         }
+    }
+
+    /// The page asked for in the same spelling as the folder it may read.
+    /// Standardizing an existing path writes /private/tmp as /tmp (and
+    /// /private/var as /var), and WebKit compares the two as text: a page at
+    /// /private/tmp/… with read access to /tmp/… loaded nothing at all.
+    /// The query and fragment stay as they were.
+    static func spelledLike(_ folder: URL, _ page: URL) -> URL {
+        guard var parts = URLComponents(url: page, resolvingAgainstBaseURL: false) else { return page }
+        parts.path = folder.appendingPathComponent(page.lastPathComponent).path
+        return parts.url ?? page
     }
 
     /// A static site's pages in a folder of their own reach for their
@@ -3851,11 +5430,64 @@ enum PageEnd: Int {
     }
 }
 
-/// The scripts `Tab.arm` puts in a page, made once for each source and kept:
-/// a page's next document usually gets exactly the ones its last one did,
-/// and the same objects are what let `arm` see that and leave them be. Kept
-/// by the line that asks for them, with the source alongside: hashing every
-/// source to look it up cost as much as making the scripts again.
+@MainActor
+enum SettingsEpoch {
+    nonisolated private static let state = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private static let observer: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: UserDefaults.didChangeNotification,
+        object: nil,
+        queue: nil
+    ) { _ in
+        state.withLock { $0 &+= 1 }
+    }
+
+    static var current: UInt64 {
+        _ = observer
+        return state.withLock { $0 }
+    }
+}
+
+@MainActor
+private enum StaticArmScripts {
+    static let popupGesture = WKUserScript(source: PopupGestureRelay.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let scrollRelay = WKUserScript(source: ScrollRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+    static let keptScroll = WKUserScript(source: KeptScroll.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let veilingPicker = WKUserScript(source: Veiling.picker, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let pageDrafts = WKUserScript(source: PageDrafts.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let frameZoom = WKUserScript(source: FrameZoom.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let compositionReturn = WKUserScript(source: CompositionReturn.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let formRelay = WKUserScript(source: FormRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Web.world)
+    static let formContactsOn = WKUserScript(source: FormRelay.contactsOn, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let cardCardsOn = WKUserScript(source: CardRelay.cardsOn, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let cardFrameScript = WKUserScript(source: CardRelay.frameScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Web.world)
+    static let iconRelay = WKUserScript(source: IconRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+    static let autoScroll = WKUserScript(source: AutoScroll.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+    static let videoKeys = WKUserScript(source: VideoKeys.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let swipeWatch = WKUserScript(source: Swipe.watch, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let imageKeepMenu = WKUserScript(source: ImageRelay.keepMenu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let imageWatch = WKUserScript(source: ImageRelay.watch, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let selectionWatch = WKUserScript(source: SelectionRelay.watch, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let mediaKeysWatch = WKUserScript(source: MediaKeys.watch, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let isolateWatch = WKUserScript(source: Isolate.watch, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let storeRelay = WKUserScript(source: StoreRelay.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+    static let hoveredLink = WKUserScript(source: HoveredLink.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .defaultClient)
+    static let middleWatch = WKUserScript(source: MiddleRelay.watch, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let liveRate = WKUserScript(source: LiveRate.script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    static let passkeyKeysOnly = WKUserScript(source: PasskeyRelay.keysOnly, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    static let withoutPasskeys = WKUserScript(source: FormRelay.withoutPasskeys, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    static let passkeyPage = WKUserScript(source: PasskeyRelay.page, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+    static let passkeyBridge = WKUserScript(source: PasskeyRelay.bridge, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: Web.world)
+    static let translatorAnnounce = WKUserScript(source: PageTranslator.announce, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Web.world)
+    static let imageBackdrop = WKUserScript(source: ImageBackdrop.script, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: Web.world)
+    static let dataPages = WKUserScript(source: DataPages.script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: Web.world)
+}
+
+@available(macOS 15.4, *)
+@MainActor
+private enum StaticArmScripts154 {
+    static let unmask = WKUserScript(source: ExtensionPageScript.unmaskSource, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+}
+
 @MainActor
 enum Armed {
     private struct Place: Hashable {
@@ -3865,15 +5497,30 @@ enum Armed {
         let mainFrameOnly: Bool
         let world: ObjectIdentifier
     }
-    private static var made: [Place: (source: String, script: WKUserScript)] = [:]
+
+    private struct Cache {
+        var bySource: [String: WKUserScript] = [:]
+        var order: [String] = []
+
+        mutating func getOrMake(_ source: String, _ time: WKUserScriptInjectionTime, mainFrameOnly: Bool, in world: WKContentWorld) -> WKUserScript {
+            if let existing = bySource[source] { return existing }
+            let script = WKUserScript(source: source, injectionTime: time, forMainFrameOnly: mainFrameOnly, in: world)
+            if order.count >= 64 {
+                let evicted = order.removeFirst()
+                bySource.removeValue(forKey: evicted)
+            }
+            bySource[source] = script
+            order.append(source)
+            return script
+        }
+    }
+
+    private static var made: [Place: Cache] = [:]
 
     static func script(_ source: String, _ time: WKUserScriptInjectionTime, mainFrameOnly: Bool, in world: WKContentWorld,
                        file: StaticString = #fileID, line: UInt = #line) -> WKUserScript {
         let place = Place(file: UInt(bitPattern: file.utf8Start), line: line, start: time == .atDocumentStart,
                           mainFrameOnly: mainFrameOnly, world: ObjectIdentifier(world))
-        if let kept = made[place], kept.source == source { return kept.script }
-        let script = WKUserScript(source: source, injectionTime: time, forMainFrameOnly: mainFrameOnly, in: world)
-        made[place] = (source, script)
-        return script
+        return made[place, default: Cache()].getOrMake(source, time, mainFrameOnly: mainFrameOnly, in: world)
     }
 }

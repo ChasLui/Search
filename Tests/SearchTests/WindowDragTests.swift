@@ -9,7 +9,7 @@ final class WindowDragTests: XCTestCase {
     private var activationPolicy: NSApplication.ActivationPolicy?
 
     override class func setUp() {
-        setenv("SEARCH_PROBE", "window-drag-\(getpid())", 1)
+        TestWorld.enter()
         super.setUp()
     }
 

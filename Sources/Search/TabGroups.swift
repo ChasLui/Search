@@ -83,16 +83,42 @@ extension GroupDropFrames {
 }
 
 /// A quiet name above the tabs it contains, in either layout.
-struct GroupHeading: View {
+struct GroupHeading: View, Equatable {
     @Environment(\.greys) private var greys
     @Environment(\.tabShortcutNumbers) private var shortcutNumbers
-    @ObservedObject var browser: Browser
+    let browser: Browser
     let group: TabGroup
     var horizontal = false
     var dragSpace: String? = nil
     /// In the column of icons (SideIcons.swift): the name's first letter in
     /// a short heading, the name itself in its tooltip.
     var compact = false
+    private let editingGroup: Bool
+    private let highContrast: Bool
+    private let showsShortcuts: Bool
+    private let pinFolderPeek: Bool
+    private let sideRight: Bool
+
+    init(browser: Browser, group: TabGroup, horizontal: Bool = false, dragSpace: String? = nil, compact: Bool = false) {
+        self.browser = browser
+        self.group = group
+        self.horizontal = horizontal
+        self.dragSpace = dragSpace
+        self.compact = compact
+        self.editingGroup = browser.editingGroupID == group.id
+        self.highContrast = browser.prefs.highContrastText
+        self.showsShortcuts = browser.prefs.showsTabShortcuts
+        self.pinFolderPeek = browser.prefs.pinFolderPeek
+        self.sideRight = browser.prefs.sidePosition == .right
+    }
+
+    static func == (a: GroupHeading, b: GroupHeading) -> Bool {
+        a.browser === b.browser && a.group == b.group && a.horizontal == b.horizontal
+            && a.dragSpace == b.dragSpace && a.compact == b.compact
+            && a.editingGroup == b.editingGroup && a.highContrast == b.highContrast
+            && a.showsShortcuts == b.showsShortcuts && a.pinFolderPeek == b.pinFolderPeek
+            && a.sideRight == b.sideRight
+    }
 
     @State private var draft = ""
     @State private var hovering = false
@@ -102,12 +128,17 @@ struct GroupHeading: View {
     /// in the column, or a second field takes the keys (see SideRow's editing).
     @Environment(\.inSpaceMap) private var inMap
 
-    private var editing: Bool { !inMap && browser.editingGroupID == group.id }
+    private var editing: Bool { !inMap && editingGroup }
+
+    /// A look inside, folded, when it is asked for (FolderPeek.swift); not in the map.
+    private var measured: Bool { !inMap && pinFolderPeek }
+    private var peeks: Bool { measured && !FolderPeek.listed(group.id, in: browser).isEmpty }
+    @State private var spot = FolderPeek.Spot()
 
     /// Soft grey by default; full ink with Settings › Appearance › Tabs ›
     /// High contrast text, as a tab's title is.
     private func titleColour(hovering: Bool) -> Color {
-        if browser.prefs.highContrastText { return Palette.ink }
+        if highContrast { return Palette.ink }
         return hovering ? Palette.ink.opacity(0.7) : Palette.muted
     }
 
@@ -156,12 +187,17 @@ struct GroupHeading: View {
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .onTapGesture { browser.toggleTabGroup(group.id) }
         .modifier(GroupHeadingShared(browser: browser, group: group, dragSpace: dragSpace, dropping: $dropping))
-        .onHover { hovering = $0 }
-        .help(group.collapsed ? Language.shared.format("group.folded", fallback: "%1$@ — folded", group.name) : group.name)
+        .onHover {
+            hovering = $0
+            if measured { FolderPeek.hover($0, folder: group.id, view: spot.view, in: browser) }
+        }
+        .background { if measured { FolderPeek.Holder(spot: spot) } }
+        .onDisappear { if measured { FolderPeek.gone(group.id, from: browser) } }
+        .help(peeks ? "" : group.collapsed ? Language.shared.format("group.folded", fallback: "%1$@ — folded", group.name) : group.name)
         .accessibilityLabel(group.name)
         // Rename Group: no room for the name here, so it is typed beside.
         .popover(isPresented: Binding(get: { editing }, set: { if !$0 { browser.editingGroupID = nil } }),
-                 hangingFrom: browser.prefs.sidePosition == .right ? .leading : .trailing) {
+                 hangingFrom: sideRight ? .leading : .trailing) {
             TextField(text: $draft, prompt: Text("ui.group_name", bundle: Language.resources)) { Text("ui.group_name", bundle: Language.resources) }
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5, weight: .medium))
@@ -197,7 +233,7 @@ struct GroupHeading: View {
             if !editing, group.collapsed {
                 if let number = shortcutNumbers[group.id] {
                     TabShortcutNumber(number: number)
-                } else if horizontal, browser.prefs.showsTabShortcuts {
+                } else if horizontal, showsShortcuts {
                     Color.clear.frame(width: 15, height: 15)
                 }
             }
@@ -219,7 +255,12 @@ struct GroupHeading: View {
         .onTapGesture { if !editing { browser.toggleTabGroup(group.id) } }
         .modifier(GroupHeadingShared(browser: browser, group: group, dragSpace: dragSpace, dropping: $dropping,
                                      horizontal: horizontal))
-        .onHover { hovering = $0 }
+        .onHover {
+            hovering = $0
+            if measured { FolderPeek.hover($0, folder: group.id, view: spot.view, in: browser) }
+        }
+        .background { if measured { FolderPeek.Holder(spot: spot) } }
+        .onDisappear { if measured { FolderPeek.gone(group.id, from: browser) } }
         .onChange(of: editing) { _, now in
             if now {
                 draft = group.name
@@ -243,7 +284,7 @@ struct GroupHeading: View {
 /// What both headings answer to: their place for a drop, a tab or a
 /// group let go on them, being picked up, and their menu.
 private struct GroupHeadingShared: ViewModifier {
-    @ObservedObject var browser: Browser
+    let browser: Browser
     let group: TabGroup
     let dragSpace: String?
     @Binding var dropping: Bool
@@ -375,9 +416,16 @@ struct GroupBand: View {
     /// (#1151), plainly isn't in it. A folded group, or one last in the row,
     /// is spaced as before.
     static func spaced(_ groups: [TabGroup], looseAfter: Bool) -> Set<UUID> {
-        Set(groups.enumerated().filter { index, group in
-            !group.collapsed && (looseAfter || index < groups.count - 1)
-        }.map(\.element.id))
+        guard !groups.isEmpty else { return [] }
+        var out = Set<UUID>()
+        out.reserveCapacity(groups.count)
+        let last = groups.count - 1
+        for (index, group) in groups.enumerated() {
+            if !group.collapsed && (looseAfter || index < last) {
+                out.insert(group.id)
+            }
+        }
+        return out
     }
 
     /// The air after a band: with the row's gap on either side, `space`

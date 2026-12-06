@@ -16,6 +16,12 @@ struct SettingsPanel: View {
     var asked: String? = nil
     /// Words already in Find a setting when it opens (previews).
     var found: String? = nil
+    /// The Settings tab this is drawn in: what Find a setting holds is kept
+    /// for it, as only the tab on screen is drawn and going to another tab
+    /// took the panel, and the words, away (#1655).
+    var tabID: UUID? = nil
+    /// What's New's release, for pictures; otherwise the last update's.
+    var news: WhatsNew.Release? = nil
     @Environment(\.asTab) private var asTab
 
     @ObservedObject private var updater = Updater.shared
@@ -25,26 +31,47 @@ struct SettingsPanel: View {
     @ObservedObject private var icloud = ICloudSync.shared
     /// The keys rows name, as Settings › Shortcuts has them now.
     @ObservedObject private var shortcuts = ShortcutStore.shared
+    @ObservedObject private var profiles = Profiles.shared
     @State private var isDefault = Links.isDefault
     /// Whether Search opens email links, and which app does now.
     @State private var mailDefault = Mail.isDefault
     @State private var mailHandler = Mail.handlerName
+    /// Whether macOS lets Search use its passkeys, kept here so the row that
+    /// asks goes away once it has been answered: macOS says nothing when it
+    /// changes.
+    @State private var passkeyAccess = Passkeys.access
     /// A site shortcut being written, kept out of Preferences until it's saved.
     @State private var draft: Keyword?
     @State private var page: Page = Page.named(Store.settings.string(forKey: "settings.page") ?? "") ?? .general
-    /// The chosen section's white, slid from one to the next as the tab
-    /// column slides its live tab's (Side.swift).
-    @Namespace private var chosen
+    /// The chosen section's white: one, slid from row to row as the tab
+    /// column slides its live tab's (Side.swift), and never taken away. Made
+    /// again under the row picked (matchedGeometryEffect), it was there at
+    /// once while the last one slid down to meet it, and two showed.
+    @State private var whiteAt: Page?
     /// What is typed in Find a setting.
     @State private var query = ""
     @FocusState private var finding: Bool
     /// A row gone to from a result, lit for a moment.
     @State private var lit: String?
+    /// The pages whose Advanced is open. Folded each time Settings opens.
+    @State private var advancedOpen: Set<Page> = []
+    /// The retired switches whose line says otherwise than what is built in
+    /// (Retired.earlier), as they were when Settings opened: a row stays
+    /// while its switch is flipped, and goes the next time.
+    @State private var earlier = Retired.earlier()
     /// What Set Up Like Arc changed, for Undo.
     @ObservedObject private var likeArc = LikeArc.shared
+    /// What's New's dot, until it's opened once after an update.
+    @State private var newsDot = WhatsNew.unopened()
+    /// What's New › Worth a look, read once as the section opens: a row
+    /// switched on there stays rather than vanishing under the hand.
+    @State private var worth: [String]?
 
     enum Page: String, CaseIterable, Identifiable {
         case general, appearance, themes, tabs, browsing, spaces, passwords, privacy, ai, extensions, keyboard, about
+        /// What the last update added or changed (WhatsNew.swift), at the
+        /// top of the rail. Last here so the find field's order holds.
+        case whatsNew
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -60,6 +87,7 @@ struct SettingsPanel: View {
             case .extensions: return "Extensions"
             case .keyboard: return "Keyboard & Mouse"
             case .about: return "About"
+            case .whatsNew: return "What's New"
             }
         }
         @MainActor var localizedTitle: String {
@@ -79,6 +107,7 @@ struct SettingsPanel: View {
             case .extensions: return "puzzlepiece.extension"
             case .keyboard: return "keyboard"
             case .about: return "info.circle"
+            case .whatsNew: return "sparkle"
             }
         }
         /// A section by its name in an address or in the settings file,
@@ -88,12 +117,13 @@ struct SettingsPanel: View {
             switch name.lowercased() {
             case "downloads": return .general
             case "shortcuts", "mouse": return .keyboard
+            case "whatsnew", "new": return .whatsNew
             default: return Page(rawValue: name.lowercased())
             }
         }
         /// The rail's three blocks: the browser, your data and tools, About.
         static var blocks: [[Page]] {
-            [[.general, .appearance, .themes, .tabs, .browsing, .spaces],
+            [[.whatsNew, .general, .appearance, .themes, .tabs, .browsing, .spaces],
              [.passwords, .privacy] + (AI.shipped ? [.ai] : []) + [.extensions, .keyboard],
              [.about]]
         }
@@ -115,7 +145,29 @@ struct SettingsPanel: View {
             if asTab { tabbed } else { card }
         }
         .onChange(of: browser.settingsFind) { _, _ in finding = true }
-        .onAppear { if let found { query = found } }
+        // Find a setting takes the keys as Settings opens, as System
+        // Settings' search does: type a setting's name at once (#1611).
+        // A turn later, once the tab has taken the window's keys.
+        .onAppear {
+            if let found { query = found } else if let tabID, let kept = browser.settingsQueries[tabID] { query = kept }
+            DispatchQueue.main.async { finding = true }
+        }
+        .onChange(of: query) { _, words in
+            if let tabID { browser.settingsQueries[tabID] = words.isEmpty ? nil : words }
+        }
+        .onAppear { if page == .whatsNew { sawNews() } }
+        .onChange(of: page) { _, page in if page == .whatsNew { sawNews() } }
+    }
+
+    private func sawNews() {
+        if worth == nil {
+            let ids = WhatsNew.worthALook(prefs)
+            worth = ids
+            WhatsNew.sawWorth(ids)
+        }
+        guard newsDot else { return }
+        WhatsNew.opened()
+        newsDot = false
     }
 
     /// In a tab of its own (see InternalPages.swift): the sections down the
@@ -162,7 +214,7 @@ struct SettingsPanel: View {
 
     // MARK: - the rail
 
-    private var hits: [SettingsItem] { SettingsIndex.find(query) }
+    private var hits: [SettingsItem] { SettingsIndex.drawnOnce(SettingsIndex.find(query), prefs) }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
     private var pages: some View {
@@ -182,58 +234,121 @@ struct SettingsPanel: View {
                         .padding(.horizontal, 10).padding(.vertical, 7)
                 }
                 ForEach(block) { item in
-                    PageRow(page: item, on: !searching && page == item,
-                            count: searching ? counts[item] ?? 0 : nil, chosen: chosen) {
+                    PageRow(page: item, on: !searching && (whiteAt ?? page) == item,
+                            under: !searching && (whiteAt ?? page) == item,
+                            count: searching ? counts[item] ?? 0 : nil,
+                            dot: item == .whatsNew && newsDot) {
                         query = ""
                         page = item
                     }
+                    .anchorPreference(key: RowSpots.self, value: .bounds) { [item: $0] }
                 }
             }
             Spacer(minLength: 0)
         }
-        .animation(slide, value: page)
+        .backgroundPreferenceValue(RowSpots.self) { spots in
+            GeometryReader { geo in
+                if let spot = spots[whiteAt ?? page] {
+                    let frame = geo[spot]
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Palette.ground)
+                        .shadow(color: .black.opacity(0.06), radius: 3, y: 1)
+                        .frame(width: frame.width, height: frame.height)
+                        .offset(x: frame.minX, y: frame.minY)
+                        // Searching, the counts say where to look: no white.
+                        .opacity(searching ? 0 : 1)
+                        .animation(Motion.quick, value: searching)
+                }
+            }
+        }
+        .onAppear { whiteAt = page }
+        // The white sets off, and on the same glide the words it leaves
+        // dim as the ones it goes to light.
+        .onChange(of: page) { _, page in withAnimation(slide) { whiteAt = page } }
         .padding(8)
         .frame(width: SettingsPanel.rail, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Palette.wash.opacity(0.45), in: Rectangle())
     }
 
-    /// The white's move: the tab column's glide, a touch longer and with a
-    /// little give at the end, so the eye follows it down the rail. None
-    /// with Reduce Motion, and a plain ease in Low Power Mode, as glide.
-    private var slide: Animation? {
-        Motion.reduced ? nil : Motion.light ? .easeOut(duration: 0.2) : .spring(response: 0.45, dampingFraction: 0.72)
+    /// Where each section's row is, for the white to go to.
+    private struct RowSpots: PreferenceKey {
+        static let defaultValue: [Page: Anchor<CGRect>] = [:]
+        static func reduce(value: inout [Page: Anchor<CGRect>], nextValue: () -> [Page: Anchor<CGRect>]) {
+            value.merge(nextValue()) { $1 }
+        }
     }
 
+    /// The white's move: the tab column's own glide (Motion.glide), so
+    /// the two read as one kind of thing. None with Reduce Motion, and a
+    /// plain ease in Low Power Mode.
+    private var slide: Animation? { Motion.glide }
+
     /// Find a setting: the wash, the glass, ⌘F beside it until something
-    /// is typed. Escape empties it.
+    /// is typed. Escape empties it, and then lets go.
+    ///
+    /// What is typed is the field's own, so a key redraws the field alone;
+    /// the results follow once the keys pause (`settle`), or at once when
+    /// it is emptied. Every key redrew the whole of Settings, up to every
+    /// row with its control, and the field lagged (idea 1333).
     private struct FindField: View {
         @Binding var text: String
         var focus: FocusState<Bool>.Binding
+        @State private var typed = ""
+        @State private var pending: Task<Void, Never>?
+
+        /// How long the keys pause before the results follow them.
+        static let settle: Duration = .milliseconds(120)
 
         var body: some View {
+            field
+                .onAppear { typed = text }
+                // Gone before the keys paused (another tab gone to): what
+                // was typed is still what Settings keeps (#1655).
+                .onDisappear { if typed != text { pending?.cancel(); text = typed } }
+                // Emptied or filled from outside (a section picked, a kept query).
+                .onChange(of: text) { _, words in
+                    guard words != typed else { return }
+                    pending?.cancel()
+                    typed = words
+                }
+                .onChange(of: typed) { _, words in
+                    pending?.cancel()
+                    guard words != text else { return }
+                    if words.trimmingCharacters(in: .whitespaces).isEmpty { text = words; return }
+                    pending = Task { @MainActor in
+                        try? await Task.sleep(for: Self.settle)
+                        guard !Task.isCancelled else { return }
+                        text = words
+                    }
+                }
+        }
+
+        private var field: some View {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Palette.muted)
                 ZStack(alignment: .leading) {
-                    if text.isEmpty {
+                    if typed.isEmpty {
                         Text("ui.find_a_setting", bundle: Language.resources).foregroundStyle(Palette.muted.opacity(0.8))
                     }
-                    TextField("", text: $text)
+                    TextField("", text: $typed)
                         .textFieldStyle(.plain)
                         .foregroundStyle(Palette.ink)
                         .focused(focus)
-                        .onExitCommand { text = "" }
+                        // Escape empties it; empty, it lets go of the keys,
+                        // for Tab and the arrows to move around Settings.
+                        .onExitCommand { if typed.isEmpty { focus.wrappedValue = false } else { typed = "" } }
                         .accessibilityLabel(Text("ui.find_a_setting", bundle: Language.resources))
                 }
                 .font(.system(size: 12.5))
-                if text.isEmpty {
+                if typed.isEmpty {
                     Text("⌘F")
                         .font(.system(size: 10.5, design: .rounded))
                         .foregroundStyle(Palette.muted.opacity(0.8))
                 } else {
-                    Button { text = "" } label: {
+                    Button { typed = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 11))
                             .foregroundStyle(Palette.faint)
@@ -252,9 +367,13 @@ struct SettingsPanel: View {
         @ObservedObject private var language = Language.shared
         let page: Page
         let on: Bool
+        /// Where the white is, or is going: no grey of the pointer's there,
+        /// drawn over it as it comes.
+        let under: Bool
         /// While searching: how many rows of this section match.
         let count: Int?
-        let chosen: Namespace.ID
+        /// What's New, until it's opened once after an update.
+        var dot = false
         let act: () -> Void
         @State private var hovering = false
 
@@ -267,6 +386,10 @@ struct SettingsPanel: View {
                     Text(page.localizedTitle)
                         .font(.system(size: 13, weight: on ? .medium : .regular))
                     Spacer(minLength: 0)
+                    if dot, count == nil {
+                        Circle().fill(Palette.ink).frame(width: 6, height: 6)
+                            .accessibilityLabel(language.text("settings.whats_new.dot", fallback: "New"))
+                    }
                     if let count, count > 0 {
                         Text("\(count)")
                             .font(.system(size: 10.5, weight: .medium).monospacedDigit())
@@ -281,12 +404,8 @@ struct SettingsPanel: View {
                 .padding(.horizontal, 10)
                 .frame(height: 30)
                 .background {
-                    if on {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Palette.ground)
-                            .shadow(color: .black.opacity(0.06), radius: 3, y: 1)
-                            .matchedGeometryEffect(id: "chosen", in: chosen)
-                    } else if hovering {
+                    // The white is the rail's, laid under the rows (pages).
+                    if hovering && !on && !under {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Palette.hover)
                     }
@@ -325,7 +444,7 @@ struct SettingsPanel: View {
             .frame(maxWidth: .infinity)
 
             ScrollViewReader { reader in
-                ScrollView(showsIndicators: false) {
+                ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
                         if searching { results } else { section(page) }
                     }
@@ -368,17 +487,160 @@ struct SettingsPanel: View {
             ExtensionsPage(browser: browser)
         case .ai:
             if AI.shipped { AISettings(browser: browser, prefs: prefs) }
+        case .whatsNew:
+            whatsNew
         default:
             groups(of: page)
+        }
+        // Last on the page, under everything else it has.
+        advanced(of: page)
+    }
+
+    /// What's New: the last update in a sentence, then the settings it
+    /// added or changed, each its live row, and its notable changes with
+    /// nothing to set. Every version's notes are a button away.
+    @ViewBuilder
+    private var whatsNew: some View {
+        if let release = news ?? WhatsNew.latest {
+            let items = WhatsNew.items(release)
+            let subtitle: String = {
+                if release.changes != nil {
+                    let summary = WhatsNew.localizedSummary(release)
+                    return release.highlights.isEmpty
+                        ? language.format("whatsnew.subtitle.summary_pace", fallback: "%1$@. Everything is already set as it should be: try what you like, at your own pace.", summary)
+                        : language.format("whatsnew.subtitle.summary_decide", fallback: "%1$@. What changed, and nothing to decide.", summary)
+                }
+                return release.highlights.isEmpty
+                    ? language.text("whatsnew.subtitle.pace", fallback: "Everything is already set as it should be: try what you like, at your own pace.")
+                    : language.text("whatsnew.subtitle.decide", fallback: "What changed, and nothing to decide.")
+            }()
+            VStack(alignment: .leading, spacing: 4) {
+                Text(language.format("whatsnew.search_version", fallback: "Search %1$@", release.version))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Palette.ink)
+                Text(subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.leading, 2)
+            if !release.highlights.isEmpty {
+                Card { HighlightList(highlights: release.highlights, version: release.version).padding(14) }
+            }
+            if !items.isEmpty {
+                GroupBlock(title: language.text("whatsnew.section.settings", fallback: "New and changed settings"), icon: "slider.horizontal.3") {
+                    Card { rows(items, searched: true) }
+                }
+            }
+            if !release.lines.isEmpty {
+                GroupBlock(title: language.text("whatsnew.section.also_new", fallback: "Also new"), icon: "sparkle") {
+                    Card {
+                        ForEach(Array(release.lines.enumerated()), id: \.offset) { index, line in
+                            if index > 0 { Rule() }
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text("•").foregroundStyle(Palette.faint)
+                                Text(WhatsNew.localizedLine(line, version: release.version, index: index))
+                                    .foregroundStyle(Palette.ink)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                            }
+                            .font(.system(size: 12.5))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                        }
+                    }
+                }
+            }
+            let worthRows = (worth ?? []).compactMap(SettingsIndex.item)
+            if !worthRows.isEmpty {
+                GroupBlock(title: language.text("whatsnew.section.worth_a_look", fallback: "Worth a look"), icon: "hand.thumbsup") {
+                    Card { rows(worthRows, searched: true) }
+                }
+            }
+            HStack {
+                Spacer()
+                Pill(language.text("whatsnew.every_version_notes", fallback: "Every version's notes…")) { browser.show(InternalPage(.notes)) }
+            }
         }
     }
 
     private func groups(of page: Page) -> some View {
-        ForEach(SettingsIndex.groups(of: page)) { group in
+        ForEach(SettingsIndex.groups(of: page).filter { !SettingsIndex.items(in: $0.id).isEmpty }) { group in
             GroupBlock(title: group.localizedTitle, icon: group.icon) {
                 Card { rows(SettingsIndex.items(in: group.id).filter(shown), searched: false) }
             }
         }
+    }
+
+    /// The page's rare switches, folded under one line at its foot (idea
+    /// 1259). Open, they are rows like any other; dependent ones show only
+    /// while they count, as elsewhere.
+    @ViewBuilder
+    private func advanced(of page: Page) -> some View {
+        let all = SettingsIndex.advanced(of: page)
+        let earlier = page == .general ? earlier : []
+        if !all.isEmpty || !earlier.isEmpty {
+            let open = advancedOpen.contains(page)
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    withAnimation(Motion.quick) {
+                        if open { advancedOpen.remove(page) } else { advancedOpen.insert(page) }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                        Text(language.text("settings.advanced", fallback: "Advanced").uppercased())
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.5)
+                        Text(verbatim: "\(all.filter(shown).count + earlier.count)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Palette.muted)
+                    }
+                    .foregroundStyle(Palette.ink.opacity(0.62))
+                    .padding(.leading, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(open
+                    ? language.text("settings.advanced.hide", fallback: "Hide advanced settings")
+                    : language.text("settings.advanced.show", fallback: "Show advanced settings"))
+                if open {
+                    Card { rows(all.filter(shown), searched: false) }
+                        .transition(.opacity)
+                    if !earlier.isEmpty {
+                        earlierChoices(earlier)
+                            .padding(.top, 10)
+                            .transition(.opacity)
+                    }
+                }
+            }
+        }
+    }
+
+    private func earlierChoices(_ switches: [Retired.Switch]) -> some View {
+        EarlierChoices(switches: switches, prefs: prefs, lit: lit)
+    }
+
+    /// Earlier choices whose title or the group's own words hold the words
+    /// typed, for the find field.
+    private var earlierHits: [Retired.Switch] {
+        let words = query.lowercased().split(separator: " ").map(String.init)
+        guard !words.isEmpty else { return [] }
+        return earlier.filter { item in
+            let text = (item.title + " your earlier choices advanced retired old").lowercased()
+            return words.allSatisfy { text.contains($0) }
+        }
+    }
+
+    /// Goes to a row from a find result: its page, Advanced opened if it is
+    /// there, and the row it is drawn in lit.
+    private func go(to item: SettingsItem?) {
+        guard let item else { return }
+        page = item.page
+        if item.advanced { advancedOpen.insert(item.page) }
+        lit = item.findOnly ? nil : (item.within ?? item.id)
     }
 
     /// In its section, a dependent row is there only while it counts.
@@ -395,19 +657,30 @@ struct SettingsPanel: View {
     private func row(_ item: SettingsItem) -> some View {
         let counts = SettingsIndex.applies(item, prefs)
         let title = title(of: item)
-        let need = counts ? "" : SettingsIndex.needs(item)
-        let detail = counts ? detail(of: item) : language.text(need, fallback: need)
+        let detail = counts ? detail(of: item) : localizedNeed(SettingsIndex.needs(item, prefs))
         // The switch that swaps ⌘1–⌘9 and ⌃1–⌃9 names both as they were.
         let relabel: (String) -> String = item.id == "spaces.commandNumbers" ? { $0 } : shortcuts.relabel
-        return SettingRow(
-            icon: item.icon,
-            title: relabel(title == item.title ? item.localizedTitle : title),
-            detail: relabel(detail == item.detail ? item.localizedDetail : detail),
-            more: counts ? item.localizedMore.map(relabel) : nil,
-            wide: item.kind == .wide,
-            lit: lit == item.id
-        ) {
-            control(item)
+        // A row with a switch of its own keeps it on the right, and its
+        // lines that count go under it (Roomier tabs › Bigger pinned
+        // squares, idea 1484).
+        let under = item.keys.isEmpty ? [] : SettingsIndex.lines(of: item.id).filter(shown)
+        return VStack(alignment: .leading, spacing: 0) {
+            SettingRow(
+                icon: item.icon,
+                title: relabel(title == item.title ? item.localizedTitle : title),
+                detail: relabel(detail == item.detail ? item.localizedDetail : detail),
+                more: counts ? item.localizedMore.map(relabel) : nil,
+                wide: item.kind == .wide,
+                lit: lit == item.id
+            ) {
+                control(item)
+            }
+            if !under.isEmpty {
+                lines(of: item)
+                    .padding(.leading, 52)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+            }
         }
         .disabled(!counts)
         .opacity(counts ? 1 : 0.5)
@@ -419,8 +692,36 @@ struct SettingsPanel: View {
     @ViewBuilder
     private var results: some View {
         let all = hits
-        if all.isEmpty {
+        let mine = earlierHits
+        if all.isEmpty && mine.isEmpty {
             Card { Nothing("ui.no_setting_called_that_try_other_words_like_dark_tabs_o") }
+        }
+        if !mine.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    query = ""
+                    page = .general
+                    advancedOpen.insert(.general)
+                    lit = "earlier." + (mine.first?.key ?? "")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { withAnimation(Motion.quick) { lit = nil } }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock.arrow.circlepath").font(.system(size: 10.5, weight: .medium))
+                        Text(language.format("settings.earlier.breadcrumb", fallback: "%1$@  ›  %2$@",
+                                             Page.general.localizedTitle,
+                                             language.text("settings.earlier.title", fallback: "Your earlier choices")).uppercased())
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.4)
+                        Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold)).opacity(0.6)
+                    }
+                    .foregroundStyle(Palette.muted)
+                    .padding(.leading, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(language.text("settings.earlier.help", fallback: "Open General at Your earlier choices"))
+                earlierChoices(mine)
+            }
         }
         // What is always there and has nothing to set comes apart, after
         // the settings: among them its row with no switch read as a setting
@@ -434,7 +735,7 @@ struct SettingsPanel: View {
                     let first = byGroup[group.id]?.first
                     query = ""
                     page = group.page
-                    lit = first?.findOnly == false ? first?.id : nil
+                    go(to: first)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { withAnimation(Motion.quick) { lit = nil } }
                 } label: {
                     HStack(spacing: 6) {
@@ -487,9 +788,19 @@ struct SettingsPanel: View {
             if mailDefault { return language.text("settings.mail.open_here", fallback: "Email links from other apps open here") }
             return mailHandler.map { language.format("settings.mail.go_to", fallback: "Email links from other apps go to %1$@ now", $0) } ?? item.detail
         case "downloads.folder":
-            return prefs.downloads.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
-        case "sync": return icloud.on ? language.text("settings.sync.off_icloud", fallback: "Off while Sync with iCloud is on") : sync.on ? sync.summary : item.detail
-        case "icloud": return icloud.summary(folderSyncOn: sync.on, otherwise: item.detail)
+            return profiles.several ? "Each profile's folder" : shortPath(prefs.downloads)
+        case "sync": return sync.on ? sync.summary : item.detail
+        case "icloud":
+            // Which profile goes up, with more than one (idea 1330): only
+            // Personal's tabs, pins and bookmarks reach the iPhone.
+            let summary = icloud.summary(otherwise: item.localizedDetail)
+            let front = Browsers.front.flatMap { $0.isPopup ? nil : $0 }
+            let line = icloud.on && icloud.available
+                ? ICloudSync.localizedProfileLine(several: Profiles.shared.several,
+                                                  name: Profiles.shared.profile(Profile.personalID).name,
+                                                  elsewhere: front.map { $0.profileID != Profile.personalID } ?? false)
+                : nil
+            return line.map { summary + "\n" + $0 } ?? summary
         case "search.engine": return searchDetail
         case "search.shift": return shiftDetail
         case "search.suggest": return suggestDetail
@@ -505,6 +816,56 @@ struct SettingsPanel: View {
         case "updates.version": return versionDetail
         case "arc.import": return arcHere ? item.detail : language.text("settings.arc.absent", fallback: "Arc isn't on this Mac. Bring Things Over can read an export")
         default: return item.detail
+        }
+    }
+
+    /// Localizes the canonical English requirement line from `SettingsIndex.needs`
+    /// while keeping `SettingsIndex.needs(_:_:)` itself in English for tests.
+    private func localizedNeed(_ need: String) -> String {
+        switch need {
+        case "Liquid Glass needs macOS 26":
+            return language.text("settings.needs.liquid_glass_macos_26", fallback: need)
+        case "Only while Sync with iCloud is on":
+            return language.text("settings.needs.icloud_sync", fallback: need)
+        case "Only with Drop a tab onto another to split them on":
+            return language.text("settings.needs.drop_to_split", fallback: need)
+        case "Only with Every space side by side on":
+            return language.text("settings.needs.spaces_spread", fallback: need)
+        case "Only with One button per space on":
+            return language.text("settings.needs.space_buttons", fallback: need)
+        case "Only with Glass on":
+            return language.text("settings.needs.glass", fallback: need)
+        case "Only with Glass on, in Appearance › Window":
+            return language.text("settings.needs.glass_in_window", fallback: need)
+        case "Only with Pinned rows on":
+            return language.text("settings.needs.pinned_rows", fallback: need)
+        case "Only with Roomier tabs on and titles in the column":
+            return language.text("settings.needs.roomier_tabs_column", fallback: need)
+        case "Only with a webmail chosen for email links":
+            return language.text("settings.needs.webmail", fallback: need)
+        case "Only with more than one profile":
+            return language.text("settings.needs.multiple_profiles", fallback: need)
+        case "Only with the address bar always shown, titles in the column or tabs across the top, and Double click to rename off":
+            return language.text("settings.needs.click_keeps_name", fallback: need)
+        case "Only with the address in the column":
+            return language.text("settings.needs.address_in_column", fallback: need)
+        case "Only with the bookmarks bar shown":
+            return language.text("settings.needs.bookmarks_bar", fallback: need)
+        case "Only with the bookmarks bar shown and the tabs down a side":
+            return language.text("settings.needs.bookmarks_bar_sidebar", fallback: need)
+        case "Only with the tabs down a side and Edge to edge":
+            return language.text("settings.needs.sidebar_edge_to_edge", fallback: need)
+        case "Only with the tabs down a side and The page as a card on":
+            return language.text("settings.needs.sidebar_cards", fallback: need)
+        case "Only with the tabs down a side or tab groups on":
+            return language.text("settings.needs.sidebar_or_groups", fallback: need)
+        case "Only with titles in the column or tabs across the top",
+             "Only with titles in the column, or the tabs across the top":
+            return language.text("settings.needs.titles_or_top", fallback: need)
+        case "With spaces on, in the space's menu › Colour…":
+            return language.text("settings.needs.glass_in_space_colour", fallback: need)
+        default:
+            return language.text(need, fallback: need)
         }
     }
 
@@ -527,6 +888,46 @@ struct SettingsPanel: View {
 
     @ViewBuilder
     private func control(_ item: SettingsItem) -> some View {
+        // Always there now, with nothing to set: what the find field says.
+        if item.kind == .note {
+            Always()
+        } else if item.keys.isEmpty, !SettingsIndex.lines(of: item.id).isEmpty {
+            lines(of: item)
+        } else {
+            pageControl(item)
+        }
+    }
+
+    /// A row of several lines: each its title and its own control, as its
+    /// row had them before they were put together. Only the lines that count
+    /// as things are set.
+    private func lines(of row: SettingsItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(SettingsIndex.lines(of: row.id).filter(shown)) { line in
+                let rawTitle = title(of: line)
+                let displayTitle = rawTitle == line.title ? line.localizedTitle : rawTitle
+                if line.kind == .wide {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(shortcuts.relabel(displayTitle)).font(.system(size: 12)).foregroundStyle(Palette.ink)
+                        pageControl(line)
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        Text(line.id == "spaces.commandNumbers" ? displayTitle : shortcuts.relabel(displayTitle))
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.ink)
+                            .help(line.localizedDetail)
+                        Spacer(minLength: 8)
+                        pageControl(line)
+                    }
+                    .id(line.id)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pageControl(_ item: SettingsItem) -> some View {
         switch item.page {
         case .general: generalControl(item.id)
         case .appearance: appearanceControl(item.id)
@@ -599,17 +1000,19 @@ struct SettingsPanel: View {
             .labelsHidden()
             .pickerStyle(.menu)
             .fixedSize()
+        case "general.exportSpaces":
+            Pill(language.text("settings.general.export_spaces", fallback: "Export Spaces…")) { browser.exportSpaces() }
+        case "general.exportBookmarks":
+            Pill(language.text("settings.general.export_bookmarks", fallback: "Export Bookmarks…")) { browser.exportBookmarks() }
         case "sync":
-            // On asks for the folder first; cancelled, it stays off.
-            // Never with Sync with iCloud: the two would undo each other.
+            // On asks for the folder first; cancelled, it stays off. With
+            // Sync with iCloud too, this Mac bridges the two (ICloudSync).
             Switch(on: Binding(get: { sync.on }, set: { $0 ? sync.choose() : sync.turnOff() }))
-                .disabled(icloud.on && !sync.on)
-                .opacity(icloud.on && !sync.on ? 0.4 : 1)
         case "handoff": Switch(on: $prefs.handoff)
+        case "news.note": Switch(on: $prefs.updateNote)
         case "icloud":
-            // Off limits in a build not signed for iCloud, and while the
-            // folder sync is on.
-            let locked = !icloud.on && (!icloud.available || sync.on)
+            // Off limits in a build not signed for iCloud.
+            let locked = !icloud.on && !icloud.available
             Switch(on: Binding(get: { icloud.on }, set: { $0 ? icloud.turnOn() : icloud.turnOff() }))
                 .disabled(locked)
                 .opacity(locked ? 0.4 : 1)
@@ -623,9 +1026,14 @@ struct SettingsPanel: View {
                 if alert.runModal() == .alertFirstButtonReturn { icloud.erase() }
             }
         case "quit.confirm": Switch(on: $prefs.confirmsQuit)
-        case "downloads.folder": Pill("ui.change") { chooseFolder() }
+        case "downloads.folder":
+            if !profiles.several {
+                Pill("ui.change") { chooseFolder(from: prefs.downloads).map { prefs.downloads = $0 } }
+            }
         case "downloads.ask": Switch(on: $prefs.asksWhereToSave)
         case "downloads.button": Switch(on: $prefs.alwaysShowsDownloads)
+        case "downloads.icons": Switch(on: $prefs.downloadIcons)
+        case "downloads.screenshots": ScreenshotsSwitch(prefs: prefs)
         case "downloads.open":
             Picker(selection: $prefs.downloadsOpening) {
                 ForEach(DownloadsOpening.allCases) { Text(LocalizedStringKey($0.title), bundle: Language.resources).tag($0) }
@@ -656,6 +1064,9 @@ struct SettingsPanel: View {
         case "sidebar.hides": Switch(on: $prefs.sideHides)
         case "sidebar.slides": Switch(on: $prefs.slidesColumn)
         case "sidebar.foldIcons": Switch(on: $prefs.foldsToIcons)
+        case "sidebar.icons.crossMiddle": Switch(on: $prefs.iconCrossInMiddle)
+        case "sidebar.foldStays": Switch(on: $prefs.foldStaysPut)
+        case "fold.saysOpenedBehind": Switch(on: $prefs.saysOpenedBehind)
         case "layout.cards":
             Pictures(options: [(true, "As a card", AnyView(CardPicture(card: true))),
                                (false, "Edge to edge", AnyView(CardPicture(card: false)))],
@@ -664,10 +1075,20 @@ struct SettingsPanel: View {
                         set: { on in withAnimation(Motion.glide) { prefs.cards = on } }
                      ))
         case "layout.cardsFullScreen": Switch(on: $prefs.cardsInFullScreen)
+        case "sidebar.floating": Switch(on: $prefs.floatingColumn)
+        case "window.lightsFullScreen": Switch(on: $prefs.lightsInFullScreen)
+        case "window.menuBarOver": Switch(on: $prefs.menuBarOverPage)
+        case "window.squareFolded": Switch(on: $prefs.squareFolded)
         case "address.shown": Switch(on: $prefs.addressLine)
-        case "address.width": Segmented(options: AddressWidth.allCases.map { ($0, $0.title) }, selection: $prefs.addressWidth)
+        case "fold.loadingLine": Switch(on: $prefs.showsLoadingLine)
+        case "scrollbars.fade": Switch(on: $prefs.scrollbarsFade)
+        case "address.width": Segmented(options: AddressWidth.allCases.map { ($0, $0.title) }, selection: $prefs.addressWidth, localized: true)
+        case "address.place": Segmented(options: AddressPlace.allCases.map { ($0, $0.title) },
+                                        selection: Binding(get: { prefs.addressPlace },
+                                                           set: { place in withAnimation(Motion.glide) { prefs.addressPlace = place } }),
+                                        localized: true)
         case "window.glass": Switch(on: $prefs.glass)
-        case "window.glass.style": Segmented(options: GlassStyle.allCases.map { ($0, $0.title) }, selection: $prefs.glassStyle)
+        case "window.glass.style": Segmented(options: GlassStyle.allCases.map { ($0, $0.title) }, selection: $prefs.glassStyle, localized: true)
         case "window.glass.clear": Slider(value: $prefs.glassClear, in: 0...1).controlSize(.small).frame(width: 160)
         case "window.glass.grain": Slider(value: $prefs.glassGrain, in: 0...1).controlSize(.small).frame(width: 160)
         case "toolbar.left": Switch(on: $prefs.navigationLeft)
@@ -677,18 +1098,21 @@ struct SettingsPanel: View {
                 set: { on in withAnimation(Motion.glide) { prefs.compactStrip = on } }
             ))
         case "tabs.liquid": Switch(on: $prefs.liquidTabs)
+        case "tabs.liquid.pins": Switch(on: $prefs.liquidPins)
         case "sidebar.roomy":
             Switch(on: Binding(
                 get: { prefs.roomyTabs },
                 set: { on in withAnimation(Motion.glide) { prefs.roomyTabs = on } }
             ))
-        case "sidebar.player": Switch(on: $prefs.showsPlayer)
+        case "sidebar.roomy.squares":
+            Switch(on: Binding(
+                get: { prefs.roomySquares },
+                set: { on in withAnimation(Motion.glide) { prefs.roomySquares = on } }
+            ))
         case "sidebar.foldButton": Switch(on: $prefs.foldButton)
         case "sidebar.narrowIcons":
             Switch(on: Binding(
                 get: { prefs.narrowsToIcons },
-                // Off, the column has its titles back, and on again it starts
-                // with them rather than as a strip from long ago.
                 set: { on in withAnimation(Motion.glide) { prefs.narrowsToIcons = on; if !on { prefs.narrowed = false } } }
             ))
         case "sidebar.doorsUp":
@@ -696,27 +1120,35 @@ struct SettingsPanel: View {
                 get: { prefs.doorsUp },
                 set: { on in withAnimation(Motion.glide) { prefs.doorsUp = on } }
             ))
+        case "extensions.atAddress":
+            Switch(on: Binding(
+                get: { prefs.extensionsAtAddress },
+                set: { on in withAnimation(Motion.glide) { prefs.extensionsAtAddress = on } }
+            ))
         case "helm.shown":
             Ticks(items: [("Back", Binding(get: { !prefs.hidesBack }, set: { on in withAnimation(Motion.glide) { prefs.hidesBack = !on } })),
                           ("Forward", Binding(get: { !prefs.hidesForward }, set: { on in withAnimation(Motion.glide) { prefs.hidesForward = !on } })),
                           ("Reload", Binding(get: { !prefs.hidesReload }, set: { on in withAnimation(Motion.glide) { prefs.hidesReload = !on } }))])
         case "foot.shown":
-            Ticks(items: [("Extensions", Binding(get: { !prefs.hidesExtensionsDoor }, set: { on in withAnimation(Motion.glide) { prefs.hidesExtensionsDoor = !on } })),
+            Ticks(items: [("New tab", Binding(get: { !prefs.hidesNewTabRow }, set: { on in withAnimation(Motion.glide) { prefs.hidesNewTabRow = !on } })),
+                          ("Extensions", Binding(get: { !prefs.hidesExtensionsDoor }, set: { on in withAnimation(Motion.glide) { prefs.hidesExtensionsDoor = !on } })),
                           ("Bookmarks", Binding(get: { !prefs.hidesBookmarksDoor }, set: { on in withAnimation(Motion.glide) { prefs.hidesBookmarksDoor = !on } })),
                           ("Profile", Binding(get: { !prefs.hidesProfileDoor }, set: { on in withAnimation(Motion.glide) { prefs.hidesProfileDoor = !on } }))])
         case "glyph": Segmented(options: Glyph.allCases.map { ($0, $0.title) }, selection: $prefs.glyph, localized: true)
         case "tabs.highContrast": Switch(on: $prefs.highContrastText)
-        case "tabs.reading": Switch(on: $prefs.showsReading)
-        case "fold.loadingLine": Switch(on: $prefs.showsLoadingLine)
-        case "tabs.give": Switch(on: $prefs.tabsGive)
         case "bookmarks.bar": Switch(on: $prefs.bookmarksBar)
+        case "bookmarks.iconsOnly": Switch(on: $prefs.bookmarksIconsOnly)
+        case "bookmarks.newTabOnly": Switch(on: $prefs.bookmarksNewTabOnly)
+        case "bookmarks.fromMenu":
+            Ticks(items: [(language.text("settings.menu.bookmark", fallback: "Bookmark"), $prefs.bookmarksFromMenu),
+                          (language.text("settings.menu.go_to_selection", fallback: "Go to selected address"), $prefs.goToSelection)])
         case "bookmarks.side":
             Switch(on: Binding(
                 get: { prefs.bookmarksInSidebar },
                 set: { on in withAnimation(Motion.glide) { prefs.bookmarksInSidebar = on } }
             ))
-        case "motion.light": Switch(on: $prefs.lightMotion)
         case "motion.instant": Switch(on: $prefs.instantMotion)
+        case "motion.downloads": Switch(on: $prefs.animatesDownloads)
         case "note.split": Always()
         default: EmptyView()
         }
@@ -734,17 +1166,27 @@ struct SettingsPanel: View {
             .labelsHidden()
             .pickerStyle(.menu)
             .fixedSize()
-        case "tabs.newAfterLast": Switch(on: $prefs.newTabAfterLast)
+        case "tabs.privateWindow": Switch(on: $prefs.privateTabsInSeparateWindow)
+        case "tabs.newPrivate": Switch(on: $prefs.newTabsArePrivate)
+        case "tabs.newEveryTime": Switch(on: $prefs.newTabEveryTime)
+        case "tabs.keepWindow": Switch(on: $prefs.keepWindowAfterLast)
+        case "tabs.closeWindowWithPage": Switch(on: $prefs.closesWindowWithLastPage)
+        case "tabs.closeUnderField": Switch(on: $prefs.closeUnderField)
         case "tabs.closeGoesBack": Switch(on: $prefs.closeGoesBack)
-        case "home.grid": Switch(on: $prefs.homeGrid)
-        case "tabs.undoReopens": Switch(on: $prefs.undoReopensTab)
+        case "home.tiles": Switch(on: $prefs.homeTiles)
         case "tabs.switcherBehindFirst": Switch(on: $prefs.switcherBehindFirst)
         case "tabs.switcherLeavesOutPins": Switch(on: $prefs.switcherLeavesOutPins)
-        case "tabs.frontBeside": Switch(on: $prefs.frontLinksBeside)
-        case "tabs.swipeBackCloses": Switch(on: $prefs.swipeBackCloses)
+        case "tabs.keysLeaveOutPins":
+            Picker(language.text("settings.tabs.keys_leave_out_pins.label", fallback: "Pins counted by tab shortcuts"), selection: $prefs.tabKeyPins) {
+                Text(language.text("settings.tabs.keys_leave_out_pins.all", fallback: "All pinned tabs")).tag(TabKeyPins.all)
+                Text(language.text("settings.tabs.keys_leave_out_pins.squares", fallback: "Pinned squares only")).tag(TabKeyPins.squares)
+                Text(language.text("settings.tabs.keys_leave_out_pins.none", fallback: "No pinned tabs")).tag(TabKeyPins.none)
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
         case "tabs.mirror": Switch(on: $prefs.mirrorsTabs)
         case "tabs.lazy": Switch(on: $prefs.lazyTabs)
-        case "tabs.popupWindows": Switch(on: $prefs.popupWindows)
         case "tabs.sleep":
             VStack(alignment: .leading, spacing: 7) {
                 Segmented(options: SleepChoice.allCases.map { ($0, $0.title) }, selection: $prefs.sleepChoice, wide: true, localized: true)
@@ -754,6 +1196,9 @@ struct SettingsPanel: View {
                     .foregroundStyle(Palette.muted)
             }
         case "tabs.sleep.dim": Switch(on: $prefs.dimsSleepingTabs)
+        case "tabs.sleep.selfSaving": Switch(on: $prefs.sleepsSelfSaving)
+        case "pins.colours": Switch(on: $prefs.pinColours)
+        case "tabs.memory": Switch(on: $prefs.showsTabMemory)
         case "tabs.close.after":
             Picker("", selection: $prefs.tabLife) {
                 ForEach(TabLife.allCases) { life in
@@ -769,7 +1214,11 @@ struct SettingsPanel: View {
                 get: { prefs.showsAddress },
                 set: { on in withAnimation(Motion.glide) { prefs.showsAddress = on } }
             ))
-        case "tabs.clickAddressOnly": Switch(on: $prefs.tabClickAddressOnly)
+        case "tabs.clickKeepsName": Switch(on: $prefs.tabClickKeepsName)
+        case "tabs.clickRenames": Switch(on: $prefs.tabClickRenames)
+        case "tabs.doubleClickTitleBar": Switch(on: $prefs.tabRowDoubleClickLikeTitleBar)
+        case "tabs.clearKeepsFront": Switch(on: $prefs.clearKeepsFront)
+        case "tabs.tidy": Switch(on: $prefs.tidiesTitles)
         case "note.groups", "note.awake": Always()
         default: EmptyView()
         }
@@ -799,6 +1248,7 @@ struct SettingsPanel: View {
             .pickerStyle(.menu)
             .fixedSize()
         case "search.suggest": Switch(on: $prefs.engineSuggests)
+        case "field.top": Switch(on: $prefs.returnTakesTop)
         case "search.keywords":
             if draft == nil {
                 Pill("ui.add") { draft = Keyword() }
@@ -811,14 +1261,11 @@ struct SettingsPanel: View {
                 }
             }
         case "links.little": Switch(on: $prefs.littleLinks)
-        case "links.little.tabs": Switch(on: $prefs.littleFindsTabs)
-        case "reader.twins": Switch(on: $prefs.readsTwins)
-        case "reader.follows": Switch(on: $prefs.readerFollowsLook)
+        case "links.little.tabs": Switch(on: $prefs.linksFindTabs)
         case "float.style": Segmented(options: FloatStyle.allCases.map { ($0, $0.title) }, selection: $prefs.floatStyle, localized: true)
         case "float.own":
             Segmented(options: FloatOwn.allCases.map { ($0, $0.title) }, selection: $prefs.floatOwn, wide: true, localized: true)
                 .frame(maxWidth: 340)
-        case "float.minimize": Switch(on: $prefs.floatMinimizes)
         case "media.click": Switch(on: $prefs.waitsForPlay)
         case "fullscreen.escapeTwice": Switch(on: $prefs.escapeTwice)
         case "fullscreen.keepsWindow": Switch(on: $prefs.keepsWindow)
@@ -829,8 +1276,10 @@ struct SettingsPanel: View {
             // The number itself takes it back to 100%.
             Steps(stops: Preferences.zooms, value: $prefs.pageZoom, home: 1) { "\(Int(($0 * 100).rounded()))%" }
         case "pages.120": Segmented(options: FastPages.allCases.map { ($0, $0.title) }, selection: $prefs.fastPages, localized: true)
-        case "pages.capture": Switch(on: $prefs.capturesPages)
         case "sites.styles": SiteStylesControl(prefs: prefs)
+        case "sites.scripts": UserScriptsControl(prefs: prefs)
+        case "pages.capture.copyOnly": Switch(on: $prefs.copiesCapturesOnly)
+        case "hiding.shapes": Switch(on: $prefs.hidingShapes)
         case "autocorrect": Switch(on: $prefs.autocorrect)
         case "inlinePredictions": Switch(on: $prefs.inlinePredictions)
         case "note.panel", "note.translate", "note.sitesearch", "note.links", "note.flick": Always()
@@ -862,17 +1311,30 @@ struct SettingsPanel: View {
         case "profiles.oneWindow": Switch(on: $prefs.profilesInOneWindow)
         case "spaces.links": Switch(on: $prefs.sendsLinksToSpaces)
         case "spaces.buttons": Switch(on: $prefs.spaceButtons)
+        case "spaces.dots": Switch(on: $prefs.spaceDots)
+        case "spaces.spread": Switch(on: $prefs.spreadDoor)
+        case "spaces.spreadPages": Switch(on: $prefs.spreadPages)
         case "links.ask": Switch(on: $prefs.asksSpaceForLinks)
-        case "pins.keep": Switch(on: $prefs.pinsKeepSite)
+        case "pins.sameTab": Switch(on: $prefs.pinsSameTab)
         case "pins.list": Switch(on: $prefs.listsPins)
-        case "pins.folders": Switch(on: $prefs.pinFolders)
+        case "pins.folderPeek": Switch(on: $prefs.pinFolderPeek)
+        case "tabs.preview": Switch(on: $prefs.tabPreviews)
+        case "pins.slash": Switch(on: $prefs.pinSlash)
         case "pins.commandNewTab": Switch(on: $prefs.pinCommandOpensTab)
+        case "pins.linksNewTab": Switch(on: $prefs.pinLinksOpenTabs)
+        case "pins.crossDeletes": Switch(on: $prefs.pinCrossDeletes)
         case "newtab.floating": Switch(on: $prefs.floatingNewTab)
         case "field.window": Switch(on: $prefs.fieldOnWindow)
-        case "newtab.recent": Switch(on: $prefs.recentInNewTab)
+        case "newtab.high": Switch(on: $prefs.newTabFieldHigh)
         case "newtab.arc": Switch(on: $prefs.arcTabPopup)
-        case "commandbar": Switch(on: $prefs.commandBar)
-        case "start.fresh": Switch(on: $prefs.startsFresh)
+        case "start.fresh":
+            Picker("", selection: $prefs.startupMode) {
+                Text(language.text("settings.start_fresh.continue", fallback: "Continue where you left off")).tag(Preferences.StartupMode.continueLast)
+                Text(language.text("settings.start_fresh.new_tab", fallback: "Open a New Tab page")).tag(Preferences.StartupMode.newTab)
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
         case "note.sharedpins", "note.pinback": Always()
         default: EmptyView()
         }
@@ -884,8 +1346,10 @@ struct SettingsPanel: View {
         case "passwords.open": Pill("ui.open_22b676") { browser.lead(to: InternalPage(.passwords)) }
         case "passwords.save": Switch(on: $prefs.savesPasswords)
         case "passwords.fill": Switch(on: $prefs.fillsPasswords)
+        case "passwords.fill.prove": Switch(on: $prefs.asksBeforeFilling)
         case "passkeys": Switch(on: $prefs.passkeys)
         case "passwords.apple": Switch(on: $prefs.applePasswords)
+        case "passwords.apple.keep": Switch(on: $prefs.appleStaysConnected)
         // Turned on, macOS is asked whether Search may read Contacts; a no,
         // or no card of yours, leaves it off and says why.
         case "contacts.fill":
@@ -893,21 +1357,39 @@ struct SettingsPanel: View {
                 guard on else { prefs.fillsContacts = false; return }
                 Task { @MainActor in
                     guard await MeCard.shared.ask() else {
-                        browser.announce("Search may not read Contacts: System Settings › Privacy & Security › Contacts")
+                        browser.announce("Search may not read Contacts: System Settings › Privacy & Security › Contacts",
+                                         localizedKey: "announcement.contacts_denied")
                         return
                     }
                     guard await MeCard.shared.reload() else {
-                        browser.announce("No card of yours in Contacts: pick yours there, then Card › Make This My Card")
+                        browser.announce("No card of yours in Contacts: pick yours there, then Card › Make This My Card",
+                                         localizedKey: "announcement.contacts_no_card")
                         return
                     }
                     prefs.fillsContacts = true
                 }
             }))
+        // A copy that can't keep a card in the keychain (no access group)
+        // says so and stays off.
+        case "cards.fill":
+            Switch(on: Binding(get: { prefs.fillsCards }, set: { on in
+                guard on else { prefs.fillsCards = false; return }
+                guard CardKeeper.usable else {
+                    browser.announce("This copy of Search can't keep cards in the keychain",
+                                     localizedKey: "announcement.cards_keychain_unavailable")
+                    return
+                }
+                prefs.fillsCards = true
+            }))
         case "shield": Switch(on: $prefs.shielded)
         case "sites.keep": Switch(on: Binding(get: { !prefs.keepsSignIns }, set: { prefs.keepsSignIns = !$0 }))
         case "privacy.clickIDs": Switch(on: $prefs.removesClickIDs)
         case "privacy.gpc": Switch(on: $prefs.sendsPrivacySignal)
-        case "privacy.httpsFirst": Switch(on: $prefs.triesHTTPSFirst)
+        case "privacy.httpsFirst":
+            HStack(spacing: 16) {
+                LabelledSwitch(title: language.text("settings.privacy.wifi_signin", fallback: "Wi-Fi sign-in"), on: $prefs.detectsCaptivePortals)
+                if HTTPSFirst.possible { LabelledSwitch(title: language.text("settings.privacy.https_first", fallback: "HTTPS first"), on: $prefs.triesHTTPSFirst) }
+            }
         case "notifications.ask": Switch(on: $prefs.siteNotifications)
         case "privacy.forget": Pill("ui.forget_choices") { browser.forgetCaptureChoices() }
         case "clear.history": Pill("ui.clear") { browser.clearHistory() }
@@ -931,18 +1413,26 @@ struct SettingsPanel: View {
             .fixedSize()
         case "links.peek.stays": Switch(on: $prefs.peekStays)
         case "links.optionSplit": Switch(on: $prefs.optionClickSplits)
+        case "split.controls": Switch(on: $prefs.splitControls)
+        case "tabs.dropOnto": Switch(on: $prefs.splitsOnDrop)
+        case "tabs.splitRow": Switch(on: $prefs.splitsSideBySide)
+        case "keys.backspaceBack": Switch(on: $prefs.backspaceGoesBack)
+        case "keys.tabLinks": Switch(on: $prefs.tabHighlightsLinks)
+        case "keys.escapeStops": Switch(on: $prefs.escapeStopsLoading)
+        case "media.keepKeys": Switch(on: $prefs.keepsMediaKeys)
+        case "swipe.taps": Switch(on: $prefs.swipeTaps)
         case "autoscroll": Switch(on: $prefs.autoScroll)
         case "wheel.smooth": Switch(on: $prefs.wheelGlides)
-        case "pages.bounce": Switch(on: $prefs.bounces)
-        case "swipe.history": Switch(on: $prefs.holdsHistory)
         case "launcher.on": Switch(on: $prefs.launcher)
         case "launcher.key": LauncherKeyBox(prefs: prefs)
         case "launcher.little": Switch(on: $prefs.launcherLittle)
+        case "launcher.inSearch": Switch(on: $prefs.launcherInSearch)
         case "note.switcher": Always()
         case "updates.version": versionControl
         case "updates.auto": Switch(on: $prefs.installsUpdates)
         case "about.feedback": Pill("ui.send_feedback_083a7a") { Links.writeFeedback() }
         case "about.notes": Pill("ui.what_s_new") { browser.lead(to: InternalPage(.notes)) }
+        case "developer.local": Switch(on: $prefs.developerLocal)
         case "bench": Switch(on: $prefs.bench)
         case "agents": Switch(on: $prefs.agents)
         case "news.updates": OptInSettingsField(betaOnly: false) { _ = browser.open($0, foreground: true) }
@@ -960,7 +1450,9 @@ struct SettingsPanel: View {
     private func after(_ item: SettingsItem, searched: Bool) -> some View {
         switch item.id {
         case "search.engine":
-            if prefs.engine == .custom { templateField($prefs.customEngine) }
+            if prefs.engine == .custom {
+                templateField($prefs.customEngine, suggest: $prefs.customSuggest)
+            }
         case "search.shift":
             if prefs.shiftEngine == .custom { templateField($prefs.shiftCustom) }
         case "search.keywords":
@@ -976,15 +1468,35 @@ struct SettingsPanel: View {
                 }
                 .under()
             }
+            if !searched { ShieldSettings().under() }
         case "privacy.forget":
             if !searched {
                 Group {
-                    NotificationSites()
+                    PermissionSites(browser: browser, prefs: prefs)
                     PopupSiteList(prefs: prefs)
+                    AppSiteList(prefs: prefs)
                 }
                 .under()
             }
         case "passkeys":
+            // Until macOS has been asked, the field offers none and never
+            // asks (Passkeys.wait), so the question is put from here.
+            if !searched, prefs.passkeysPossible, prefs.passkeys, passkeyAccess == .notDetermined {
+                Rule()
+                SettingRow(icon: "lock.open",
+                           title: language.text("settings.passkeys.allow_title", fallback: "Let Search use this Mac's passkeys"),
+                           detail: language.text("settings.passkeys.allow_detail", fallback: "macOS asks once. Until then, sign-in fields offer no passkeys")) {
+                    Pill(language.text("settings.passkeys.allow", fallback: "Allow…")) {
+                        Passkeys.ask {
+                            passkeyAccess = Passkeys.access
+                            if passkeyAccess == .denied {
+                                browser.announce("macOS was told no: System Settings › Privacy & Security › Passkeys",
+                                                 localizedKey: "settings.passkeys.denied")
+                            }
+                        }
+                    }
+                }
+            }
             if !searched, !Vault.never.isEmpty {
                 Rule()
                 SettingRow(icon: "hand.raised.slash", title: language.text("Sites never asked", fallback: "Sites never asked"),
@@ -995,11 +1507,26 @@ struct SettingsPanel: View {
                     }
                 }
             }
+        case "bench":
+            if prefs.bench, !Store.testing {
+                Rule()
+                Line(language.text("settings.bench.token_title", fallback: "Bench token"),
+                     language.text("settings.bench.token_detail", fallback: "Copy it after opening the bench or restarting Search")) {
+                    Pill(language.text("settings.bench.copy_token", fallback: "Copy Token")) { browser.copyBenchToken() }
+                }
+                .under()
+            }
         case "agents":
             if !searched, prefs.agents { RememberedAgents() }
+        case "devtools":
+            DevToolsPackageList().under()
         case "passwords.apple":
             ApplePasswordsCard(prefs: prefs, bare: true)
                 .under()
+        case "contacts.fill":
+            if !searched, prefs.fillsCards { SavedCardsSettings(browser: browser).under() }
+        case "downloads.folder":
+            ProfileDownloads(prefs: prefs).under()
         case "profiles":
             if !searched {
                 ProfileList(browser: browser)
@@ -1020,11 +1547,29 @@ struct SettingsPanel: View {
         }
     }
 
-    /// A custom engine's address, under the row that chose Custom.
-    private func templateField(_ text: Binding<String>) -> some View {
+    /// A custom engine's address, under the row that chose Custom; and, under
+    /// it, where its suggestions may come from (EngineSuggest.swift).
+    private func templateField(_ text: Binding<String>, suggest: Binding<String>? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            addressField(text, placeholder: "https://example.com/search?q=%s")
+            if let suggest {
+                Text(language.text("settings.search.suggestions_address", fallback: "Suggestions address (optional)"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Palette.muted)
+                    .padding(.leading, 10)
+                    .padding(.top, 2)
+                addressField(suggest, placeholder: "https://example.com/suggest?q=%s")
+            }
+        }
+        .padding(.leading, SettingsPanel.textInset)
+        .padding(.trailing, 14)
+        .padding(.bottom, 11)
+    }
+
+    private func addressField(_ text: Binding<String>, placeholder: String) -> some View {
         ZStack(alignment: .leading) {
             if text.wrappedValue.isEmpty {
-                Text("https://example.com/search?q=%s")
+                Text(placeholder)
                     .foregroundStyle(Palette.muted.opacity(0.8))
             }
             TextField("", text: text)
@@ -1035,9 +1580,6 @@ struct SettingsPanel: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(Palette.wash, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .padding(.leading, SettingsPanel.textInset)
-        .padding(.trailing, 14)
-        .padding(.bottom, 11)
     }
 
     @ViewBuilder
@@ -1056,7 +1598,7 @@ struct SettingsPanel: View {
                 TextField("", text: Binding(
                     get: { current.template },
                     set: { draft?.template = $0 }
-                ), prompt: Text("settings.keyword.address_example", bundle: Language.resources).italic())
+                ), prompt: Text(language.text("settings.keyword.address_example", fallback: "e.g. https://youtube.com/results?search_query=%s")).italic())
                 .textFieldStyle(.plain)
                 .onSubmit(saveDraft)
             }
@@ -1133,7 +1675,7 @@ struct SettingsPanel: View {
         let saved = Keyword(
             id: current.id,
             keyword: current.keyword.trimmingCharacters(in: .whitespacesAndNewlines),
-            template: current.template.trimmingCharacters(in: .whitespacesAndNewlines)
+            template: Keyword.address(current.template)
         )
         // One being changed keeps its place in the list.
         if let index = prefs.keywords.firstIndex(where: { $0.id == saved.id }) {
@@ -1146,10 +1688,18 @@ struct SettingsPanel: View {
 
     /// Said plainly: turned on, what you type leaves the Mac as you type it.
     private var suggestDetail: String {
-        let name = prefs.engine.name(custom: prefs.customEngine)
-        guard EngineSuggest.endpoint(for: prefs.engine) != nil else {
-            return language.text("settings.search.no_suggestions", fallback: "A custom engine has no suggestions to give, so nothing is sent")
+        guard EngineSuggest.endpoint(for: prefs.engine, custom: prefs.customSuggest) != nil else {
+            guard prefs.engine == .custom else {
+                return language.text("settings.search.no_suggestions_address", fallback: "No suggestions address is set, so nothing is sent")
+            }
+            return prefs.customSuggest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? language.text("settings.search.no_suggestions", fallback: "A custom engine has no suggestions until you give it an address, so nothing is sent")
+                : language.text("settings.search.custom_suggestions_https", fallback: "A custom engine's suggestions need an https address with %s, so nothing is sent")
         }
+        if prefs.engine == .custom {
+            return language.text("settings.search.sent_to_custom", fallback: "What you type is sent to the suggestions address as you type")
+        }
+        let name = prefs.engine.name(custom: prefs.customEngine)
         return language.format("settings.search.sent_to", fallback: "What you type is sent to %1$@ as you type", name)
     }
 
@@ -1252,18 +1802,61 @@ struct SettingsPanel: View {
             Pill("ui.install", filled: true) { updater.install() }
         }
     }
+}
 
-    // MARK: - doing
+/// A downloads folder picked, starting in the one there is now.
+@MainActor
+private func chooseFolder(from folder: URL) -> URL? {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.canCreateDirectories = true
+    panel.directoryURL = folder
+    panel.prompt = Language.shared.text("settings.downloads.use_folder", fallback: "Use this folder")
+    guard panel.runModal() == .OK else { return nil }
+    return panel.url
+}
 
-    private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = prefs.downloads
-        panel.prompt = language.text("settings.downloads.use_folder", fallback: "Use this folder")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        prefs.downloads = url
+private func shortPath(_ folder: URL) -> String {
+    folder.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+}
+
+/// Settings › General › Save to, once there is more than one profile: each
+/// profile's folder. Personal's is Settings' own, which the others use until
+/// given one of their own; a space's own folder still comes first.
+private struct ProfileDownloads: View {
+    @ObservedObject var prefs: Preferences
+    @ObservedObject var profiles = Profiles.shared
+    @ObservedObject private var language = Language.shared
+
+    var body: some View {
+        if profiles.several {
+            ForEach(profiles.list) { profile in
+                let own = profile.downloads.map { URL(fileURLWithPath: $0) }
+                Rule()
+                Line(profile.name, place(of: profile, own: own)) {
+                    HStack(spacing: 6) {
+                        if own != nil {
+                            Pill("ui.reset") { profiles.setDownloads(profile.id, to: nil) }
+                                .help(language.format("settings.downloads.reset_help", fallback: "Save to %1$@'s folder again", personal.name))
+                        }
+                        Pill("ui.change") {
+                            guard let picked = chooseFolder(from: own ?? prefs.downloads) else { return }
+                            if profile.isPersonal { prefs.downloads = picked } else { profiles.setDownloads(profile.id, to: picked) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var personal: Profile { profiles.profile(Profile.personalID) }
+
+    private func place(of profile: Profile, own: URL?) -> String {
+        if let own { return shortPath(own) }
+        return profile.isPersonal
+            ? shortPath(prefs.downloads)
+            : language.format("settings.downloads.as_profile", fallback: "%1$@, as %2$@", shortPath(prefs.downloads), personal.name)
     }
 }
 
@@ -1305,6 +1898,34 @@ struct GroupBlock<Content: View>: View {
 /// One setting: its icon in a soft tile, what it is, one line on what it
 /// does (the rest behind the (i)), and its control. A wide control goes
 /// under the words.
+/// The switches taken out on 27 Nov 2026 that this Mac had set the other
+/// way: each its old title and its own switch, so a choice kept can still be
+/// changed. Nobody else sees the group (Retired.earlier).
+struct EarlierChoices: View {
+    @ObservedObject private var language = Language.shared
+    let switches: [Retired.Switch]
+    @ObservedObject var prefs: Preferences
+    var lit: String? = nil
+
+    var body: some View {
+        GroupBlock(title: language.text("settings.earlier.title", fallback: "Your earlier choices"), icon: "clock.arrow.circlepath") {
+            Card {
+                ForEach(Array(switches.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 { Rule() }
+                    SettingRow(icon: item.icon, title: language.text(item.title, fallback: item.title),
+                               detail: item.builtIn
+                                   ? language.text("settings.earlier.now_on", fallback: "Now on for everyone; your choice is kept")
+                                   : language.text("settings.earlier.now_off", fallback: "Now off for everyone; your choice is kept"),
+                               lit: lit == "earlier." + item.key) {
+                        Switch(on: Binding(get: { prefs.retired(item.key) }, set: { prefs.setRetired(item.key, $0) }))
+                    }
+                    .id("earlier." + item.key)
+                }
+            }
+        }
+    }
+}
+
 struct SettingRow<Control: View>: View {
     let icon: String
     let title: String
@@ -1746,21 +2367,117 @@ struct Pill: View {
     }
 }
 
-/// Settings › Privacy: the sites allowed to send notifications, each with a
-/// way to take it back.
-private struct NotificationSites: View {
+/// Settings › Privacy: saved choices, reset one permission at a time.
+private struct PermissionSites: View {
+    @ObservedObject private var language = Language.shared
+    let browser: Browser
+    @ObservedObject var prefs: Preferences
     @ObservedObject private var notifications = SiteNotifications.shared
+    @State private var query = ""
+    @FocusState private var searching: Bool
+    @State private var kind: CaptureChoices.Kind?
 
     var body: some View {
-        let sites = SiteNotifications.allowed
-        if !sites.isEmpty {
-            ForEach(sites, id: \.self) { site in
+        let saved = CaptureChoices.saved()
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sites = Dictionary(grouping: saved.filter {
+            (kind == nil || $0.kind == kind) &&
+            (search.isEmpty || $0.origin.localizedCaseInsensitiveContains(search))
+        }, by: \.origin)
+        if !saved.isEmpty {
+            Rule()
+            VStack(alignment: .leading, spacing: 10) {
+                Text(language.text("settings.permissions.reset_hint", fallback: "Reset asks again next time. Devices already in use keep running."))
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Hunt(text: $query, prompt: language.text("settings.permissions.find_site", fallback: "Find a site"), focus: $searching)
+                        .accessibilityLabel(language.text("settings.permissions.find_site", fallback: "Find a site"))
+                    Picker(language.text("settings.permissions.filter", fallback: "Filter by permission"), selection: $kind) {
+                        Text(language.text("settings.permissions.all", fallback: "All permissions")).tag(Optional<CaptureChoices.Kind>.none)
+                        ForEach(CaptureChoices.listedKinds) { permission in
+                            Text(language.text(permission.title, fallback: permission.title)).tag(Optional(permission))
+                        }
+                    }
+                    .labelsHidden().fixedSize()
+                    .accessibilityLabel(language.text("settings.permissions.filter", fallback: "Filter by permission"))
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            if sites.isEmpty { Nothing(language.text("settings.permissions.none_matching", fallback: "No matching sites")) }
+            ForEach(sites.keys.sorted(), id: \.self) { origin in
                 Rule()
-                Line(URL(string: site).map(SiteCard.site) ?? site, "ui.can_send_notifications", localizedDetail: true) {
-                    Pill("ui.remove") { SiteNotifications.forget(site) }
+                PermissionSiteRow(origin: origin, entries: sites[origin, default: []],
+                                  notificationsEnabled: prefs.siteNotifications) { entry in
+                    browser.setSitePermission(nil, kind: entry.kind, origin: entry.origin)
                 }
             }
         }
+    }
+}
+
+private struct PermissionSiteRow: View {
+    @ObservedObject private var language = Language.shared
+    let origin: String
+    let entries: [CaptureChoices.Saved]
+    let notificationsEnabled: Bool
+    let reset: (CaptureChoices.Saved) -> Void
+    @State private var expanded = false
+    @State private var hovering = false
+
+    var body: some View {
+        let count = language.count("count.permissions", entries.count)
+        Button { expanded.toggle() } label: {
+            HStack(spacing: 8) {
+                Text(origin).font(.system(size: 13)).foregroundStyle(Palette.ink)
+                Spacer(minLength: 8)
+                Text(count).font(.system(size: 11.5)).foregroundStyle(Palette.muted)
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(Palette.muted)
+            }
+            .padding(.leading, 14 + SettingsPanel.listInset)
+            .padding(.trailing, 14).frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .background(hovering ? Palette.hover : .clear)
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, -SettingsPanel.listInset)
+        .onHover { hovering = $0 }
+        .accessibilityLabel(language.format("settings.permissions.site_summary", fallback: "%1$@, %2$@", origin, count))
+        .accessibilityValue(expanded
+            ? language.text("settings.permissions.expanded", fallback: "Expanded")
+            : language.text("settings.permissions.collapsed", fallback: "Collapsed"))
+
+        if expanded {
+            ForEach(entries) { entry in
+                let action = entry.alternativeSpelling
+                    ? language.text("settings.permissions.remove_record", fallback: "Remove record")
+                    : language.text("settings.permissions.reset", fallback: "Reset")
+                let kindTitle = language.text(entry.kind.title, fallback: entry.kind.title)
+                Line(kindTitle, detail(entry)) {
+                    Pill(action) { reset(entry) }
+                        .accessibilityLabel(language.format("settings.permissions.action_for_origin", fallback: "%1$@: %2$@ for %3$@", action, kindTitle, entry.origin))
+                }
+            }
+        }
+    }
+
+    private func detail(_ entry: CaptureChoices.Saved) -> String {
+        let choiceTitle = language.text(entry.choice.title, fallback: entry.choice.title)
+        let off = entry.kind == .notifications && !notificationsEnabled
+        if entry.alternativeSpelling {
+            return off
+                ? language.format("settings.permissions.saved_may_differ_notifications_off", fallback: "Saved %1$@ · May differ from current permission · Notifications are off", choiceTitle)
+                : language.format("settings.permissions.saved_may_differ", fallback: "Saved %1$@ · May differ from current permission", choiceTitle)
+        }
+        if entry.choice == .different {
+            return off
+                ? language.text("settings.permissions.different_notifications_off", fallback: "Different answers; refusal applies · Notifications are off")
+                : language.text("settings.permissions.different", fallback: "Different answers; refusal applies")
+        }
+        return off
+            ? language.format("settings.permissions.status_notifications_off", fallback: "%1$@ · Notifications are off", choiceTitle)
+            : choiceTitle
     }
 }
 
@@ -1788,12 +2505,30 @@ private struct RememberedAgents: View {
     }
 
     private static func day(_ date: Date) -> String {
-        date.formatted(.dateTime.day().month(.abbreviated))
+        date.formatted(.dateTime.day().month(.abbreviated).locale(Language.shared.locale))
     }
 
     private static func when(_ date: Date) -> String {
         let format = RelativeDateTimeFormatter()
+        format.locale = Language.shared.locale
         format.unitsStyle = .full
-        return Date().timeIntervalSince(date) < 60 ? "just now" : format.localizedString(for: date, relativeTo: Date())
+        return Date().timeIntervalSince(date) < 60
+            ? Language.shared.text("settings.trust.just_now", fallback: "just now")
+            : format.localizedString(for: date, relativeTo: Date())
+    }
+}
+
+/// A switch with a word beside it, for a row that holds two.
+struct LabelledSwitch: View {
+    let title: String
+    @Binding var on: Bool
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Palette.muted)
+            Switch(on: $on)
+        }
     }
 }

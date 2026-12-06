@@ -60,10 +60,16 @@ struct HistoryPanel: View {
     /// Which history Clear takes: nil for every space's, as Safari's All
     /// Profiles; shown only when a signed-out space keeps one of its own.
     @State private var clearsIn: UUID?
+    /// How far back Clear History reaches (the last hour, today, today and
+    /// yesterday, or all history — #1835).
+    @State private var clearsSpan: History.Span = .all
     private var clearing: Bool { browser.recallMode == .clearing }
 
     var body: some View {
-        Plate("page.history", localizedTitle: true, width: 600, close: { browser.recalling = false }) {
+        // The row reads the click's keys (TabClick); watched from here too,
+        // so a window whose tabs were never drawn still reads them.
+        _ = TabClick.watching
+        return Plate("page.history", localizedTitle: true, width: 600, close: { browser.recalling = false }) {
             VStack(alignment: .leading, spacing: 14) {
                 Hunt(text: $browser.recallHunt, prompt: "Search everywhere you have been", focus: $hunting)
 
@@ -73,7 +79,7 @@ struct HistoryPanel: View {
                     // Lazy: only the lines in view are made. Two thousand of
                     // them, each with its icon, took the panel a third of a
                     // second to open, and scrolling redrew them all.
-                    ScrollView(showsIndicators: false) {
+                    ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(lines) { line in
                                 switch line.kind {
@@ -90,6 +96,16 @@ struct HistoryPanel: View {
                                                 // In this tab, as Chrome's
                                                 // history does: Back returns here.
                                                 (browser.pageTab(.history) ?? browser.active)?.go(to: trace.url)
+                                            },
+                                            newTab: { front in
+                                                // Behind this one, as Chrome's
+                                                // history does, so the list stays
+                                                // open for the page after it;
+                                                // with ⇧ too, in front, as a
+                                                // link's ⇧⌘-click is.
+                                                browser.open(trace.url, foreground: front,
+                                                            from: browser.pageTab(.history) ?? browser.active,
+                                                            mayWait: true)
                                             },
                                             forget: {
                                                 browser.history.forget(trace.key)
@@ -157,8 +173,17 @@ struct HistoryPanel: View {
                         .pickerStyle(.menu)
                         .fixedSize()
                     }
+                    Picker("", selection: $clearsSpan) {
+                        ForEach(History.Span.allCases) { span in
+                            Text(spanTitle(span)).tag(span)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
                     Pill("ui.clear") {
-                        browser.clearHistory(in: scopes.contains { $0.space == clearsIn } ? clearsIn : nil)
+                        browser.clearHistory(in: scopes.contains { $0.space == clearsIn } ? clearsIn : nil,
+                                             span: clearsSpan)
                         clearsIn = nil
                         refresh()
                         withAnimation(Motion.settle) { browser.recallMode = .history }
@@ -181,25 +206,56 @@ struct HistoryPanel: View {
         .transition(.opacity)
     }
 
-    private var historyDetail: String {
-        guard let clearsIn, let scope = browser.historyScopes.first(where: { $0.space == clearsIn }) else {
-            return language.text("ui.everywhere_you_have_been", fallback: "Everywhere you have been")
+    private func spanTitle(_ span: History.Span) -> String {
+        switch span {
+        case .lastHour: return language.text("history.span.last_hour", fallback: "The last hour")
+        case .today: return language.text("date.today", fallback: "Today")
+        case .todayAndYesterday: return language.text("history.span.today_and_yesterday", fallback: "Today and yesterday")
+        case .all: return language.text("history.span.all", fallback: "All history")
         }
-        return language.format("history.where_in_space", fallback: "Where you have been in %1$@", scope.name)
+    }
+
+    private var historyDetail: String {
+        let scope = clearsIn.flatMap { id in browser.historyScopes.first(where: { $0.space == id })?.name }
+        switch (clearsSpan, scope) {
+        case (.all, nil): return language.text("ui.everywhere_you_have_been", fallback: "Everywhere you have been")
+        case (.all, let name?): return language.format("history.where_in_space", fallback: "Where you have been in %1$@", name)
+        // History keeps one record per page, with its last visit: a page
+        // visited before and again in the range goes whole.
+        case (.lastHour, nil): return language.text("history.clear.last_hour", fallback: "Pages visited in the last hour, and their earlier visits")
+        case (.lastHour, let name?): return language.format("history.clear.last_hour_in_space", fallback: "Pages visited in %1$@ in the last hour, and their earlier visits", name)
+        case (.today, nil): return language.text("history.clear.today", fallback: "Pages visited today, and their earlier visits")
+        case (.today, let name?): return language.format("history.clear.today_in_space", fallback: "Pages visited in %1$@ today, and their earlier visits", name)
+        case (.todayAndYesterday, nil): return language.text("history.clear.today_and_yesterday", fallback: "Pages visited today and yesterday, and their earlier visits")
+        case (.todayAndYesterday, let name?): return language.format("history.clear.today_and_yesterday_in_space", fallback: "Pages visited in %1$@ today and yesterday, and their earlier visits", name)
+        }
     }
 
     private func refresh() {
         traces = browser.history.everything(matching: browser.recallHunt)
+        guard !traces.isEmpty else { lines = []; return }
         let calendar = Calendar.current
-        let grouped = Dictionary(grouping: traces) { calendar.startOfDay(for: $0.last) }
         var made: [Listed] = []
-        for day in grouped.keys.sorted(by: >) {
-            let rows = grouped[day]!.sorted { $0.last > $1.last }
-            made.append(Listed(id: "day " + day.description, kind: .day(day)))
-            for (index, trace) in rows.enumerated() {
-                made.append(Listed(id: trace.id, kind: .trace(trace, first: index == 0, last: index == rows.count - 1)))
+        made.reserveCapacity(traces.count + 16)
+        var dayStart = calendar.startOfDay(for: traces[0].last)
+        var groupStart = 0
+        func flush(_ end: Int) {
+            made.append(Listed(id: "day " + dayStart.description, kind: .day(dayStart)))
+            let lastIndex = end - 1
+            for index in groupStart..<end {
+                let trace = traces[index]
+                made.append(Listed(id: trace.id, kind: .trace(trace, first: index == groupStart, last: index == lastIndex)))
             }
         }
+        for index in 1..<traces.count {
+            let date = traces[index].last
+            if date < dayStart {
+                flush(index)
+                dayStart = calendar.startOfDay(for: date)
+                groupStart = index
+            }
+        }
+        flush(traces.count)
         lines = made
     }
 
@@ -240,6 +296,7 @@ struct HistoryPanel: View {
         @ObservedObject private var language = Language.shared
         let trace: History.Trace
         let go: () -> Void
+        let newTab: (_ front: Bool) -> Void
         let forget: () -> Void
 
         @State private var hovering = false
@@ -273,7 +330,14 @@ struct HistoryPanel: View {
             .padding(.vertical, 9)
             .background(hovering ? Palette.hover : .clear)
             .contentShape(Rectangle())
-            .onTapGesture(perform: go)
+            .onTapGesture {
+                // ⌘-click opens it in a tab behind, as Chrome's history does,
+                // ⇧⌘-click in a tab in front, as a link's does. The keys are
+                // the click's own (TabClick): a tap ends after AppKit has let
+                // go of its event.
+                let flags = TabClick.flags
+                if flags.contains(.command) { newTab(flags.contains(.shift)) } else { go() }
+            }
             .onHover { hovering = $0 }
             .animation(Motion.quick, value: hovering)
         }
@@ -351,45 +415,76 @@ struct DownloadsPanel: View {
         }
     }
 
+    /// The downloads under way from this window's profile.
+    private var current: [FetchEntry] { fetches.entries.filter { $0.profile == browser.profileID } }
+
+    @ViewBuilder
+    private func listRows(current: [FetchEntry], kept: [Keep]) -> some View {
+        if !current.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Caption("ui.current_downloads", localized: true)
+                Card {
+                    ForEach(Array(current.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 { Rule() }
+                        FetchRow(
+                            entry: entry,
+                            prefs: browser.prefs,
+                            pause: { browser.pauseDownload(entry) },
+                            resume: { browser.resumeDownload(entry) },
+                            retry: { browser.retryDownload(entry) },
+                            cancel: { browser.cancelDownload(entry) }
+                        )
+                    }
+                }
+            }
+        }
+
+        if !kept.isEmpty {
+            Caption("ui.completed", localized: true)
+                .padding(.top, current.isEmpty ? 0 : 10)
+                .padding(.bottom, 6)
+            ForEach(Array(kept.enumerated()), id: \.element.id) { index, keep in
+                let first = index == 0
+                let last = index == kept.count - 1
+                VStack(spacing: 0) {
+                    if !first { Rule() }
+                    KeptRow(
+                        keep: keep,
+                        prefs: browser.prefs,
+                        open: { loot.open(keep) },
+                        reveal: { loot.reveal(keep) },
+                        forget: { loot.forget(keep) }
+                    )
+                }
+                .background(Palette.ground)
+                .clipShape(HistoryPanel.Slice(first: first, last: last))
+                .overlay(
+                    HistoryPanel.Slice(first: first, last: last)
+                        .strokeBorder(Palette.hairline, lineWidth: 1)
+                        .padding(.top, first ? 0 : -1)
+                        .padding(.bottom, last ? 0 : -1)
+                        .clipped()
+                )
+            }
+        }
+    }
+
     @ViewBuilder
     private var list: some View {
-        if fetches.entries.isEmpty && loot.kept.isEmpty {
+        let current = current
+        let kept = loot.kept
+        if current.isEmpty && kept.isEmpty {
             Card { Nothing("ui.nothing_downloaded_yet") }
         } else {
             FadingScroll {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if !fetches.entries.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Caption("ui.current_downloads", localized: true)
-                            Card {
-                                ForEach(Array(fetches.entries.enumerated()), id: \.element.id) { index, entry in
-                                    if index > 0 { Rule() }
-                                    FetchRow(
-                                        entry: entry,
-                                        pause: { browser.pauseDownload(entry) },
-                                        resume: { browser.resumeDownload(entry) },
-                                        retry: { browser.retryDownload(entry) },
-                                        cancel: { browser.cancelDownload(entry) }
-                                    )
-                                }
-                            }
+                Group {
+                    if kept.count > 24 {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            listRows(current: current, kept: kept)
                         }
-                    }
-
-                    if !loot.kept.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Caption("ui.completed", localized: true)
-                            Card {
-                                ForEach(Array(loot.kept.enumerated()), id: \.element.id) { index, keep in
-                                    if index > 0 { Rule() }
-                                    KeptRow(
-                                        keep: keep,
-                                        open: { loot.open(keep) },
-                                        reveal: { loot.reveal(keep) },
-                                        forget: { loot.forget(keep) }
-                                    )
-                                }
-                            }
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            listRows(current: current, kept: kept)
                         }
                     }
                 }
@@ -404,27 +499,33 @@ struct DownloadsPanel: View {
 
     /// The list's scroll, fading out at its foot while more lies below
     /// rather than cutting a line in half; less as the end comes up, and
-    /// not at all once it is in view. A mask, so it is the same in light
-    /// and dark and over whatever the list is drawn on.
+    /// not at all once it is in view. Its head does the same once scrolled,
+    /// so a caption going under the title line isn't sliced across. A mask,
+    /// so it is the same in light and dark and over whatever the list is
+    /// drawn on.
     private struct FadingScroll<Content: View>: View {
         @ViewBuilder let content: () -> Content
         /// Where the list ends, and how tall the scroll is: the end lies
         /// below the foot by the difference.
         @State private var end: CGFloat = 0
+        /// Where the list starts: above the scroll's top by as much as it
+        /// has been scrolled.
+        @State private var start: CGFloat = 0
         @State private var height: CGFloat = 0
         private let fade: CGFloat = 24
         private static var space: String { "downloads.list" }
 
         var body: some View {
-            ScrollView(showsIndicators: false) {
+            ScrollView {
                 content()
                     // Read where it is rather than sent up as a preference:
                     // one from inside the scroll never came out of it here.
                     .background(GeometryReader { list in
-                        let bottom = list.frame(in: .named(Self.space)).maxY
+                        let frame = list.frame(in: .named(Self.space))
                         Color.clear
-                            .onAppear { end = bottom }
-                            .onChange(of: bottom) { _, new in end = new }
+                            .onAppear { end = frame.maxY; start = frame.minY }
+                            .onChange(of: frame.maxY) { _, new in end = new }
+                            .onChange(of: frame.minY) { _, new in start = new }
                     })
             }
             .coordinateSpace(name: Self.space)
@@ -437,6 +538,9 @@ struct DownloadsPanel: View {
             })
             .mask {
                 VStack(spacing: 0) {
+                    LinearGradient(colors: [.black.opacity(1 - min(1, max(0, -start) / fade)), .black],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: fade)
                     Rectangle()
                     LinearGradient(colors: [.black, .black.opacity(1 - min(1, max(0, end - height) / fade))],
                                    startPoint: .top, endPoint: .bottom)
@@ -449,26 +553,40 @@ struct DownloadsPanel: View {
     private struct FetchRow: View {
         @ObservedObject private var language = Language.shared
         @ObservedObject var entry: FetchEntry
+        @ObservedObject var prefs: Preferences
         let pause: () -> Void
         let resume: () -> Void
         let retry: () -> Void
         let cancel: () -> Void
 
+        private var received: String {
+            ByteCountFormatter.string(fromByteCount: entry.completedBytes, countStyle: .file)
+        }
+
         private var bytes: String {
-            let received = ByteCountFormatter.string(fromByteCount: entry.completedBytes, countStyle: .file)
-            guard entry.totalBytes > 0 else { return received + " downloaded" }
+            guard entry.totalBytes > 0 else { return language.format("downloads.bytes_downloaded", fallback: "%1$@ downloaded", received) }
             let total = ByteCountFormatter.string(fromByteCount: entry.totalBytes, countStyle: .file)
-            return "\(received) of \(total)"
+            return language.format("downloads.bytes_of", fallback: "%1$@ of %2$@", received, total)
         }
 
         private var stateLabel: String {
             switch entry.state {
-            case .downloading: return language.text("downloads.downloading", fallback: "Downloading")
+            case .downloading: return entry.stalled
+                ? language.text("downloads.stalled", fallback: "Stalled")
+                : language.text("downloads.downloading", fallback: "Downloading")
             case .pausing: return language.text(entry.stopping, fallback: entry.stopping)
             case .paused: return language.text("downloads.paused", fallback: "Paused")
             case .resuming: return language.text("downloads.resuming", fallback: "Resuming…")
             case .failed: return language.text("downloads.failed", fallback: "Failed")
             }
+        }
+
+        private func status(_ text: String) -> some View {
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Palette.muted)
+                .monospacedDigit()
+                .lineLimit(1)
         }
 
         private var icon: String {
@@ -504,12 +622,13 @@ struct DownloadsPanel: View {
                                 }
                                 .frame(width: 68, height: 3)
                         }
-                        Text(language.format("downloads.state_bytes", fallback: "%1$@ · %2$@", stateLabel, bytes))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Palette.muted)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        // A row with three buttons has little room left: say
+                        // less rather than cut the amount out of the middle.
+                        ViewThatFits(in: .horizontal) {
+                            status(language.format("downloads.state_bytes", fallback: "%1$@ · %2$@", stateLabel, bytes))
+                            status(language.format("downloads.state_bytes", fallback: "%1$@ · %2$@", stateLabel, received))
+                            status(stateLabel)
+                        }
                     }
                     if case .failed = entry.state {
                         Text(entry.errorDescription ?? language.text("downloads.failure", fallback: "The download failed."))
@@ -518,15 +637,52 @@ struct DownloadsPanel: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
+                    // Beside the text, the buttons left it a few letters
+                    // wide; under it, the name and status read whole.
+                    if hasControls {
+                        controls
+                            .padding(.top, 4)
+                    }
                 }
-                Spacer(minLength: 4)
-                controls
+                Spacer(minLength: 0)
+                // Icons are narrow enough to sit to the right, where a
+                // finished download's are (KeptRow), level with the name
+                // and status.
+                if iconsBeside {
+                    HStack(spacing: 2) {
+                        if entry.canResume { QuickIcon("play", language.text("Resume", fallback: "Resume"), act: resume) }
+                        QuickIcon("xmark", language.text("Remove", fallback: "Remove"), tint: .red, act: cancel)
+                    }
+                    .padding(.top, 6)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .contentShape(Rectangle())
             .contextMenu { if let address = entry.address { CopyAddress(address: address) } }
         }
+
+        /// Resume and Remove as an outlined ▶ and a red ✕ to the right of
+        /// the text, with Settings' icons on, for a paused or failed download.
+        private var iconsBeside: Bool {
+            guard prefs.downloadIcons else { return false }
+            switch entry.state {
+            case .paused, .failed: return true
+            case .downloading, .pausing, .resuming: return false
+            }
+        }
+
+        /// Retry keeps its word under the text; with the icons beside it, a
+        /// download that can resume has nothing left to put there.
+        private var retryShown: Bool {
+            switch entry.state {
+            case .paused: return !entry.canResume && entry.canRetry
+            case .failed: return entry.canRetry
+            case .downloading, .pausing, .resuming: return false
+            }
+        }
+
+        private var hasControls: Bool { !iconsBeside || retryShown }
 
         @ViewBuilder
         private var controls: some View {
@@ -542,30 +698,20 @@ struct DownloadsPanel: View {
                         .disabled(true)
                     Quick("Cancel", act: cancel)
                 }
-            case .paused:
+            case .paused, .failed:
                 HStack(spacing: 4) {
-                    if entry.canResume {
-                        Quick("Resume", act: resume)
-                    } else if entry.canRetry {
+                    if !iconsBeside, entry.canResume { Quick("Resume", act: resume) }
+                    if retryShown {
                         Quick("Retry", act: retry)
                             .help(Text("ui.start_the_download_again_from_the_beginning", bundle: Language.resources))
                     }
-                    Quick("Remove", act: cancel)
+                    if !iconsBeside { Quick("Remove", act: cancel) }
                 }
             case .resuming:
                 HStack(spacing: 4) {
                     Quick("Resuming…", act: {})
                         .disabled(true)
                     Quick("Cancel", act: cancel)
-                }
-            case .failed:
-                HStack(spacing: 4) {
-                    if entry.canResume { Quick("Resume", act: resume) }
-                    if entry.canRetry {
-                        Quick("Retry", act: retry)
-                            .help(Text("ui.start_the_download_again_from_the_beginning", bundle: Language.resources))
-                    }
-                    Quick("Remove", act: cancel)
                 }
             }
         }
@@ -574,6 +720,7 @@ struct DownloadsPanel: View {
     private struct KeptRow: View {
         @ObservedObject private var language = Language.shared
         let keep: Keep
+        @ObservedObject var prefs: Preferences
         let open: () -> Void
         let reveal: () -> Void
         let forget: () -> Void
@@ -581,15 +728,16 @@ struct DownloadsPanel: View {
         @State private var hovering = false
 
         var body: some View {
+            let exists = keep.stillThere
             HStack(spacing: 12) {
-                Image(systemName: keep.stillThere ? "doc" : "doc.badge.ellipsis")
+                Image(systemName: exists ? "doc" : "doc.badge.ellipsis")
                     .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(keep.stillThere ? Palette.muted : Palette.faint)
+                    .foregroundStyle(exists ? Palette.muted : Palette.faint)
                     .frame(width: 18)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(keep.name)
                         .font(.system(size: 13))
-                        .foregroundStyle(keep.stillThere ? Palette.ink : Palette.faint)
+                        .foregroundStyle(exists ? Palette.ink : Palette.faint)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(keep.from.isEmpty ? When.said(keep.date) : "\(keep.from) · \(When.said(keep.date))")
@@ -599,8 +747,15 @@ struct DownloadsPanel: View {
                 }
                 Spacer(minLength: 8)
                 if hovering {
-                    if keep.stillThere { Quick("Show in Finder", act: reveal) }
-                    Quick("Remove", tint: .red.opacity(0.75), act: forget)
+                    if prefs.downloadIcons {
+                        HStack(spacing: 2) {
+                            if exists { QuickIcon("folder", language.text("Show in Finder", fallback: "Show in Finder"), act: reveal) }
+                            QuickIcon("xmark", language.text("Remove", fallback: "Remove"), tint: .red, act: forget)
+                        }
+                    } else {
+                        if exists { Quick("Show in Finder", act: reveal) }
+                        Quick("Remove", tint: .red.opacity(0.75), act: forget)
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -608,9 +763,29 @@ struct DownloadsPanel: View {
             .background(hovering ? Palette.hover : .clear)
             .contentShape(Rectangle())
             .contextMenu { if let address = keep.address { CopyAddress(address: address) } }
-            .onTapGesture { if keep.stillThere { open() } }
+            .modifier(DragOut(keep: keep, exists: exists))
+            .onTapGesture { if exists { open() } }
             .onHover { hovering = $0 }
             .animation(Motion.quick, value: hovering)
+        }
+    }
+
+    private struct DragOut: ViewModifier {
+        let keep: Keep
+        let exists: Bool
+
+        func body(content: Content) -> some View {
+            if exists {
+                content.onDrag {
+                    keep.dragged ?? NSItemProvider()
+                } preview: {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: keep.path))
+                        .resizable()
+                        .frame(width: 32, height: 32)
+                }
+            } else {
+                content
+            }
         }
     }
 

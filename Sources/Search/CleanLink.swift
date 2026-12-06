@@ -25,9 +25,91 @@ enum CleanLink {
         "x-amz-signature", "x-goog-signature", "signature", "sig",
     ]
 
-    /// The address without its tracking parameters, or the same address
-    /// when there is nothing to take out or it can't be touched safely.
+    private static let trackingOnMatch: [String: [(exact: String, dot: String)]] = trackingOn.mapValues { sites in
+        sites.map { ($0, "." + $0) }
+    }
+
     static func clean(_ url: URL) -> URL {
+        if url.baseURL == nil {
+            let raw = url.absoluteString
+            let utf8 = raw.utf8
+            guard hasWebScheme(utf8) else { return url }
+            var qIdx: String.UTF8View.Index?
+            var hashIdx = utf8.endIndex
+            var idx = utf8.startIndex
+            while idx < utf8.endIndex {
+                let b = utf8[idx]
+                if b == 0x3F, qIdx == nil {
+                    qIdx = idx
+                } else if b == 0x23 {
+                    hashIdx = idx
+                    break
+                }
+                idx = utf8.index(after: idx)
+            }
+            guard let questionIndex = qIdx else { return url }
+            let queryStart = utf8.index(after: questionIndex)
+            guard queryStart < hashIdx else { return url }
+
+            var hostCache: String?
+            func resolvedHost() -> String {
+                if let hostCache { return hostCache }
+                let h = (url.host(percentEncoded: false) ?? "").lowercased()
+                hostCache = h
+                return h
+            }
+
+            var anyTracked = false
+            var pStart = queryStart
+            while true {
+                var pEnd = pStart
+                var eqIdx: String.UTF8View.Index?
+                while pEnd < hashIdx, utf8[pEnd] != 0x26 {
+                    if eqIdx == nil, utf8[pEnd] == 0x3D { eqIdx = pEnd }
+                    pEnd = utf8.index(after: pEnd)
+                }
+                let nameEnd = eqIdx ?? pEnd
+                let name = decodedParamName(raw, from: pStart, to: nameEnd)
+                if signatures.contains(name) { return url }
+                if !anyTracked && tracksParam(name, host: resolvedHost) { anyTracked = true }
+                if pEnd == hashIdx { break }
+                pStart = utf8.index(after: pEnd)
+            }
+            guard anyTracked else { return url }
+
+            var kept: [Substring] = []
+            pStart = queryStart
+            while true {
+                var pEnd = pStart
+                var eqIdx: String.UTF8View.Index?
+                while pEnd < hashIdx, utf8[pEnd] != 0x26 {
+                    if eqIdx == nil, utf8[pEnd] == 0x3D { eqIdx = pEnd }
+                    pEnd = utf8.index(after: pEnd)
+                }
+                let nameEnd = eqIdx ?? pEnd
+                let name = decodedParamName(raw, from: pStart, to: nameEnd)
+                if !tracksParam(name, host: resolvedHost) {
+                    kept.append(raw[pStart..<pEnd])
+                }
+                if pEnd == hashIdx { break }
+                pStart = utf8.index(after: pEnd)
+            }
+            var rebuilt = String()
+            rebuilt.reserveCapacity(raw.utf8.count)
+            rebuilt.append(contentsOf: raw[..<questionIndex])
+            if !kept.isEmpty {
+                rebuilt.append("?")
+                for (i, piece) in kept.enumerated() {
+                    if i > 0 { rebuilt.append("&") }
+                    rebuilt.append(contentsOf: piece)
+                }
+            }
+            if hashIdx < utf8.endIndex {
+                rebuilt.append(contentsOf: raw[hashIdx...])
+            }
+            if let cleaned = URL(string: rebuilt) { return cleaned }
+        }
+
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let query = parts.percentEncodedQuery, !query.isEmpty
@@ -45,10 +127,55 @@ enum CleanLink {
         return parts.url ?? url
     }
 
+    private static func hasWebScheme(_ utf8: String.UTF8View) -> Bool {
+        var idx = utf8.startIndex
+        func nextLower() -> UInt8? {
+            guard idx < utf8.endIndex else { return nil }
+            let b = utf8[idx]
+            idx = utf8.index(after: idx)
+            return (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+        }
+        guard nextLower() == 0x68, nextLower() == 0x74, nextLower() == 0x74, nextLower() == 0x70 else { return false }
+        guard let fifth = nextLower() else { return false }
+        if fifth == 0x3A { return true }
+        return fifth == 0x73 && nextLower() == 0x3A
+    }
+
+    private static func decodedParamName(_ raw: String, from start: String.UTF8View.Index, to end: String.UTF8View.Index) -> String {
+        let utf8 = raw.utf8
+        var hasPlus = false
+        var hasPercent = false
+        var hasUpper = false
+        var hasNonASCII = false
+        var idx = start
+        while idx < end {
+            let b = utf8[idx]
+            if b == 0x2B { hasPlus = true }
+            else if b == 0x25 { hasPercent = true }
+            else if b >= 0x41 && b <= 0x5A { hasUpper = true }
+            else if b >= 0x80 { hasNonASCII = true }
+            idx = utf8.index(after: idx)
+        }
+        let slice = String(raw[start..<end])
+        if !hasPlus && !hasPercent {
+            return (hasUpper || hasNonASCII) ? slice.lowercased() : slice
+        }
+        let spaced = hasPlus ? slice.replacingOccurrences(of: "+", with: " ") : slice
+        let decoded = hasPercent ? (spaced.removingPercentEncoding ?? slice) : spaced
+        return decoded.lowercased()
+    }
+
+    private static func tracksParam(_ name: String, host: () -> String) -> Bool {
+        if name.hasPrefix("utm_") || tracking.contains(name) { return true }
+        guard let sites = trackingOnMatch[name] else { return false }
+        let h = host()
+        return sites.contains { h == $0.exact || h.hasSuffix($0.dot) }
+    }
+
     static func tracks(_ name: String, on host: String) -> Bool {
         if name.hasPrefix("utm_") || tracking.contains(name) { return true }
-        guard let sites = trackingOn[name] else { return false }
-        return sites.contains { host == $0 || host.hasSuffix("." + $0) }
+        guard let sites = trackingOnMatch[name] else { return false }
+        return sites.contains { host == $0.exact || host.hasSuffix($0.dot) }
     }
 
     /// Into the clipboard, as Copy Address puts one there.

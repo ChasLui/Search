@@ -126,47 +126,47 @@ enum Reader {
     /// The guess, for a page with no twin. Called with `sheet`.
     static let script = present + """
 
-      function prose(el) {
-        var paragraphs = el.querySelectorAll('p');
-        if (paragraphs.length < 2) return 0;
-        var letters = 0;
-        for (var i = 0; i < paragraphs.length; i++) {
-          letters += (paragraphs[i].innerText || '').length;
-        }
-        if (letters < 400) return 0;
-        // A rail of related links has plenty of text and nothing to read.
-        // What tells such a rail from an article is not how many links it
-        // holds but how much of it they are: a rail is almost all link, an
-        // article that cites its sources a tenth of itself at most. Counting
-        // them punished every article with citations, by 14 apiece, until a
-        // stray box of four link-free paragraphs outscored the article it sat
-        // beside (#757). The ratio is taken from textContent, which asks for
-        // no layout, and both halves of it are measured the same way.
-        var whole = (el.textContent || '').length;
-        if (!whole) return 0;
-        var inside = 0, links = el.querySelectorAll('a');
-        for (var j = 0; j < links.length; j++) {
-          inside += (links[j].textContent || '').length;
-        }
-        return letters * (1 - Math.min(inside / whole, 1));
-      }
-
       function best() {
         var candidates = document.querySelectorAll(
           'article, main, [role="main"], .post, .entry, .article, .content, #content, div, section'
         );
-        var top = null, mark = 0;
+        var stats = new Map();
         for (var i = 0; i < candidates.length; i++) {
-          var el = candidates[i], score = prose(el);
+          stats.set(candidates[i], { count: 0, letters: 0, links: 0 });
+        }
+        var paragraphs = document.querySelectorAll('p');
+        for (var p = 0; p < paragraphs.length; p++) {
+          var para = paragraphs[p];
+          var len = (para.innerText || '').length;
+          for (var anc = para.parentElement; anc; anc = anc.parentElement) {
+            var st = stats.get(anc);
+            if (st) { st.count++; st.letters += len; }
+          }
+        }
+        var survivors = [];
+        for (var i = 0; i < candidates.length; i++) {
+          var el = candidates[i], st = stats.get(el);
+          if (st.count >= 2 && st.letters >= 400) survivors.push(el);
+        }
+        if (!survivors.length) return null;
+        var survivorSet = new Set(survivors);
+        var allLinks = document.querySelectorAll('a');
+        for (var j = 0; j < allLinks.length; j++) {
+          var link = allLinks[j];
+          var linkLen = (link.textContent || '').length;
+          if (!linkLen) continue;
+          for (var anc = link.parentElement; anc; anc = anc.parentElement) {
+            if (survivorSet.has(anc)) stats.get(anc).links += linkLen;
+          }
+        }
+        var top = null, mark = 0;
+        for (var i = 0; i < survivors.length; i++) {
+          var el = survivors[i], st = stats.get(el);
+          var whole = (el.textContent || '').length;
+          if (!whole) continue;
+          var score = st.letters * (1 - Math.min(st.links / whole, 1));
           if (!score) continue;
           if (!top) { top = el; mark = score; continue; }
-          // Between a box and one it holds, the smaller is taken unless the
-          // larger is clearly better, not merely bigger. The box around an
-          // article and its comments scores a little above the article, a
-          // dozen short comments being text too, and reading mode would
-          // bring the comments in. The two sit within a sixth of each other
-          // there; a quarter is the margin, and any box further ahead than
-          // that is a better one rather than a wider one.
           if (top.contains(el)) {
             if (score * 1.25 > mark) { top = el; mark = score; }
           } else if (el.contains(top)) {
@@ -202,29 +202,25 @@ enum Reader {
         }
       }
 
-      // A chart's frame is as tall as its own script made it, and that script
-      // won't run in the reader: the height is read while the page shows it.
       var framed = article.querySelectorAll('iframe');
+      var frameHeights = [];
       for (var z = 0; z < framed.length; z++) {
-        framed[z].setAttribute('data-office-height', Math.round(framed[z].getBoundingClientRect().height));
+        frameHeights.push(Math.round(framed[z].getBoundingClientRect().height));
+      }
+      for (var z = 0; z < framed.length; z++) {
+        framed[z].setAttribute('data-office-height', frameHeights[z]);
       }
 
-      // Bloomberg keeps an article's byline, its takeaways and the video it
-      // opens with between the headline and the text, outside the part with
-      // the most prose. Such parts of its head come along, in the page's
-      // order: those drawn on the page, and never one from a menu, a rail or
-      // a footer. Class names are matched in part and whatever their case,
-      // as sites build them (BasicByline_byline__VTyoS); a subheading is an
-      // h2.
-      // The size a drawing in the text is given, an icon as often as not,
-      // goes with the page's styles: left to itself, an <svg> fills the
-      // column. The size it is drawn at is written onto it.
       var drawings = article.querySelectorAll('svg');
+      var svgUpdates = [];
       for (var dr = 0; dr < drawings.length; dr++) {
         if (drawings[dr].parentElement.closest('svg')) continue;
         var drawn = drawings[dr].getBoundingClientRect();
-        drawings[dr].setAttribute('width', Math.round(drawn.width));
-        drawings[dr].setAttribute('height', Math.round(drawn.height));
+        svgUpdates.push([drawings[dr], Math.round(drawn.width), Math.round(drawn.height)]);
+      }
+      for (var dr = 0; dr < svgUpdates.length; dr++) {
+        svgUpdates[dr][0].setAttribute('width', svgUpdates[dr][1]);
+        svgUpdates[dr][0].setAttribute('height', svgUpdates[dr][2]);
       }
 
       var heading = document.querySelector('h1');
@@ -288,6 +284,7 @@ enum Reader {
       [article].concat(above).forEach(function (root) {
         all = all.concat(Array.prototype.slice.call(root.querySelectorAll('*')));
       });
+      var toHide = [];
       for (var h = 0; h < all.length; h++) {
         var el = all[h];
         if (inherent.test(el.tagName) || el.closest('details:not([open])')) continue;
@@ -295,11 +292,12 @@ enum Reader {
         var gone = look.display === 'none' || look.visibility === 'hidden';
         if (!gone && (look.overflow === 'hidden' || look.clip !== 'auto')) {
           var box = el.getBoundingClientRect();
-          // The usual way of hiding text from sight but not from a screen
-          // reader: a box a pixel square, its overflow cut off.
           gone = box.width <= 1 && box.height <= 1;
         }
-        if (gone && !(look.display === 'none' && el.querySelector('p'))) el.setAttribute('data-office-hidden', '');
+        if (gone && !(look.display === 'none' && el.querySelector('p'))) toHide.push(el);
+      }
+      for (var h = 0; h < toHide.length; h++) {
+        toHide[h].setAttribute('data-office-hidden', '');
       }
 
       var title = (heading && heading.innerText.trim()) || document.title;
@@ -561,7 +559,8 @@ enum Reader {
     /// the next one. Light whenever reading mode doesn't follow the window.
     static var look: Look {
         get {
-            guard Store.settings.bool(forKey: "reader.follows") else { return .light }
+            // On unless turned off (Drice, 25 Nov 2026), as Preferences reads it.
+            guard Retired.on("reader.follows") else { return .light }
             return Store.settings.string(forKey: "reader.look").flatMap(Look.init) ?? .system
         }
         set { Store.settings.set(newValue.rawValue, forKey: "reader.look") }

@@ -31,17 +31,35 @@ final class Language: ObservableObject {
         return .module
     }()
 
+    private struct Table {
+        let bundle: Bundle
+        let strings: [String: String]
+        let stringsLoaded: Bool
+        let stringsdictKeys: Set<String>
+    }
+
+    private static var tables: [InterfaceLanguage: Table] = [:]
+
     @Published private(set) var selection: InterfaceLanguage
     @Published private(set) var effective: InterfaceLanguage
+    private(set) var locale: Locale
     private var bundle: Bundle
+    private var currentStrings: [String: String]
+    private var currentStringsLoaded: Bool
+    private var currentStringsdictKeys: Set<String>
     private var changes: NSObjectProtocol?
 
     private init() {
         let saved = Store.settings.string(forKey: Self.key).flatMap(InterfaceLanguage.init(rawValue:)) ?? .system
         let effective = Self.resolve(saved, preferred: Locale.preferredLanguages)
+        let table = Self.table(for: effective)
         self.selection = saved
         self.effective = effective
-        self.bundle = Self.bundle(for: effective)
+        self.locale = Self.makeLocale(for: effective)
+        self.bundle = table.bundle
+        self.currentStrings = table.strings
+        self.currentStringsLoaded = table.stringsLoaded
+        self.currentStringsdictKeys = table.stringsdictKeys
         changes = NotificationCenter.default.addObserver(
             forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -68,7 +86,6 @@ final class Language: ObservableObject {
     }
 
     private static func bundle(for language: InterfaceLanguage) -> Bundle {
-        // SwiftPM can lowercase the directory name, so use the casing in the bundle.
         let localization = resources.localizations.first {
             $0.caseInsensitiveCompare(language.rawValue) == .orderedSame
         }
@@ -76,15 +93,48 @@ final class Language: ObservableObject {
         return path.flatMap(Bundle.init(path:)) ?? resources
     }
 
-    private static let chineseBundle = bundle(for: .simplifiedChinese)
-
-    static func matches(_ title: String, english: String) -> Bool {
-        title == english || title == chineseBundle.localizedString(forKey: english, value: english, table: nil)
+    private static func table(for language: InterfaceLanguage) -> Table {
+        if let cached = tables[language] { return cached }
+        let bundle = Self.bundle(for: language)
+        let dictKeys: Set<String>
+        if let dictURL = bundle.url(forResource: "Localizable", withExtension: "stringsdict"),
+           let data = try? Data(contentsOf: dictURL),
+           let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] {
+            dictKeys = Set(dict.keys)
+        } else {
+            dictKeys = []
+        }
+        var strings: [String: String] = [:]
+        var loaded = false
+        if let stringsURL = bundle.url(forResource: "Localizable", withExtension: "strings"),
+           let data = try? Data(contentsOf: stringsURL),
+           let map = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: String] {
+            strings = map
+            loaded = true
+            if !dictKeys.isEmpty {
+                for key in dictKeys { strings.removeValue(forKey: key) }
+            }
+        }
+        let built = Table(bundle: bundle, strings: strings, stringsLoaded: loaded, stringsdictKeys: dictKeys)
+        tables[language] = built
+        return built
     }
 
-    var locale: Locale {
+    private static func makeLocale(for effective: InterfaceLanguage) -> Locale {
         let region = Locale.current.region.map { "_\($0.identifier)" } ?? ""
         return Locale(identifier: effective.rawValue + region)
+    }
+
+    private static let chineseTable = table(for: .simplifiedChinese)
+
+    static func matches(_ title: String, english: String) -> Bool {
+        if title == english { return true }
+        let table = chineseTable
+        if let value = table.strings[english] { return title == value }
+        if !table.stringsLoaded || table.stringsdictKeys.contains(english) {
+            return title == table.bundle.localizedString(forKey: english, value: english, table: nil)
+        }
+        return false
     }
 
     func select(_ choice: InterfaceLanguage) {
@@ -96,14 +146,30 @@ final class Language: ObservableObject {
 
     private func refresh() {
         let next = Self.resolve(selection, preferred: Locale.preferredLanguages)
-        guard next != effective else { return }
-        bundle = Self.bundle(for: next)
-        effective = next
-        NotificationCenter.default.post(name: Self.didChange, object: nil)
+        let nextLocale = Self.makeLocale(for: next)
+        if next != effective {
+            let table = Self.table(for: next)
+            bundle = table.bundle
+            currentStrings = table.strings
+            currentStringsLoaded = table.stringsLoaded
+            currentStringsdictKeys = table.stringsdictKeys
+            locale = nextLocale
+            effective = next
+            NotificationCenter.default.post(name: Self.didChange, object: nil)
+        } else if nextLocale != locale {
+            locale = nextLocale
+            objectWillChange.send()
+        }
     }
 
     func text(_ key: String, fallback: String) -> String {
-        bundle.localizedString(forKey: key, value: fallback, table: nil)
+        if let value = currentStrings[key] { return value }
+        if !currentStringsLoaded || currentStringsdictKeys.contains(key) {
+            let sentinel = "\u{0007}"
+            let resolved = bundle.localizedString(forKey: key, value: sentinel, table: nil)
+            return resolved == sentinel ? fallback : resolved
+        }
+        return fallback
     }
 
     func format(_ key: String, fallback: String, _ arguments: CVarArg...) -> String {

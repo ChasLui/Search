@@ -113,6 +113,7 @@ struct ExtensionsPage: View {
     /// through.
     @available(macOS 15.4, *)
     private struct FromSafariApps: View {
+        @ObservedObject private var language = Language.shared
         @ObservedObject var extensions: Extensions
         @State private var on = SafariApps.on
         @State private var found: [SafariApps.Found] = []
@@ -133,6 +134,13 @@ struct ExtensionsPage: View {
                             Line(item.name, Language.shared.format("ui.in_app", fallback: "In %1$@", item.app)) {
                                 if extensions.installed.contains(where: { $0.id == item.id }) {
                                     Text("ui.added", bundle: Language.resources).font(.system(size: 12)).foregroundStyle(Palette.muted)
+                                } else if let twin = SafariApps.twin(of: item.name, id: item.id, among: extensions.installed) {
+                                    // The same extension, added another way: adding it again ran it twice.
+                                    Text(language.text(
+                                        twin.fromStore ? "extension.safari_twin.store" : "extension.safari_twin.other",
+                                        fallback: twin.fromStore ? "Added from the Chrome Web Store" : "Added already"
+                                    ))
+                                        .font(.system(size: 12)).foregroundStyle(Palette.muted)
                                 } else {
                                     Pill("Add") { SafariApps.add(item, to: extensions) }
                                 }
@@ -187,11 +195,11 @@ struct ExtensionsPage: View {
 
         var body: some View {
             let context = extensions.contexts[item.id]
-            let sites = context.map(Extensions.asksForSites) == true
+            let sites = context.map(extensions.asksForSites(for:)) == true
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
                     Group {
-                        if let icon = context?.webExtension.icon(for: CGSize(width: 32, height: 32)) {
+                        if let icon = context.flatMap(extensions.icon32(for:)) {
                             Image(nsImage: icon).resizable().interpolation(.high)
                         } else {
                             Image(systemName: "puzzlepiece.extension").foregroundStyle(Palette.muted)
@@ -219,7 +227,7 @@ struct ExtensionsPage: View {
                                 .textSelection(.enabled)
                         }
                         // Running, but without what it is for (#1208).
-                        if let limit = context.flatMap({ Extensions.localizedCantDo($0.webExtension.manifest) }) {
+                        if let limit = context.flatMap(extensions.localizedCantDo(for:)) {
                             Text(limit)
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(Palette.unsafe)
@@ -279,6 +287,11 @@ struct ExtensionsPage: View {
             if item.source != nil || !item.fromStore {
                 Button { extensions.reload(item.id) } label: { Text("ui.reload", bundle: Language.resources) }
             }
+            if item.fromStore, item.heldUpdate != nil {
+                Button { extensions.reviewUpdate(item.id) } label: {
+                    Text(language.text("extension.review_update", fallback: "Review Update…"))
+                }
+            }
             if let context {
                 Divider()
                 if (context.webExtension.manifest["incognito"] as? String) == "not_allowed" {
@@ -305,12 +318,13 @@ struct ExtensionsPage: View {
 
         private func detail(_ context: WKWebExtensionContext?) -> String {
             var parts = [Language.shared.format("extension.version", fallback: "Version %1$@", item.version), item.fromStore ? "Chrome Web Store" : folder]
+            if let held = item.heldUpdate { parts.append(Language.shared.format("extension.update_waiting", fallback: "update %1$@ waiting for your OK", held)) }
             if item.enabled, context == nil, extensions.notStarted[item.id] == nil { parts.append(Language.shared.text("extension.could_not_start", fallback: "couldn't start")) }
             if extensions.newTabPageID == item.id {
                 parts.append(Language.shared.text("extension.shows_in_new_tabs", fallback: "shows in new tabs"))
             }
             if context?.hasAccessToPrivateData == true { parts.append(Language.shared.text("extension.allowed_private", fallback: "allowed in private tabs")) }
-            if let errors = context.map(Extensions.errors(of:)), !errors.isEmpty { parts.append(Language.shared.count("count.warnings", errors.count)) }
+            if let count = context.map(extensions.errorCount(for:)), count > 0 { parts.append(Language.shared.count("count.warnings", count)) }
             return parts.joined(separator: " · ")
         }
     }

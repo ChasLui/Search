@@ -69,6 +69,120 @@ enum ExtensionFetch {
         return loopback(url) && declares(url, in: context.webExtension.manifest)
     }
 
+    private nonisolated static let loopbackPatternRegex = try! NSRegularExpression(pattern: #"^(\*|https?)://(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5}|\*)/"#)
+    private nonisolated static let setCookieSplitRegex = try! NSRegularExpression(pattern: #",(?=\s*[^;,=\s]+=)"#)
+    private nonisolated static let disallowedRegexFeatures = try! NSRegularExpression(pattern: #"\\[1-9]|\\k<|\(\?<?[=!]"#)
+    private nonisolated static let tokenTable: [Bool] = {
+        var table = [Bool](repeating: false, count: 256)
+        for byte in "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".utf8 {
+            table[Int(byte)] = true
+        }
+        return table
+    }()
+
+    private nonisolated static func isToken(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        for byte in text.utf8 where !tokenTable[Int(byte)] { return false }
+        return true
+    }
+
+    private nonisolated static let delegateQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "search.extension-fetch.delegate"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    private final class SessionRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var active: [ObjectIdentifier: Exchange] = [:]
+
+        nonisolated func register(_ exchange: Exchange, for task: URLSessionTask) {
+            lock.lock()
+            active[ObjectIdentifier(task)] = exchange
+            lock.unlock()
+        }
+
+        nonisolated func unregister(_ task: URLSessionTask) {
+            lock.lock()
+            active.removeValue(forKey: ObjectIdentifier(task))
+            lock.unlock()
+        }
+
+        nonisolated private func exchange(for task: URLSessionTask) -> Exchange? {
+            lock.lock()
+            defer { lock.unlock() }
+            return active[ObjectIdentifier(task)]
+        }
+
+        nonisolated private func takeExchange(for task: URLSessionTask) -> Exchange? {
+            lock.lock()
+            defer { lock.unlock() }
+            return active.removeValue(forKey: ObjectIdentifier(task))
+        }
+
+        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            guard let exchange = exchange(for: task) else {
+                completionHandler(nil)
+                return
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    exchange.handleRedirect(response: response, newRequest: request, completionHandler: completionHandler)
+                }
+            }
+        }
+
+        nonisolated func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            guard let exchange = exchange(for: dataTask) else {
+                completionHandler(.cancel)
+                return
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    exchange.handleResponse(response, completionHandler: completionHandler)
+                }
+            }
+        }
+
+        nonisolated func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard let exchange = exchange(for: dataTask) else { return }
+            let encoded = data.base64EncodedString()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    exchange.handleChunk(encoded)
+                }
+            }
+        }
+
+        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard let exchange = takeExchange(for: task) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    exchange.handleComplete(error)
+                }
+            }
+        }
+    }
+
+    private nonisolated static let router = SessionRouter()
+
+    private static func sharedSession() -> URLSession {
+        ProxyNetwork.kept("extension-fetch") {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpShouldSetCookies = false
+            configuration.httpCookieAcceptPolicy = .never
+            configuration.httpCookieStorage = nil
+            configuration.urlCache = nil
+            configuration.timeoutIntervalForRequest = 24 * 3600
+            ProxyNetwork.stamp(configuration)
+            return URLSession(configuration: configuration, delegate: router, delegateQueue: delegateQueue)
+        }
+    }
+
     /// An app on this Mac its manifest names with a port, as Chrome takes
     /// it: "http://localhost:41595/*" (好采助手's, for Eagle). WebKit can't
     /// parse a pattern with a port and drops it, so the extension was
@@ -79,14 +193,17 @@ enum ExtensionFetch {
         guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else { return false }
         let port = url.port ?? (scheme == "https" ? 443 : 80)
         let named = ((manifest["host_permissions"] as? [Any] ?? []) + (manifest["permissions"] as? [Any] ?? [])).compactMap { $0 as? String }
-        let shape = #"^(\*|https?)://(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5}|\*)/"#
+        let cleanHost = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
         for pattern in named {
-            guard let found = pattern.range(of: shape, options: .regularExpression) else { continue }
+            let fullRange = NSRange(pattern.startIndex..., in: pattern)
+            guard let match = loopbackPatternRegex.firstMatch(in: pattern, range: fullRange),
+                  let found = Range(match.range, in: pattern) else { continue }
             let parts = pattern[found].dropLast().components(separatedBy: "://")
             guard parts.count == 2, let colon = parts[1].lastIndex(of: ":") else { continue }
-            let (s, h, p) = (parts[0].lowercased(), String(parts[1][..<colon]).lowercased(), String(parts[1][parts[1].index(after: colon)...]))
+            let (s, rawH, p) = (parts[0].lowercased(), String(parts[1][..<colon]).lowercased(), String(parts[1][parts[1].index(after: colon)...]))
             guard s == "*" ? (scheme == "http" || scheme == "https") : s == scheme else { continue }
-            guard h.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) == host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) else { continue }
+            let h = rawH.hasPrefix("[") && rawH.hasSuffix("]") ? String(rawH.dropFirst().dropLast()) : rawH
+            guard h == cleanHost else { continue }
             if p == "*" || Int(p) == port { return true }
         }
         return false
@@ -125,11 +242,17 @@ enum ExtensionFetch {
     /// The store whose cookies go: that of the windows the request can
     /// belong to — the ones whose side panel shows the extension, else every
     /// window — only when they all share one. One controller serves every
-    /// profile, and a worker or a popup doesn't say which window it is for:
-    /// with windows of different profiles or spaces open, it isn't known
-    /// whose sign-in to send, and nothing is ("pass"). Never a private
-    /// tab's store: panelStore never returns one.
-    static func store(for context: WKWebExtensionContext) -> WKWebsiteDataStore? {
+    /// profile, and a worker doesn't say which window it is for: with
+    /// windows of different profiles or spaces open, it isn't known whose
+    /// sign-in to send, and nothing is ("pass"). The extension's popup does:
+    /// the window it was opened from, as Chrome sends the popup's profile's
+    /// cookies — with a second window on another space, Monarch's "Connect
+    /// Amazon" found Amazon signed out and did nothing (idea 1045). Never a
+    /// private tab's store: panelStore never returns one.
+    static func store(for context: WKWebExtensionContext, popup: Bool = false) -> WKWebsiteDataStore? {
+        if popup, let browser = ExtensionPopup.shared.browser(for: context.uniqueIdentifier) {
+            return browser.panelStore(browser.spaceID)
+        }
         let showing = Browsers.all.filter { browser in
             if browser.sidePanelShown, case .page(let id, _, _)? = browser.sidePanel { return id == context.uniqueIdentifier }
             return false
@@ -151,11 +274,11 @@ enum ExtensionFetch {
     /// level, never this request's.
     nonisolated static func sends(_ cookie: HTTPCookie, to url: URL, at now: Date) -> Bool {
         guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
-        if partitioned(cookie) { return false }
+        guard domainMatches(host, cookie.domain) else { return false }
         if let expires = cookie.expiresDate, expires <= now { return false }
         if cookie.isSecure && url.scheme?.lowercased() != "https" { return false }
-        guard domainMatches(host, cookie.domain) else { return false }
-        return pathMatches(rawPath(url), cookie.path)
+        guard pathMatches(rawPath(url), cookie.path) else { return false }
+        return !partitioned(cookie)
     }
 
     /// The request's path as sent, percent-encoded, its trailing slash kept.
@@ -169,7 +292,7 @@ enum ExtensionFetch {
     nonisolated static func domainMatches(_ host: String, _ cookieDomain: String) -> Bool {
         let domain = cookieDomain.lowercased()
         guard domain.hasPrefix(".") else { return host == domain }
-        let bare = String(domain.dropFirst())
+        let bare = domain.dropFirst()
         return !bare.isEmpty && (host == bare || host.hasSuffix(domain))
     }
 
@@ -201,18 +324,19 @@ enum ExtensionFetch {
     /// The cookies a response sets, one Set-Cookie at a time; a
     /// `Partitioned` one is left out — Foundation would keep it unpartitioned.
     nonisolated static func setCookies(_ header: String, for url: URL) -> [SetCookie] {
-        // URLSession joins several Set-Cookie headers with commas; an
-        // Expires date has commas too, never followed by "name=".
-        let pattern = try! NSRegularExpression(pattern: #",(?=\s*[^;,=\s]+=)"#)
-        let range = NSRange(header.startIndex..., in: header)
         var pieces: [String] = []
-        var start = header.startIndex
-        for match in pattern.matches(in: header, range: range) {
-            guard let comma = Range(match.range, in: header) else { continue }
-            pieces.append(String(header[start..<comma.lowerBound]))
-            start = comma.upperBound
+        if header.contains(",") {
+            let range = NSRange(header.startIndex..., in: header)
+            var start = header.startIndex
+            for match in setCookieSplitRegex.matches(in: header, range: range) {
+                guard let comma = Range(match.range, in: header) else { continue }
+                pieces.append(String(header[start..<comma.lowerBound]))
+                start = comma.upperBound
+            }
+            pieces.append(String(header[start...]))
+        } else {
+            pieces.append(header)
         }
-        pieces.append(String(header[start...]))
         return pieces.flatMap { piece -> [SetCookie] in
             let attributes = piece.split(separator: ";").dropFirst().map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
             if attributes.contains(where: { $0 == "partitioned" || $0.hasPrefix("partitioned=") }) { return [] }
@@ -264,8 +388,17 @@ enum ExtensionFetch {
     }
 
     static func cookies(for url: URL, in store: WKWebsiteDataStore) async -> [HTTPCookie] {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return [] }
+        let isHTTPS = url.scheme?.lowercased() == "https"
+        let path = rawPath(url)
         let now = Date()
-        return await store.httpCookieStore.allCookies().filter { sends($0, to: url, at: now) }
+        return await store.httpCookieStore.allCookies().filter { cookie in
+            guard domainMatches(host, cookie.domain) else { return false }
+            if let expires = cookie.expiresDate, expires <= now { return false }
+            if cookie.isSecure && !isHTTPS { return false }
+            guard pathMatches(path, cookie.path) else { return false }
+            return !partitioned(cookie)
+        }
     }
 
     /// What a response from a granted address sets, into the store; each
@@ -277,11 +410,16 @@ enum ExtensionFetch {
         guard !sets.isEmpty else { return }
         let jar = store.httpCookieStore
         let all = await jar.allCookies()
+        let wantedNames = Set(sets.map(\.cookie.name))
+        var byName: [String: [HTTPCookie]] = [:]
+        for existing in all where wantedNames.contains(existing.name) && !partitioned(existing) {
+            byName[existing.name, default: []].append(existing)
+        }
         let isSuffix = Passkeys.publicSuffix.map { test in { (name: String) in test(name as CFString) } }
         let now = Date()
         for set in sets {
             let cookie = set.cookie
-            let named = all.filter { $0.name == cookie.name && !partitioned($0) }
+            let named = byName[cookie.name] ?? []
             guard accepts(set, from: url, stored: named, isSuffix: isSuffix) else {
                 note(["refused": cookie.name, "from": url.host ?? ""])
                 continue
@@ -317,7 +455,7 @@ enum ExtensionFetch {
     ]
 
     nonisolated static func ruleMayChange(_ name: String) -> Bool {
-        guard name.range(of: #"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"#, options: .regularExpression) != nil else { return false }
+        guard isToken(name) else { return false }
         let lower = name.lowercased()
         return !neverByRule.contains(lower) && !lower.hasPrefix("proxy-")
     }
@@ -439,7 +577,7 @@ enum ExtensionFetch {
     /// by the address's length.
     nonisolated static func regexAllowed(_ source: String) -> Bool {
         guard !source.isEmpty, source.utf8.count <= 2048 else { return false }
-        if source.range(of: #"\\[1-9]|\\k<|\(\?<?[=!]"#, options: .regularExpression) != nil { return false }
+        if disallowedRegexFeatures.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)) != nil { return false }
         var groups: [Bool] = []   // per open group: something inside multiplies
         var escaped = false, inClass = false, lastClosedRisky = false, unbounded = 0, quantifiers = 0
         let chars = Array(source)
@@ -490,7 +628,7 @@ enum ExtensionFetch {
     /// for matching no longer than its budget
     /// (see `within`), and a slow pattern isn't given a second go.
     nonisolated(unsafe) private static var slow = Set<String>()
-    private static let slowLock = NSLock()
+    nonisolated private static let slowLock = NSLock()
     nonisolated static func tooSlow(_ source: String) -> Bool { slowLock.lock(); defer { slowLock.unlock() }; return slow.contains(source) }
     nonisolated static func markTooSlow(_ source: String) { slowLock.lock(); slow.insert(source); slowLock.unlock() }
 
@@ -500,12 +638,21 @@ enum ExtensionFetch {
         cache.countLimit = 1000
         return cache
     }()
+    nonisolated(unsafe) private static let rejectedRegexCache: NSCache<NSString, NSNumber> = {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 1000
+        return cache
+    }()
 
     nonisolated static func compiled(_ source: String, caseSensitive: Bool) -> NSRegularExpression? {
-        guard regexAllowed(source) else { return nil }
         let key = ((caseSensitive ? "1" : "0") + source) as NSString
         if let regex = regexCache.object(forKey: key) { return regex }
-        guard let regex = try? NSRegularExpression(pattern: source, options: caseSensitive ? [] : [.caseInsensitive]) else { return nil }
+        if rejectedRegexCache.object(forKey: key) != nil { return nil }
+        guard regexAllowed(source),
+              let regex = try? NSRegularExpression(pattern: source, options: caseSensitive ? [] : [.caseInsensitive]) else {
+            rejectedRegexCache.setObject(NSNumber(value: true), forKey: key)
+            return nil
+        }
         regexCache.setObject(regex, forKey: key)
         return regex
     }
@@ -527,56 +674,59 @@ enum ExtensionFetch {
     /// address × pattern steps; never backtracks without end.
     nonisolated static func urlFilterMatches(_ filter: String, _ address: String, caseSensitive: Bool,
                                              deadline: Date = .distantFuture) -> Bool? {
-        let lower = { (s: String) in caseSensitive ? s : s.lowercased() }
-        var pattern = Array(lower(filter).unicodeScalars)
-        let text = Array(lower(address).unicodeScalars)
+        var pattern = Array((caseSensitive ? filter : filter.lowercased()).unicodeScalars)
+        let text = Array((caseSensitive ? address : address.lowercased()).unicodeScalars)
         var domainAnchor = false, startAnchor = false, endAnchor = false
-        if pattern.starts(with: ["|", "|"]) { domainAnchor = true; pattern.removeFirst(2) }
+        if pattern.count >= 2, pattern[0] == "|", pattern[1] == "|" { domainAnchor = true; pattern.removeFirst(2) }
         else if pattern.first == "|" { startAnchor = true; pattern.removeFirst() }
         if pattern.last == "|" { endAnchor = true; pattern.removeLast() }
-        // Where a match may start.
         var starts: [Int]
         if domainAnchor {
-            guard let colon = (0..<max(text.count - 2, 0)).first(where: { text[$0] == ":" && text[$0 + 1] == "/" && text[$0 + 2] == "/" })
-            else { return false }
+            var colon: Int?
+            let limit = max(text.count - 2, 0)
+            var idx = 0
+            while idx < limit {
+                if text[idx] == ":", text[idx + 1] == "/", text[idx + 2] == "/" { colon = idx; break }
+                idx += 1
+            }
+            guard let colon else { return false }
             let hostStart = colon + 3
             var hostEnd = hostStart
-            while hostEnd < text.count, !["/", "?", "#"].contains(text[hostEnd]) { hostEnd += 1 }
+            while hostEnd < text.count {
+                let sc = text[hostEnd]
+                if sc == "/" || sc == "?" || sc == "#" { break }
+                hostEnd += 1
+            }
             starts = [hostStart]
             for k in hostStart..<hostEnd where text[k] == "." { starts.append(k + 1) }
         } else if startAnchor {
             starts = [0]
         } else {
-            starts = [-1]   // anywhere: a leading `*`
+            starts = [-1]
         }
         let separator = { (c: Unicode.Scalar) -> Bool in
-            !(c.properties.isAlphabetic || ("0"..."9").contains(c) || ["_", "-", ".", "%"].contains(c))
+            !(c.properties.isAlphabetic || (c >= "0" && c <= "9") || c == "_" || c == "-" || c == "." || c == "%")
         }
         for start in starts {
-            let body = start < 0 ? [Unicode.Scalar("*")] + pattern : pattern
-            let from = max(start, 0)
-            guard let matched = wildcard(body, Array(text[from...]), toEnd: endAnchor, separator: separator, deadline: deadline) else { return nil }
+            guard let matched = wildcard(pattern, text, textStart: start < 0 ? 0 : start, leadingStar: start < 0,
+                                         toEnd: endAnchor, separator: separator, deadline: deadline) else { return nil }
             if matched { return true }
         }
         return false
     }
 
-    /// `*` and `^` matched greedily with one point to come back to: the
-    /// classic linear wildcard match.
-    nonisolated private static func wildcard(_ p: [Unicode.Scalar], _ t: [Unicode.Scalar], toEnd: Bool,
-                                             separator: (Unicode.Scalar) -> Bool, deadline: Date) -> Bool? {
-        var i = 0, j = 0, star = -1, mark = 0, steps = 0
+    nonisolated private static func wildcard(_ p: [Unicode.Scalar], _ t: [Unicode.Scalar], textStart: Int, leadingStar: Bool,
+                                             toEnd: Bool, separator: (Unicode.Scalar) -> Bool, deadline: Date) -> Bool? {
+        var i = 0, j = textStart, star = leadingStar ? -1 : Int.min, mark = textStart, steps = 0
         while j < t.count {
             steps += 1
             if steps & 0xFFF == 0, Date() >= deadline { return nil }
             if i < p.count, p[i] == "*" { star = i; mark = j; i += 1; continue }
             if i < p.count, p[i] == "^" ? separator(t[j]) : p[i] == t[j] { i += 1; j += 1; continue }
             if !toEnd, i == p.count { return true }
-            if star >= 0 { i = star + 1; mark += 1; j = mark; continue }
+            if star >= -1 { i = star + 1; mark += 1; j = mark; continue }
             return false
         }
-        // The address is spent: what is left must be `*`s, and a `^` may
-        // stand for its end.
         while i < p.count, p[i] == "*" || p[i] == "^" { i += 1 }
         return i == p.count
     }
@@ -652,15 +802,14 @@ enum ExtensionFetch {
 
     /// A method fetch may send: a token, and not one fetch forbids.
     nonisolated static func allowed(method: String) -> Bool {
-        let token = method.range(of: #"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"#, options: .regularExpression) != nil
-        return token && !["CONNECT", "TRACE", "TRACK"].contains(method.uppercased())
+        guard isToken(method) else { return false }
+        let upper = method.uppercased()
+        return upper != "CONNECT" && upper != "TRACE" && upper != "TRACK"
     }
 
     /// The page's headers that may go: none fetch forbids.
     nonisolated static func sendable(_ name: String) -> Bool {
-        // A token only: a name with a line break in it went out as two
-        // header lines, an Origin or a Cookie of the extension's making.
-        guard name.range(of: #"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"#, options: .regularExpression) != nil else { return false }
+        guard isToken(name) else { return false }
         let lower = name.lowercased()
         return !forbidden.contains(lower) && !lower.hasPrefix("sec-") && !lower.hasPrefix("proxy-")
     }
@@ -694,11 +843,10 @@ enum ExtensionFetch {
     }
 
     @MainActor
-    final class Exchange: NSObject, URLSessionDataDelegate {
+    final class Exchange: NSObject {
         private let port: WKWebExtension.MessagePort
         private weak var context: WKWebExtensionContext?
         private let origin: String
-        private var session: URLSession?
         private var task: URLSessionDataTask?
         private var store: WKWebsiteDataStore?
         private var id: String?
@@ -708,6 +856,8 @@ enum ExtensionFetch {
         /// for the extension's own webRequest listeners: "sent", "headers",
         /// or "extra", the Cookie header with them. Nil: nothing.
         private var tell: String?
+        /// Sent from the extension's popup page, which says so (the shim).
+        private var popup = false
         private var redirected = false
         private var stopped = false
         private var ended = false
@@ -754,7 +904,8 @@ enum ExtensionFetch {
             // An app on this Mac is reached without a store: a worker's fetch
             // there comes here for CORS (see the shim), not for cookies, and
             // then goes with none when it isn't known whose to send.
-            let store = ExtensionFetch.store(for: context)
+            popup = message["popup"] as? Bool == true
+            let store = ExtensionFetch.store(for: context, popup: popup)
             guard store != nil || ExtensionFetch.loopback(url) else {
                 ExtensionFetch.note(["pass": address, "extension": context.uniqueIdentifier])
                 return pass()
@@ -782,19 +933,10 @@ enum ExtensionFetch {
                 await self.sign(&request)
                 guard !self.ended else { return }
                 self.tellSent(request)
-                let configuration = URLSessionConfiguration.ephemeral
-                configuration.httpShouldSetCookies = false
-                configuration.httpCookieAcceptPolicy = .never
-                configuration.httpCookieStorage = nil
-                configuration.urlCache = nil
-                // A stream of server-sent events can be quiet for long; the
-                // page ends it (abort, or its reader let go) when it wants.
-                configuration.timeoutIntervalForRequest = 24 * 3600
-                ProxyNetwork.stamp(configuration)
-                let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
-                self.session = session
+                let session = ExtensionFetch.sharedSession()
                 let task = session.dataTask(with: request)
                 self.task = task
+                ExtensionFetch.router.register(self, for: task)
                 task.resume()
             }
         }
@@ -846,16 +988,17 @@ enum ExtensionFetch {
             for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) { request.setValue(v, forHTTPHeaderField: k) }
             ExtensionFetch.note(["native": url.absoluteString, "method": request.httpMethod ?? "GET", "origin": origin,
                                  "extension": context.uniqueIdentifier, "cookies": cookies.map(\.name).sorted(),
-                                 "store": Browsers.all.contains { $0.panelStore($0.spaceID) === store } ? "space" : "other"])
+                                 "store": Browsers.all.contains { $0.panelStore($0.spaceID) === store } ? "space" : "other",
+                                 "popup": popup])
         }
 
-        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        fileprivate func handleRedirect(response: HTTPURLResponse, newRequest request: URLRequest,
+                                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            guard !ended else { completionHandler(nil); return }
             nonisolated(unsafe) let handler = completionHandler
             Task { @MainActor in
                 if let store = self.store { await ExtensionFetch.keep(response, in: store, for: self.context) }
-                // "manual" and "error" stop here: the redirect itself is the
-                // answer (an opaque one, as Chrome gives), or a failure.
+                guard !self.ended else { return handler(nil) }
                 guard self.mode == "follow" else {
                     self.stopped = true
                     if self.mode == "manual" {
@@ -866,8 +1009,6 @@ enum ExtensionFetch {
                     }
                     return handler(nil)
                 }
-                // Only on to an address the extension is granted too:
-                // anything else fails the fetch, nothing of it read.
                 guard let next = request.url, let context = self.context, ExtensionFetch.granted(next, to: context) else {
                     ExtensionFetch.note(["redirectRefused": request.url?.absoluteString ?? ""])
                     self.stopped = true
@@ -877,25 +1018,28 @@ enum ExtensionFetch {
                 var hop = ExtensionFetch.hop(request, from: response.url)
                 await self.applyHeaderRules(to: &hop)
                 await self.sign(&hop)
+                guard !self.ended else { return handler(nil) }
                 self.tellSent(hop)
                 self.redirected = true
                 handler(hop)
             }
         }
 
-        nonisolated func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        fileprivate func handleResponse(_ response: URLResponse,
+                                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            guard !ended, !stopped else { completionHandler(.cancel); return }
             nonisolated(unsafe) let handler = completionHandler
             Task { @MainActor in
-                guard !self.stopped else { return handler(.cancel) }
+                guard !self.ended, !self.stopped else { return handler(.cancel) }
                 guard let http = response as? HTTPURLResponse else { self.fail(); return handler(.cancel) }
                 if let store = self.store { await ExtensionFetch.keep(http, in: store, for: self.context) }
+                guard !self.ended, !self.stopped else { return handler(.cancel) }
                 ExtensionFetch.note(["answered": http.url?.absoluteString ?? "", "status": http.statusCode])
                 var headers: [[String]] = []
                 for (k, v) in http.allHeaderFields {
                     guard let k = k as? String, let v = v as? String else { continue }
-                    // Set-Cookie is the browser's; the body arrives decoded.
-                    if ["set-cookie", "set-cookie2", "content-encoding", "content-length"].contains(k.lowercased()) { continue }
+                    let lower = k.lowercased()
+                    if lower == "set-cookie" || lower == "set-cookie2" || lower == "content-encoding" || lower == "content-length" { continue }
                     headers.append([k, v])
                 }
                 self.post(["head": ["status": http.statusCode, "statusText": HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
@@ -904,15 +1048,14 @@ enum ExtensionFetch {
             }
         }
 
-        nonisolated func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            MainActor.assumeIsolated { self.post(["chunk": data.base64EncodedString()]) }
+        fileprivate func handleChunk(_ encoded: String) {
+            guard !ended, !stopped else { return }
+            post(["chunk": encoded])
         }
 
-        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            MainActor.assumeIsolated {
-                guard !self.ended else { return }
-                if error == nil { self.post(["end": true]); self.end(tellingPort: false) } else { self.fail() }
-            }
+        fileprivate func handleComplete(_ error: Error?) {
+            guard !ended else { return }
+            if error == nil { post(["end": true]); end(tellingPort: false) } else { fail() }
         }
 
         private func pass() {
@@ -933,9 +1076,11 @@ enum ExtensionFetch {
         private func end(tellingPort: Bool) {
             guard !ended else { return }
             ended = true
-            task?.cancel()
-            session?.invalidateAndCancel()
-            session = nil
+            if let task {
+                ExtensionFetch.router.unregister(task)
+                task.cancel()
+            }
+            task = nil
             if tellingPort, !port.isDisconnected { port.disconnect() }
             onEnd?()
         }
