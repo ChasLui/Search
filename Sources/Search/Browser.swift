@@ -20,6 +20,16 @@ enum Shared {
 }
 
 @MainActor
+final class DownloadsDoorState: ObservableObject {
+    @Published var hanging = false
+}
+
+@MainActor
+final class SelectionState: ObservableObject {
+    @Published var ids: Set<Tab.ID> = []
+}
+
+@MainActor
 final class Browser: NSObject, ObservableObject {
     private static var activeFileImports: [UUID: ImportFile.Control] = [:]
     private static var fileImportTerminating = false
@@ -41,31 +51,291 @@ final class Browser: NSObject, ObservableObject {
     /// puts it, and is then taken to its group or out of the groups' way.
     /// ⌘1–9, ⌃Tab and the extensions' tab indexes read this row, so it and
     /// what is on screen never disagree.
+    private var tabsVersion: UInt64 = 0
+    private(set) var tabsOrderVersion: UInt64 = 0
+    private var selectedTabIDsVersion: UInt64 = 0
+    private var splitsVersion: UInt64 = 0
+    private var tabGroupsVersion: UInt64 = 0
+    private var parkedVersion: UInt64 = 0
+    private var aliveCache: (tabs: UInt64, parked: UInt64, ids: Set<Tab.ID>)?
+
+    private var aliveTabIDs: Set<Tab.ID> {
+        if let aliveCache, aliveCache.tabs == tabsVersion, aliveCache.parked == parkedVersion {
+            return aliveCache.ids
+        }
+        var ids = Set<Tab.ID>(minimumCapacity: tabs.count)
+        for tab in tabs { ids.insert(tab.id) }
+        for row in parked.values {
+            for tab in row.tabs { ids.insert(tab.id) }
+        }
+        aliveCache = (tabsVersion, parkedVersion, ids)
+        return ids
+    }
+
+    private struct TabIndexStamp: Equatable {
+        let tabsVersion: UInt64
+        let splitsVersion: UInt64
+        let tabGroupsVersion: UInt64
+        let membership: UInt64
+        let splitView: Bool
+    }
+
+    private struct TabIndex {
+        let stamp: TabIndexStamp
+        let tabByID: [Tab.ID: Tab]
+        let knownGroupIDs: Set<UUID>
+        let groupByID: [UUID: TabGroup]
+        let splitByTabID: [Tab.ID: TabSplit]
+        let splitByLeftID: [Tab.ID: TabSplit]
+        let pairedOff: Set<Tab.ID>
+        let displayedTabs: [Tab]
+        let pins: [Tab]
+        let groupedBuckets: [UUID?: [Tab]]
+        let displayedGroupedBuckets: [UUID?: [Tab]]
+    }
+
+    private struct ActiveRowStamp: Equatable {
+        let base: TabIndexStamp
+        let activeID: Tab.ID?
+        let usesTabGroups: Bool
+    }
+
+    private struct ActiveRowIndex {
+        let stamp: ActiveRowStamp
+        let groupedTabRow: GroupedTabRow
+        let visibleByGroupID: [UUID: [Tab]]
+        let shownTabs: [Tab]
+        var selectableTabs: [Tab]?
+    }
+
+    private struct SelectionIndex {
+        let stamp: ActiveRowStamp
+        let selectedVersion: UInt64
+        var hasMultipleVisible: Bool?
+        var visibleCount: Int?
+    }
+
+    private struct ShortcutTargetsStamp: Equatable {
+        let row: ActiveRowStamp
+        let livePageVersion: UInt64
+        let tabKeyPins: TabKeyPins
+        let showsPinRows: Bool
+    }
+
+    struct StripLayoutStamp: Equatable {
+        let tabsVersion: UInt64
+        let splitsVersion: UInt64
+        let tabGroupsVersion: UInt64
+        let membership: UInt64
+        let splitView: Bool
+        let usesTabGroups: Bool
+        let collapsedActiveRep: Tab.ID?
+    }
+
+    var stripLayoutStamp: StripLayoutStamp {
+        let usesGroups = prefs.usesTabGroups
+        let hasCollapsed = usesGroups && tabGroups.contains(where: \.collapsed)
+        let activeRep: Tab.ID? = hasCollapsed ? (activeSplit?.left ?? activeID) : nil
+        return StripLayoutStamp(
+            tabsVersion: tabsVersion,
+            splitsVersion: splitsVersion,
+            tabGroupsVersion: tabGroupsVersion,
+            membership: Tab.membership,
+            splitView: prefs.splitView,
+            usesTabGroups: usesGroups,
+            collapsedActiveRep: activeRep
+        )
+    }
+
+    private var cachedTabIndex: TabIndex?
+    private var cachedActiveRow: ActiveRowIndex?
+    private var cachedSelection: SelectionIndex?
+    private var cachedShortcutTargets: (stamp: ShortcutTargetsStamp, targets: [(id: UUID, tab: Tab)])?
+
+    private func tabIndex() -> TabIndex {
+        let stamp = TabIndexStamp(
+            tabsVersion: tabsVersion,
+            splitsVersion: splitsVersion,
+            tabGroupsVersion: tabGroupsVersion,
+            membership: Tab.membership,
+            splitView: prefs.splitView
+        )
+        if let cachedTabIndex, cachedTabIndex.stamp == stamp { return cachedTabIndex }
+
+        var tabByID: [Tab.ID: Tab] = [:]
+        tabByID.reserveCapacity(tabs.count)
+        for tab in tabs { tabByID[tab.id] = tab }
+
+        var knownGroupIDs = Set<UUID>(minimumCapacity: tabGroups.count)
+        var groupByID: [UUID: TabGroup] = [:]
+        groupByID.reserveCapacity(tabGroups.count)
+        for group in tabGroups {
+            knownGroupIDs.insert(group.id)
+            groupByID[group.id] = group
+        }
+
+        var splitByTabID: [Tab.ID: TabSplit] = [:]
+        var splitByLeftID: [Tab.ID: TabSplit] = [:]
+        var pairedOff = Set<Tab.ID>()
+        if stamp.splitView && !splits.isEmpty {
+            splitByTabID.reserveCapacity(splits.count * 2)
+            splitByLeftID.reserveCapacity(splits.count)
+            pairedOff.reserveCapacity(splits.count)
+            for pair in splits {
+                if splitByLeftID[pair.left] == nil { splitByLeftID[pair.left] = pair }
+                for id in pair.tabs {
+                    if splitByTabID[id] == nil { splitByTabID[id] = pair }
+                    if id != pair.left { pairedOff.insert(id) }
+                }
+            }
+        }
+
+        let hasPaired = !pairedOff.isEmpty
+        var displayedTabs: [Tab] = []
+        if hasPaired {
+            displayedTabs.reserveCapacity(max(0, tabs.count - pairedOff.count))
+        }
+        var pins: [Tab] = []
+        var groupedBuckets: [UUID?: [Tab]] = [:]
+        var displayedGroupedBuckets: [UUID?: [Tab]] = [:]
+        if !tabGroups.isEmpty {
+            groupedBuckets.reserveCapacity(tabGroups.count + 1)
+            displayedGroupedBuckets.reserveCapacity(tabGroups.count + 1)
+        }
+        for tab in tabs {
+            let off = hasPaired && pairedOff.contains(tab.id)
+            if hasPaired && !off { displayedTabs.append(tab) }
+            if tab.pin != nil {
+                if !off { pins.append(tab) }
+            } else {
+                let gid = tab.groupID.flatMap { knownGroupIDs.contains($0) ? $0 : nil }
+                groupedBuckets[gid, default: []].append(tab)
+                if !off {
+                    displayedGroupedBuckets[gid, default: []].append(tab)
+                }
+            }
+        }
+
+        let built = TabIndex(
+            stamp: stamp,
+            tabByID: tabByID,
+            knownGroupIDs: knownGroupIDs,
+            groupByID: groupByID,
+            splitByTabID: splitByTabID,
+            splitByLeftID: splitByLeftID,
+            pairedOff: pairedOff,
+            displayedTabs: hasPaired ? displayedTabs : tabs,
+            pins: pins,
+            groupedBuckets: groupedBuckets,
+            displayedGroupedBuckets: hasPaired ? displayedGroupedBuckets : groupedBuckets
+        )
+        cachedTabIndex = built
+        return built
+    }
+
+    private func activeRowIndex() -> ActiveRowIndex {
+        let idx = tabIndex()
+        let stamp = ActiveRowStamp(base: idx.stamp, activeID: activeID, usesTabGroups: prefs.usesTabGroups)
+        if let cachedActiveRow, cachedActiveRow.stamp == stamp { return cachedActiveRow }
+
+        let activeRep: Tab.ID? = activeID.map { id in
+            idx.splitByTabID[id]?.left ?? id
+        }
+        var groups: [GroupedTabRow.Group] = []
+        groups.reserveCapacity(tabGroups.count)
+        var visibleByGroupID: [UUID: [Tab]] = [:]
+        visibleByGroupID.reserveCapacity(tabGroups.count)
+        var shownCount = idx.pins.count
+        for group in tabGroups {
+            let members = idx.displayedGroupedBuckets[group.id] ?? []
+            let vis: [Tab]
+            if group.collapsed {
+                if let activeRep, let hit = members.first(where: { $0.id == activeRep }) {
+                    vis = [hit]
+                } else {
+                    vis = []
+                }
+            } else {
+                vis = members
+            }
+            groups.append(GroupedTabRow.Group(group: group, tabs: vis))
+            visibleByGroupID[group.id] = vis
+            shownCount += vis.count
+        }
+        let ungrouped = idx.displayedGroupedBuckets[nil] ?? []
+        shownCount += ungrouped.count
+        let groupedRow = GroupedTabRow(pins: idx.pins, groups: groups, ungrouped: ungrouped)
+        let shown: [Tab]
+        if stamp.usesTabGroups {
+            var list: [Tab] = []
+            list.reserveCapacity(shownCount)
+            list.append(contentsOf: idx.pins)
+            for g in groups { list.append(contentsOf: g.tabs) }
+            list.append(contentsOf: ungrouped)
+            shown = list
+        } else {
+            shown = idx.displayedTabs
+        }
+
+        let built = ActiveRowIndex(
+            stamp: stamp,
+            groupedTabRow: groupedRow,
+            visibleByGroupID: visibleByGroupID,
+            shownTabs: shown,
+            selectableTabs: nil
+        )
+        cachedActiveRow = built
+        return built
+    }
+
+    func tab(for id: Tab.ID) -> Tab? {
+        tabIndex().tabByID[id]
+    }
+
     @Published private(set) var tabs: [Tab] = [] {
         didSet {
+            tabsVersion &+= 1
+            if oldValue.count != tabs.count || !oldValue.elementsEqual(tabs, by: { $0.id == $1.id }) {
+                tabsOrderVersion &+= 1
+            }
             // What was worked out from the row goes with it (see grouped, active).
             groupedRow = nil
             activeHit = nil
             arrangeGroupedTabs()
             if !selectedTabIDs.isEmpty {
-                let valid = selectedTabIDs.intersection(Set(tabs.map(\.id)))
-                if valid != selectedTabIDs { selectedTabIDs = valid }
+                let byID = tabIndex().tabByID
+                let valid = selectedTabIDs.filter { byID[$0] != nil }
+                if valid.count != selectedTabIDs.count { selectedTabIDs = valid }
             }
-            if let selectionAnchor, !tabs.contains(where: { $0.id == selectionAnchor }) {
+            if let selectionAnchor, tabIndex().tabByID[selectionAnchor] == nil {
                 self.selectionAnchor = nil
             }
         }
     }
     /// Tabs picked with Command or Shift. The active page remains where it is.
-    @Published private(set) var selectedTabIDs: Set<Tab.ID> = []
+    let selection = SelectionState()
+    private(set) var selectedTabIDs: Set<Tab.ID> {
+        get { selection.ids }
+        set {
+            guard selection.ids != newValue else { return }
+            selectedTabIDsVersion &+= 1
+            selection.ids = newValue
+        }
+    }
     private var selectionAnchor: Tab.ID?
     @Published private(set) var splits: [TabSplit] = [] {
         // A pair taken apart can leave a peek's tab off screen.
-        didSet { if peekTab != nil { followPeek() } }
+        didSet {
+            splitsVersion &+= 1
+            if peekTab != nil { followPeek() }
+        }
     }
     /// Named tab sections in the current space, in display order.
     @Published var tabGroups: [TabGroup] = [] {
-        didSet { groupedRow = nil }
+        didSet {
+            tabGroupsVersion &+= 1
+            groupedRow = nil
+        }
     }
     @Published var editingGroupID: UUID?
     /// The tab on screen before the last change, and when it changed: a tab
@@ -85,15 +355,16 @@ final class Browser: NSObject, ObservableObject {
             }
             guard oldValue != activeID else { return }
             cameFrom = (oldValue, ProcessInfo.processInfo.systemUptime)
+            let idx = tabIndex()
             // Previous and Next Visited Tab's trail. A pair is one place,
             // under its first page, so focus moving within it adds nothing.
             if let id = activeID {
-                tabJumps.visit(prefs.splitView ? splits.first { $0.contains(id) }?.left ?? id : id)
+                tabJumps.visit(idx.splitByTabID[id]?.left ?? id)
             }
             // A Meet call left gets Meet's own little window, as in Chrome;
             // the one come back to loses it (see MeetPiP.swift).
-            MeetPiP.switched(from: oldValue.flatMap { id in tabs.first { $0.id == id } },
-                             to: activeID.flatMap { id in tabs.first { $0.id == id } })
+            MeetPiP.switched(from: oldValue.flatMap { idx.tabByID[$0] },
+                             to: activeID.flatMap { idx.tabByID[$0] })
             followPeek()
             // Going to another tab ends a page's run of links (see
             // placeForLink) — but with links opened in front beside their
@@ -116,11 +387,11 @@ final class Browser: NSObject, ObservableObject {
             invalidateFindPage(retryOnActiveTab: true)
             guard let old = oldValue else { return }
             linkStatus.dismiss()
-            let left = tabs.first { $0.id == old }
+            let left = idx.tabByID[old]
             left?.touch()
-            if prefs.splitView, let pair = splits.first(where: { $0.contains(old) }),
-               activeID.map({ !pair.contains($0) }) ?? true {
-                for other in tabs where pair.others(than: old).contains(other.id) { other.touch() }
+            let oldPair = idx.splitByTabID[old]
+            if let pair = oldPair, activeID.map({ !pair.contains($0) }) ?? true {
+                for otherID in pair.tabs where otherID != old { idx.tabByID[otherID]?.touch() }
             }
             // The page to come back to, when the pair is chosen again.
             if prefs.splitView, let id = activeID,
@@ -130,51 +401,45 @@ final class Browser: NSObject, ObservableObject {
             // The switcher's order and pictures, most recently used first.
             // Focus moving within a pair isn't leaving it; a pair left is
             // one entry, under its first page.
-            if prefs.splitView, let pair = splits.first(where: { $0.contains(old) }) {
+            if let pair = oldPair {
                 if let id = activeID, pair.contains(id) { return }
                 tabSwitcher.cancel()
-                if let first = tabs.first(where: { $0.id == pair.left }) {
-                    tabSwitcher.left(first, alive: Set((tabs + parkedTabs).map(\.id)))
+                if let first = idx.tabByID[pair.left] {
+                    tabSwitcher.left(first, alive: aliveTabIDs)
                 }
                 return
             }
             tabSwitcher.cancel()
-            if let left { tabSwitcher.left(left, alive: Set((tabs + parkedTabs).map(\.id))) }
+            if let left { tabSwitcher.left(left, alive: aliveTabIDs) }
         }
     }
 
     var activeSplit: TabSplit? {
-        guard prefs.splitView, let activeID else { return nil }
-        return splits.first { $0.contains(activeID) }
+        guard let activeID else { return nil }
+        return tabIndex().splitByTabID[activeID]
     }
 
     /// The pair a tab is in, while Split View is on. Turned off, pairs are
     /// kept, as groups are, and nothing acts on them until it is back on.
     func split(for tab: Tab) -> TabSplit? {
-        guard prefs.splitView else { return nil }
-        return splits.first { $0.contains(tab.id) }
+        tabIndex().splitByTabID[tab.id]
     }
 
     /// Whether a tab has a place of its own in the row: any tab but a
     /// pair's later pages, which share the first one's.
     func standsInRow(_ tab: Tab) -> Bool {
-        split(for: tab).map { $0.left == tab.id } ?? true
+        !tabIndex().pairedOff.contains(tab.id)
     }
 
     /// The pairs' later pages, which stand in no place of their own: the
     /// tabs `standsInRow` turns away, all at once, for walks of the whole row
     /// that would otherwise look every tab up in every pair.
     private var pairedOff: Set<Tab.ID> {
-        guard prefs.splitView else { return [] }
-        var ids = Set<Tab.ID>()
-        for pair in splits { for id in pair.tabs where id != pair.left { ids.insert(id) } }
-        return ids
+        tabIndex().pairedOff
     }
 
     var displayedTabs: [Tab] {
-        guard prefs.splitView, !splits.isEmpty else { return tabs }
-        let off = pairedOff
-        return tabs.filter { !off.contains($0.id) }
+        tabIndex().displayedTabs
     }
 
     var visibleTabIDs: Set<Tab.ID> {
@@ -188,17 +453,26 @@ final class Browser: NSObject, ObservableObject {
     /// none pinned or all pinned together in one shape (see pin).
     /// A pair kept while Split View was off may have come apart since.
     static func holds(_ pair: TabSplit, in row: [Tab]) -> Bool {
-        let places = pair.tabs.compactMap { id in row.firstIndex { $0.id == id } }
-        guard pair.tabs.count >= 2, places.count == pair.tabs.count, let first = places.first,
-              places == Array(first..<first + places.count) else { return false }
-        let members = places.map { row[$0] }
-        let lead = members[0]
-        return members.allSatisfy { tab in
+        var positions: [Tab.ID: Int] = [:]
+        positions.reserveCapacity(row.count)
+        for (i, tab) in row.enumerated() { positions[tab.id] = i }
+        return holds(pair, in: row, positions: positions)
+    }
+
+    static func holds(_ pair: TabSplit, in row: [Tab], positions: [Tab.ID: Int]) -> Bool {
+        guard pair.tabs.count >= 2, let first = positions[pair.tabs[0]] else { return false }
+        for offset in 1..<pair.tabs.count {
+            guard positions[pair.tabs[offset]] == first + offset else { return false }
+        }
+        let lead = row[first]
+        for offset in 1..<pair.tabs.count {
+            let tab = row[first + offset]
             let pinnedAlike = tab.pin == nil
                 ? lead.pin == nil
                 : lead.pin != nil && tab.listed == lead.listed && tab.everywhere == lead.everywhere
-            return pinnedAlike && !tab.bench && tab.shy == lead.shy && tab.groupID == lead.groupID
+            if !pinnedAlike || tab.bench || tab.shy != lead.shy || tab.groupID != lead.groupID { return false }
         }
+        return !lead.bench
     }
 
     let tabSwitcher = TabSwitcher()
@@ -524,7 +798,7 @@ final class Browser: NSObject, ObservableObject {
             suggester.stop()
             engineWords = ("", [])
             pastSearches = nil
-            guess()
+            typing.batch { guess() }
         }
     }
     /// What is in the field. Every change re-reads the history, because the
@@ -536,7 +810,13 @@ final class Browser: NSObject, ObservableObject {
     /// window again — every row, every pin — and the menu bar with it.
     var typed: String {
         get { typing.typed }
-        set { typing.typed = newValue; guess(); warmBlank() }
+        set {
+            typing.batch {
+                typing.typed = newValue
+                guess()
+            }
+            warmBlank()
+        }
     }
     let typing = FieldState()
 
@@ -590,8 +870,9 @@ final class Browser: NSObject, ObservableObject {
     /// stage, the field): the last answer is kept until the row or the
     /// tab in front changes, rather than the row walked each time.
     var active: Tab? {
+        guard let activeID else { return nil }
         if let activeHit, activeHit.id == activeID { return activeHit }
-        let found = tabs.first { $0.id == activeID }
+        let found = tabIndex().tabByID[activeID]
         activeHit = found
         return found
     }
@@ -878,8 +1159,8 @@ final class Browser: NSObject, ObservableObject {
     private func invalidateFindPage(retryOnActiveTab: Bool) {
         let web = findWeb
         forgetFind()
-        findResult = nil
-        missed = false
+        if findResult != nil { findResult = nil }
+        if missed { missed = false }
         if let web { clearFind(on: web) }
         guard retryOnActiveTab, finding,
               !needle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -2319,7 +2600,11 @@ final class Browser: NSObject, ObservableObject {
         }
     }
     /// Downloads as a card floating by its button (see DownloadsFloat).
-    @Published var downloadsHanging = false
+    let downloadsDoor = DownloadsDoorState()
+    var downloadsHanging: Bool {
+        get { downloadsDoor.hanging }
+        set { if downloadsDoor.hanging != newValue { downloadsDoor.hanging = newValue } }
+    }
 
     /// Downloads, wherever Settings › Downloads › Open Downloads says.
     /// `toggles`: the button, which closes the list or the panel it opened,
@@ -3269,11 +3554,12 @@ final class Browser: NSObject, ObservableObject {
     }
 
     func cancelTabEdit() {
-        editingTab = nil
-        renamingTab = false
-        tabDraft = ""
-        tabOffers = []
-        tabPicked = nil
+        guard editingTab != nil || renamingTab || !tabDraft.isEmpty || !tabOffers.isEmpty || tabPicked != nil else { return }
+        if editingTab != nil { editingTab = nil }
+        if renamingTab { renamingTab = false }
+        if !tabDraft.isEmpty { tabDraft = "" }
+        if !tabOffers.isEmpty { tabOffers = [] }
+        if tabPicked != nil { tabPicked = nil }
     }
 
     /// A click somewhere else — the page, the column below, the rest of the
@@ -3594,7 +3880,9 @@ final class Browser: NSObject, ObservableObject {
     /// The key each loose row of the column is drawn under (see rowKey).
     var rowKeys: [Tab.ID: Int] = [:]
     var lastRowKey = 0
-    var parked: [UUID: Parked] = [:]
+    var parked: [UUID: Parked] = [:] {
+        didSet { parkedVersion &+= 1 }
+    }
     /// The last row to own this profile's shared pages, across a visit to
     /// a space with separate sign-ins.
     var sharedPinOwner: UUID?
@@ -3847,13 +4135,20 @@ final class Browser: NSObject, ObservableObject {
             // What a deleted space left behind, if WebKit wouldn't let it go then.
             Spaces.sweep()
         }
+        var cachedFirstRecord: WindowRecord??
+        func firstWindowRecord() -> WindowRecord? {
+            if let cachedFirstRecord { return cachedFirstRecord }
+            let resolved = record ?? Browsers.read().first
+            cachedFirstRecord = .some(resolved)
+            return resolved
+        }
         // Asked to stay out of the way: it starts that way (see Fold.swift).
         folded = prefs.sidebar && prefs.sideHides
         // Otherwise as it was left: folded with ⌘S when the window was last
         // open, it is folded again (idea 738). The first window's line is
         // the first in windows.json; another's, or a new one's, is its record.
         if !folded, !websitePopup {
-            folded = (record ?? Browsers.read().first)?.folded == true
+            folded = firstWindowRecord()?.folded == true
         }
 
         // The History menu lists the last few places: a change to those is
@@ -3962,7 +4257,7 @@ final class Browser: NSObject, ObservableObject {
             // can't say who holds the shared pages: one with its own sign-ins.
             if sharesPinPages(in: spaceID) {
                 sharedPinOwner = spaceID
-            } else if let owner = (record ?? Browsers.read().first)?.sharedPinOwner,
+            } else if let owner = firstWindowRecord()?.sharedPinOwner,
                       spaces.contains(where: { $0.id == owner }), sharesPinPages(in: owner) {
                 sharedPinOwner = owner
             }
@@ -4063,8 +4358,11 @@ final class Browser: NSObject, ObservableObject {
         PerfLog.mark("restoreStart")
         defer { PerfLog.mark("restored") }
         let saved = twinned(readRow(spaceID), space: spaceID)
-        tabGroups = (saved.groups ?? []).filter { group in
-            saved.tabs.contains { $0.groupID == group.id }
+        if let savedGroups = saved.groups, !savedGroups.isEmpty {
+            let usedGroups = Set(saved.tabs.compactMap(\.groupID))
+            tabGroups = savedGroups.filter { usedGroups.contains($0.id) }
+        } else if !tabGroups.isEmpty {
+            tabGroups = []
         }
         let restored = restoreRow(saved, space: spaceID, groups: tabGroups)
         splits = restored.splits
@@ -4463,8 +4761,20 @@ final class Browser: NSObject, ObservableObject {
         // the space's own, and the ones every space shows (only from a row
         // that holds them: see Pins.sharedToWrite).
         if prefs.showsSharedPins { keepBlocks() }
-        let defs = pinDefs(tabs)
-        let everywhere = Set(tabs.filter(\.everywhere).compactMap(\.pinID))
+        var defs: [PinDef] = []
+        var everywhere = Set<UUID>()
+        for tab in tabs {
+            guard let letter = tab.pin, !tab.shy else { continue }
+            if tab.pinID == nil { tab.pinID = UUID() }
+            Browser.settlePinTitle(tab)
+            let pid = tab.pinID ?? UUID()
+            if tab.everywhere { everywhere.insert(pid) }
+            defs.append(PinDef(id: pid, letter: letter,
+                               home: (tab.home ?? tab.pending ?? tab.address)?.absoluteString ?? "",
+                               title: tab.pinTitle ?? tab.title, name: tab.name, listed: tab.listed ? true : nil,
+                               folder: tab.listed && !tab.everywhere ? tab.pinFolder : nil,
+                               pair: pinnedPair(of: tab)?.id, titled: tab.pinTitle == nil ? nil : true))
+        }
         let parts = Pins.split(defs, shared: everywhere)
         Pins.set(spaceID, parts.own, from: self)
         if let shared = Pins.sharedToWrite(parts.shared, showing: prefs.showsSharedPins),
@@ -4518,16 +4828,28 @@ final class Browser: NSObject, ObservableObject {
     func pinnedPairs(in row: [Tab], space: UUID, besides kept: [TabSplit]) -> [TabSplit] {
         let showing = prefs.showsSharedPins
         let defs = Pins.row(own: Pins.defs(space), shared: showing ? Pins.shared(profileID) : [], showing: showing)
+        guard defs.contains(where: { $0.pair != nil }) else { return [] }
         let taken = Set(kept.flatMap(\.tabs))
+        var byPinID: [UUID: Tab] = [:]
+        var positions: [Tab.ID: Int] = [:]
+        positions.reserveCapacity(row.count)
+        for (i, tab) in row.enumerated() {
+            positions[tab.id] = i
+            if let pid = tab.pinID, byPinID[pid] == nil { byPinID[pid] = tab }
+        }
+        var defsByPair: [UUID: [PinDef]] = [:]
+        for def in defs {
+            if let pairID = def.pair { defsByPair[pairID, default: []].append(def) }
+        }
         var made: [TabSplit] = []
         var seen = Set<UUID>()
         for def in defs {
             guard let id = def.pair, seen.insert(id).inserted else { continue }
-            let members = defs.filter { $0.pair == id }.compactMap { member in row.first { $0.pinID == member.id } }
+            let members = (defsByPair[id] ?? []).compactMap { byPinID[$0.id] }
             let pair = TabSplit(id: id, tabs: members.map(\.id))
             guard members.count >= 2, members.count <= TabSplit.most,
                   !members.contains(where: { taken.contains($0.id) }),
-                  Browser.holds(pair, in: row) else { continue }
+                  Browser.holds(pair, in: row, positions: positions) else { continue }
             made.append(pair)
         }
         return made
@@ -4543,21 +4865,42 @@ final class Browser: NSObject, ObservableObject {
         let shared = showing ? Pins.shared(profileID) : []
         let sharedIDs = Set(shared.map(\.id))
         let defs = Pins.row(own: Pins.defs(space), shared: shared, showing: showing)
-        var pinned = row.filter { $0.pin != nil && !$0.shy }
-        let loose = row.filter { $0.pin == nil || $0.shy }
+        var pinned: [Tab] = []
+        var loose: [Tab] = []
+        loose.reserveCapacity(row.count)
+        var pinnedByID: [UUID: Int] = [:]
+        for tab in row {
+            if tab.pin != nil && !tab.shy {
+                if let pid = tab.pinID, pinnedByID[pid] == nil { pinnedByID[pid] = pinned.count }
+                pinned.append(tab)
+            } else {
+                loose.append(tab)
+            }
+        }
+        var consumed = [Bool](repeating: false, count: pinned.count)
         var out: [Tab] = []
+        out.reserveCapacity(defs.count)
         for def in defs {
-            let found = pinned.first { $0.pinID == def.id }
-                ?? pinned.first { $0.pinID == nil && $0.pin == def.letter && ($0.home?.absoluteString ?? "") == def.home }
-                ?? pinned.first { $0.pinID == nil }
+            var foundIndex: Int?
+            if let idx = pinnedByID[def.id], !consumed[idx] {
+                foundIndex = idx
+            } else {
+                for i in pinned.indices where !consumed[i] && pinned[i].pinID == nil {
+                    if pinned[i].pin == def.letter && (pinned[i].home?.absoluteString ?? "") == def.home {
+                        foundIndex = i
+                        break
+                    }
+                    if foundIndex == nil { foundIndex = i }
+                }
+            }
             let tab: Tab
-            if let found {
-                pinned.removeAll { $0 === found }
-                tab = found
+            if let idx = foundIndex {
+                consumed[idx] = true
+                tab = pinned[idx]
             } else {
                 tab = Tab(configuration: Web.configuration(space: space))
-                prepare(tab)
                 tab.restore(url: URL(string: def.home) ?? URL(string: "about:blank")!, title: def.title, name: def.name)
+                prepare(tab)
             }
             tab.pinID = def.id
             tab.everywhere = sharedIDs.contains(def.id)
@@ -4569,7 +4912,7 @@ final class Browser: NSObject, ObservableObject {
             tab.home = URL(string: def.home)
             out.append(tab)
         }
-        for gone in pinned { gone.close() }
+        for i in pinned.indices where !consumed[i] { pinned[i].close() }
         // In the order they were written, which already holds it; a file
         // put together by hand, or an import, may not. With pin folders on,
         // the rows in the order their folders draw them.
@@ -5084,12 +5427,20 @@ final class Browser: NSObject, ObservableObject {
         usesFiles ? Session.read(space: space) : (record.rows[space.uuidString] ?? Session.Shape(tabs: [], active: 0))
     }
 
+    private var justWroteSpace: UUID?
+
     func writeRow(_ space: UUID, _ shape: Session.Shape, now: Bool) {
         if usesFiles {
             Session.write(now: now, space: space, shape)
         } else {
             record.rows[space.uuidString] = shape
-            if now { Browsers.save(now: true) } else { Browsers.saveSoon() }
+            if now {
+                justWroteSpace = space
+                defer { justWroteSpace = nil }
+                Browsers.save(now: true)
+            } else {
+                Browsers.saveSoon()
+            }
         }
     }
 
@@ -5098,8 +5449,12 @@ final class Browser: NSObject, ObservableObject {
     /// a window going away (Windows.retire): each open tab's history too, so
     /// ⇧⌘T brings the window back with Back and Forward where they were.
     func allRows(keeping: Bool = false) -> [String: Session.Shape] {
+        let reused = keeping ? nil : justWroteSpace
+        justWroteSpace = nil
         var rows: [String: Session.Shape] = [:]
+        rows.reserveCapacity(spaces.count)
         for space in spaces {
+            if space.id == spaceID || parked[space.id] != nil { continue }
             let saved = readRow(space.id)
             if !saved.tabs.isEmpty { rows[space.id.uuidString] = saved }
         }
@@ -5108,11 +5463,19 @@ final class Browser: NSObject, ObservableObject {
         // Not for a window going away (`keeping`): ⇧⌘T bringing it back
         // would bring them twice.
         func aside(_ space: UUID, _ row: [Tab]) -> [Tab] { keeping ? [] : lifted(from: space, besides: row) }
-        rows[spaceID.uuidString] = session(tabs, active: activeID, groups: tabGroups, splits: splits, keeping: keeping,
-                                           aside: aside(spaceID, tabs))
+        if reused == spaceID, let current = record.rows[spaceID.uuidString] {
+            rows[spaceID.uuidString] = current
+        } else {
+            rows[spaceID.uuidString] = session(tabs, active: activeID, groups: tabGroups, splits: splits, keeping: keeping,
+                                               aside: aside(spaceID, tabs))
+        }
         for (space, row) in parked {
-            rows[space.uuidString] = session(row.tabs, active: row.active, groups: row.groups ?? readRow(space).groups,
-                                             splits: row.splits, keeping: keeping, aside: aside(space, row.tabs))
+            if reused == space, let current = record.rows[space.uuidString] {
+                rows[space.uuidString] = current
+            } else {
+                rows[space.uuidString] = session(row.tabs, active: row.active, groups: row.groups ?? readRow(space).groups,
+                                                 splits: row.splits, keeping: keeping, aside: aside(space, row.tabs))
+            }
         }
         return rows
     }
@@ -5177,61 +5540,116 @@ final class Browser: NSObject, ObservableObject {
     /// marked as theirs (see dropLifted).
     func session(_ tabs: [Tab], active id: Tab.ID?, groups: [TabGroup]? = nil, splits: [TabSplit] = [],
                          keeping: Bool = false, aside: [Tab] = []) -> Session.Shape {
+        let totalCount = tabs.count + aside.count
         var entries: [Session.Entry] = []
+        entries.reserveCapacity(totalCount)
         // A row with nothing in front — a space not yet gone to since a fresh
         // start — stays that way in its file, rather than its first tab (a
         // pin) coming to the front next time.
         var active = id == nil ? -1 : 0
+        var activeFound = false
+        let hasSplits = !splits.isEmpty
+        var splitTabIDs = Set<Tab.ID>()
         var indices: [Tab.ID: Int] = [:]
-        let visible = visibleTabIDs
+        if hasSplits {
+            splitTabIDs.reserveCapacity(splits.count * 2)
+            for pair in splits {
+                for tabID in pair.tabs { splitTabIDs.insert(tabID) }
+            }
+            indices.reserveCapacity(splitTabIDs.count)
+        }
+        let splitVisible = activeSplit
+        let singleVisibleID: Tab.ID? = splitVisible == nil ? activeID : nil
+        let visibleSet: Set<Tab.ID>? = splitVisible.map { Set($0.tabs) }
+        let mirrorsTabs = prefs.mirrorsTabs
+        let now = Date()
+        let trackGroups = groups.map { !$0.isEmpty } ?? false
         var keptGroupIDs = Set<UUID>()
-        let liftedIDs = Set(aside.map(\.id))
-        for tab in tabs + aside {
-            guard kept(tab), let url = tab.pending ?? tab.address ?? tab.page?.url else { continue }
-            if tab.id == id { active = entries.count }
-            indices[tab.id] = entries.count
-            if let group = tab.groupID { keptGroupIDs.insert(group) }
-            entries.append(Session.Entry(
-                url: url.absoluteString, title: tab.title, pin: tab.pin, name: tab.name,
-                home: tab.pin == nil ? nil : tab.home?.absoluteString, groupID: tab.groupID,
-                pinID: tab.pin == nil ? nil : tab.pinID,
-                // A page on screen is being looked at now, not when it was
-                // arrived at: quitting on it is leaving it.
-                touched: visible.contains(tab.id) ? Date() : tab.touched,
-                letGo: tab.pin == nil ? tab.letGo : nil,
-                listed: tab.pin != nil && tab.listed ? true : nil,
-                muted: tab.muted,
-                // Asked for only when the window goes: reading it for every
-                // tab at every save would be work for nothing.
-                keepsake: keeping ? tab.keepsake.map(Keepsake.init) : nil,
-                // Only with Same tabs in every window on: off, the file is
-                // what it always was.
-                twinID: prefs.mirrorsTabs && twinnable(tab) ? tab.twinID : nil,
-                lifted: liftedIDs.contains(tab.id) ? tab.id : nil,
-                unseen: tab.pin != nil && !tab.looked && !visible.contains(tab.id) ? true : nil
-            ))
+        let hasAside = !aside.isEmpty
+        let liftedIDs: Set<Tab.ID> = hasAside ? Set(aside.map(\.id)) : []
+
+        func appendEntry(_ tab: Tab) {
+            guard var entry = tab.sessionBaseEntry(mirrorsTabs: mirrorsTabs) else { return }
+            let tabID = tab.id
+            let entryIndex = entries.count
+            if tabID == id {
+                active = entryIndex
+                activeFound = true
+            }
+            if hasSplits && splitTabIDs.contains(tabID) {
+                indices[tabID] = entryIndex
+            }
+            if trackGroups, let groupID = entry.groupID { keptGroupIDs.insert(groupID) }
+            let isVisible = visibleSet?.contains(tabID) ?? (tabID == singleVisibleID)
+            if isVisible {
+                entry.touched = now
+                entry.unseen = nil
+            }
+            if keeping {
+                entry.keepsake = tab.keepsake.map(Keepsake.init)
+            }
+            if hasAside && liftedIDs.contains(tabID) {
+                entry.lifted = tabID
+            }
+            entries.append(entry)
+        }
+
+        for tab in tabs { appendEntry(tab) }
+        if hasAside {
+            for tab in aside { appendEntry(tab) }
         }
         // The tab you were on isn't kept — a private one: the one kept just
         // before it comes back in front, not the first of the row. An empty
         // one stays an empty one, beside the pins (see frontBlank): the tab
         // just before it is the last of the row, often the last page of a
         // folded group, which then came out of its folder in front.
-        if let id, let at = tabs.firstIndex(where: { $0.id == id }), indices[id] == nil {
-            active = tabs[at].isBlank && !tabs[at].shy ? -1 : max(0, tabs[..<at].filter(kept).count - 1)
+        if let id, !activeFound, let at = tabs.firstIndex(where: { $0.id == id }) {
+            if tabs[at].isBlank && !tabs[at].shy {
+                active = -1
+            } else {
+                var keptBefore = 0
+                for i in 0..<at where kept(tabs[i]) { keptBefore += 1 }
+                active = max(0, keptBefore - 1)
+            }
         }
         let keptGroups = groups?.filter { keptGroupIDs.contains($0.id) }
         // The pages of a split that are in the file: an empty page, or a
         // private one, isn't written. Two or more left stay a split, their
         // shares made up between them; one alone comes back as a tab.
-        let savedSplits = splits.compactMap { pair -> Session.Split? in
-            let written = pair.tabs.indices.filter { indices[pair.tabs[$0]] != nil }
-            let places = written.compactMap { indices[pair.tabs[$0]] }
-            guard places.count >= 2,
-                  places == Array(places[0]..<places[0] + places.count) else { return nil }
-            let sizes = written.count == pair.tabs.count || pair.sizes.count != pair.tabs.count
-                ? pair.sizes : TabSplit.clamp(written.map { pair.sizes[$0] })
-            return Session.Split(tabs: places, axis: pair.axis, sizes: sizes,
-                                 focused: pair.focused.flatMap { indices[$0] })
+        var savedSplits: [Session.Split] = []
+        if hasSplits {
+            savedSplits.reserveCapacity(splits.count)
+            for pair in splits {
+                var places: [Int] = []
+                places.reserveCapacity(pair.tabs.count)
+                var contiguous = true
+                var firstPlace = 0
+                for tabID in pair.tabs {
+                    if let place = indices[tabID] {
+                        if places.isEmpty {
+                            firstPlace = place
+                        } else if place != firstPlace + places.count {
+                            contiguous = false
+                            break
+                        }
+                        places.append(place)
+                    }
+                }
+                guard contiguous, places.count >= 2 else { continue }
+                let sizes: [Double]
+                if places.count == pair.tabs.count || pair.sizes.count != pair.tabs.count {
+                    sizes = pair.sizes
+                } else {
+                    var keptSizes: [Double] = []
+                    keptSizes.reserveCapacity(places.count)
+                    for i in pair.tabs.indices where indices[pair.tabs[i]] != nil {
+                        keptSizes.append(pair.sizes[i])
+                    }
+                    sizes = TabSplit.clamp(keptSizes)
+                }
+                savedSplits.append(Session.Split(tabs: places, axis: pair.axis, sizes: sizes,
+                                                 focused: pair.focused.flatMap { indices[$0] }))
+            }
         }
         return .init(tabs: entries, active: active, groups: keptGroups, splits: savedSplits)
     }
@@ -5572,7 +5990,7 @@ final class Browser: NSObject, ObservableObject {
     /// click, rather than bringing it forward as the button goes down (see
     /// TabPress), which would drop the others before the drag could take them.
     func isPickedAmongOthers(_ tab: Tab) -> Bool {
-        selectedTabIDs.contains(tab.id) && visibleSelectedTabCount > 1
+        selectedTabIDs.count > 1 && selectedTabIDs.contains(tab.id) && hasMultipleVisibleSelected
     }
 
     /// What a drag carries: the tab and its pair, or, when it is one of
@@ -6180,8 +6598,8 @@ final class Browser: NSObject, ObservableObject {
         // a draft for the blank one it was pressed on.
         if tab.id != activeID, !summoning, let here = active, here.isBlank { here.draft = typed }
         cancelTabEdit()
-        summoning = false
-        suggesting = nil
+        if summoning { summoning = false }
+        if suggesting != nil { suggesting = nil }
         // Back on a tab with the caret still in a box, the list may come again.
         looked = nil
         guard tab.id != activeID else { return }
@@ -6207,13 +6625,15 @@ final class Browser: NSObject, ObservableObject {
         // Show the page now rather than after SwiftUI's update (see PaneStage.show(now:)).
         if activeSplit == nil, let window { PaneStage.stages.object(forKey: window)?.show(now: tab) }
         if let pair = activeSplit {
-            for other in tabs where pair.contains(other.id) && other.id != tab.id {
-                if !other.isBlank, !other.wake() { other.revive() }
+            let byID = tabIndex().tabByID
+            for otherID in pair.tabs where otherID != tab.id {
+                if let other = byID[otherID], !other.isBlank, !other.wake() { other.revive() }
             }
         }
         rememberSession()
-        editing = false
-        typed = tab.isBlank ? tab.draft : ""
+        if editing { editing = false }
+        let nextTyped = tab.isBlank ? tab.draft : ""
+        if typed != nextTyped { typed = nextTyped }
     }
 
     /// ⌘W closes what is in front: a peek, then a card over the page (What's
@@ -7637,7 +8057,7 @@ final class Browser: NSObject, ObservableObject {
     func toggleTabGroup(_ id: UUID) {
         guard let index = tabGroups.firstIndex(where: { $0.id == id }) else { return }
         tabGroups[index].collapsed.toggle()
-        writeSession(now: true)
+        writeSession(now: false)
     }
 
     func setTabGroupColour(_ id: UUID, to colour: Int) {
@@ -7801,16 +8221,30 @@ final class Browser: NSObject, ObservableObject {
     /// Nothing while groups are off: the row stays as you left it.
     private func arrangeGroupedTabs(_ on: Bool? = nil) {
         guard on ?? prefs.usesTabGroups else { return }
-        let representatives = displayedTabs
-        let pins = representatives.filter { $0.pin != nil }
-        let buckets = grouping(representatives)
-        let grouped = tabGroups.flatMap { buckets[$0.id] ?? [] }
-        let ungrouped = buckets[nil] ?? []
-        let byID = Dictionary(tabs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let pairs = prefs.splitView ? Dictionary(splits.map { ($0.left, $0) }, uniquingKeysWith: { first, _ in first }) : [:]
-        let order = (pins + grouped + ungrouped).flatMap { tab -> [Tab] in
-            guard let pair = pairs[tab.id] else { return [tab] }
-            return pair.tabs.compactMap { byID[$0] }
+        let idx = tabIndex()
+        let pins = idx.pins
+        let buckets = idx.displayedGroupedBuckets
+        let byID = idx.tabByID
+        let pairs = idx.splitByLeftID
+        var order: [Tab] = []
+        order.reserveCapacity(tabs.count)
+        func appendWithPair(_ tab: Tab) {
+            if let pair = pairs[tab.id] {
+                for id in pair.tabs {
+                    if let member = byID[id] { order.append(member) }
+                }
+            } else {
+                order.append(tab)
+            }
+        }
+        for tab in pins { appendWithPair(tab) }
+        for group in tabGroups {
+            if let members = buckets[group.id] {
+                for tab in members { appendWithPair(tab) }
+            }
+        }
+        if let ungrouped = buckets[nil] {
+            for tab in ungrouped { appendWithPair(tab) }
         }
         // Setting the row runs this again, which then finds nothing to do.
         guard !order.elementsEqual(tabs, by: { $0.id == $1.id }) else { return }
@@ -7820,12 +8254,12 @@ final class Browser: NSObject, ObservableObject {
     /// The group a tab is shown in: none for a pin, or for a group this space
     /// doesn't have, which is shown with the loose tabs rather than lost.
     func group(of tab: Tab) -> UUID? {
-        guard tab.pin == nil, let id = tab.groupID, tabGroups.contains(where: { $0.id == id }) else { return nil }
+        guard tab.pin == nil, let id = tab.groupID, tabIndex().knownGroupIDs.contains(id) else { return nil }
         return id
     }
 
     func tabs(in group: UUID?) -> [Tab] {
-        grouped()[group] ?? []
+        tabIndex().groupedBuckets[group] ?? []
     }
 
     /// The row by group, worked out once for as long as the row, its groups
@@ -7834,33 +8268,21 @@ final class Browser: NSObject, ObservableObject {
     /// dozen groups each asking walked the whole row again.
     private var groupedRow: (membership: UInt64, buckets: [UUID?: [Tab]])?
     private func grouped() -> [UUID?: [Tab]] {
-        if let groupedRow, groupedRow.membership == Tab.membership { return groupedRow.buckets }
-        let buckets = grouping(tabs)
-        groupedRow = (Tab.membership, buckets)
-        return buckets
-    }
-
-    /// The loose tabs among `row`, by the group each is shown in (nil for
-    /// none), in one walk of it: `group(of:)` looks through every group.
-    private func grouping(_ row: [Tab]) -> [UUID?: [Tab]] {
-        let known = Set(tabGroups.map(\.id))
-        var buckets: [UUID?: [Tab]] = [:]
-        for tab in row where tab.pin == nil {
-            let id = tab.groupID.flatMap { known.contains($0) ? $0 : nil }
-            buckets[id, default: []].append(tab)
-        }
-        return buckets
+        tabIndex().groupedBuckets
     }
 
     /// A folded group shows its name alone — and the tab you are on, if it
     /// is in there, so the page on screen always has its place in the row.
     func visibleTabs(in group: TabGroup) -> [Tab] {
-        visible(group, among: tabs(in: group.id), off: pairedOff)
-    }
-
-    private func visible(_ group: TabGroup, among members: [Tab], off: Set<Tab.ID>) -> [Tab] {
-        let shown = members.filter { !off.contains($0.id) }
-        return group.collapsed ? shown.filter { $0.id == (activeSplit?.left ?? activeID) } : shown
+        let idx = tabIndex()
+        if let existing = idx.groupByID[group.id], existing.collapsed == group.collapsed {
+            return activeRowIndex().visibleByGroupID[group.id] ?? []
+        }
+        let members = idx.displayedGroupedBuckets[group.id] ?? []
+        guard group.collapsed else { return members }
+        let activeRep = activeID.map { idx.splitByTabID[$0]?.left ?? $0 }
+        if let activeRep, let hit = members.first(where: { $0.id == activeRep }) { return [hit] }
+        return []
     }
 
     struct GroupedTabRow {
@@ -7877,13 +8299,7 @@ final class Browser: NSObject, ObservableObject {
 
     /// One grouping for the strip's measurements and its visible rows.
     var groupedTabRow: GroupedTabRow {
-        let off = pairedOff
-        let buckets = grouping(tabs)
-        return GroupedTabRow(
-            pins: tabs.filter { $0.pin != nil && !off.contains($0.id) },
-            groups: tabGroups.map { GroupedTabRow.Group(group: $0, tabs: visible($0, among: buckets[$0.id] ?? [], off: off)) },
-            ungrouped: (buckets[nil] ?? []).filter { !off.contains($0.id) }
-        )
+        activeRowIndex().groupedTabRow
     }
 
     /// A group lasts as long as its tabs: the last one gone, it goes too.
@@ -7897,20 +8313,29 @@ final class Browser: NSObject, ObservableObject {
     /// in a group are not among them. Tab cycling and selection ranges count
     /// these; number shortcuts also give folded groups a place of their own.
     var shownTabs: [Tab] {
-        guard prefs.usesTabGroups else { return displayedTabs }
-        let off = pairedOff
-        let buckets = grouping(tabs)
-        return tabs.filter { $0.pin != nil && !off.contains($0.id) }
-            + tabGroups.flatMap { visible($0, among: buckets[$0.id] ?? [], off: off) }
-            + (buckets[nil] ?? []).filter { !off.contains($0.id) }
+        activeRowIndex().shownTabs
     }
 
     /// Number shortcuts count a folded group once, even while its active tab
     /// is shown below its heading. Other tab navigation keeps using shownTabs.
     /// Number shortcuts and cycling count the same kinds of pins.
     var tabShortcutTargets: [(id: UUID, tab: Tab)] {
+        let row = activeRowIndex()
+        let tabKeyPins = prefs.tabKeyPins
+        let showsPinRows = prefs.showsPinRows
+        let stamp = ShortcutTargetsStamp(
+            row: row.stamp,
+            livePageVersion: Tab.livePageVersion,
+            tabKeyPins: tabKeyPins,
+            showsPinRows: showsPinRows
+        )
+        if let cachedShortcutTargets, cachedShortcutTargets.stamp == stamp {
+            return cachedShortcutTargets.targets
+        }
         let all = numberedTabs
-        return prefs.tabKeyPins == .all ? all : all.filter { countsForTabKeys($0.tab) }
+        let filtered = tabKeyPins == .all ? all : all.filter { countsForTabKeys($0.tab) }
+        cachedShortcutTargets = (stamp, filtered)
+        return filtered
     }
 
     private func countsForTabKeys(_ tab: Tab) -> Bool {
@@ -7918,10 +8343,8 @@ final class Browser: NSObject, ObservableObject {
     }
 
     private var numberedTabs: [(id: UUID, tab: Tab)] {
-        let row = displayedTabs
-        guard prefs.usesTabGroups else { return row.map { ($0.id, $0) } }
-        let off = pairedOff
-        let buckets = grouping(tabs)
+        let idx = tabIndex()
+        guard prefs.usesTabGroups else { return idx.displayedTabs.map { ($0.id, $0) } }
         // In an open group, a tab holding no page — put away, asleep, or not
         // opened since launch — is drawn dimmed as closed, so ⌘1–9 counts
         // past it, as ⌃Tab does (#1092): ⌘1 went to a group's closed tabs
@@ -7929,19 +8352,43 @@ final class Browser: NSObject, ObservableObject {
         // counts. A folded group is one place while it holds a page, and
         // passed over like those tabs when none of its tabs does (#1186).
         let here = activeID
-        let groups = tabGroups.flatMap { group -> [(id: UUID, tab: Tab)] in
-            let members = (buckets[group.id] ?? []).filter { !off.contains($0.id) }
-            guard group.collapsed else {
-                return members.filter { !$0.asleep || $0.id == here }.map { ($0.id, $0) }
-            }
-            let current = active.flatMap { self.group(of: $0) == group.id ? $0 : nil }
-            guard current != nil || members.contains(where: { !$0.asleep }),
-                  let tab = current ?? members.max(by: { $0.touched < $1.touched }) else { return [] }
-            return [(group.id, tab)]
+        let activeTab = here.flatMap { idx.tabByID[$0] }
+        let activeGroupID = activeTab.flatMap { tab -> UUID? in
+            guard tab.pin == nil, let gid = tab.groupID, idx.knownGroupIDs.contains(gid) else { return nil }
+            return gid
         }
-        return row.filter { $0.pin != nil }.map { ($0.id, $0) }
-            + groups
-            + (buckets[nil] ?? []).filter { !off.contains($0.id) }.map { ($0.id, $0) }
+        var out: [(id: UUID, tab: Tab)] = []
+        out.reserveCapacity(idx.displayedTabs.count)
+        for tab in idx.pins { out.append((tab.id, tab)) }
+        for group in tabGroups {
+            let members = idx.displayedGroupedBuckets[group.id] ?? []
+            if !group.collapsed {
+                for tab in members where !tab.asleep || tab.id == here {
+                    out.append((tab.id, tab))
+                }
+            } else {
+                let current = activeGroupID == group.id ? activeTab : nil
+                if let current {
+                    out.append((group.id, current))
+                } else {
+                    var hasAwake = false
+                    var latest: Tab?
+                    for tab in members {
+                        if !tab.asleep { hasAwake = true }
+                        if let cur = latest {
+                            if cur.touched < tab.touched { latest = tab }
+                        } else {
+                            latest = tab
+                        }
+                    }
+                    if hasAwake, let latest { out.append((group.id, latest)) }
+                }
+            }
+        }
+        if let ungrouped = idx.displayedGroupedBuckets[nil] {
+            for tab in ungrouped { out.append((tab.id, tab)) }
+        }
+        return out
     }
 
     @Published var commandHeld = false
@@ -7988,32 +8435,96 @@ final class Browser: NSObject, ObservableObject {
             commandClickPin(tab)
             return
         }
-        let shown = selectableTabs.map(\.id)
-        guard let end = shown.firstIndex(of: tab.id) else { return }
+        let selectable = selectableTabs
+        guard let end = selectable.firstIndex(where: { $0.id == tab.id }) else { return }
         if modifiers.contains(.shift) {
             let startID = selectionAnchor ?? activeID ?? tab.id
-            let start = shown.firstIndex(of: startID) ?? end
-            let range = Set(shown[min(start, end)...max(start, end)])
+            let start = selectable.firstIndex(where: { $0.id == startID }) ?? end
+            let lo = min(start, end)
+            let hi = max(start, end)
+            var range = Set<Tab.ID>(minimumCapacity: hi - lo + 1)
+            for i in lo...hi { range.insert(selectable[i].id) }
             selectedTabIDs = modifiers.contains(.command) ? selectedTabIDs.union(range) : range
-            selectionAnchor = shown[start]
+            selectionAnchor = selectable[start].id
         } else if modifiers.contains(.command) {
-            if selectedTabIDs.isEmpty, let active = activeID,
-               shown.contains(active) {
-                selectedTabIDs.insert(active)
+            var next = selectedTabIDs
+            if next.isEmpty, let active = activeID,
+               selectable.contains(where: { $0.id == active }) {
+                next.insert(active)
             }
-            if !selectedTabIDs.insert(tab.id).inserted { selectedTabIDs.remove(tab.id) }
+            if !next.insert(tab.id).inserted { next.remove(tab.id) }
+            selectedTabIDs = next
             selectionAnchor = tab.id
         }
     }
 
     private var selectableTabs: [Tab] {
-        shownTabs.flatMap { tab in
-            split(for: tab).map { pair in pair.tabs.compactMap { id in tabs.first { $0.id == id } } } ?? [tab]
+        var row = activeRowIndex()
+        if let cached = row.selectableTabs { return cached }
+        let idx = tabIndex()
+        let out: [Tab]
+        if idx.splitByLeftID.isEmpty {
+            out = row.shownTabs
+        } else {
+            var list: [Tab] = []
+            list.reserveCapacity(tabs.count)
+            for tab in row.shownTabs {
+                if let pair = idx.splitByLeftID[tab.id] {
+                    for id in pair.tabs {
+                        if let member = idx.tabByID[id] { list.append(member) }
+                    }
+                } else {
+                    list.append(tab)
+                }
+            }
+            out = list
         }
+        row.selectableTabs = out
+        cachedActiveRow = row
+        return out
+    }
+
+    var hasMultipleVisibleSelected: Bool {
+        guard selectedTabIDs.count > 1 else { return false }
+        let row = activeRowIndex()
+        if let cachedSelection, cachedSelection.stamp == row.stamp,
+           cachedSelection.selectedVersion == selectedTabIDsVersion,
+           let multiple = cachedSelection.hasMultipleVisible {
+            return multiple
+        }
+        var found = 0
+        for tab in selectableTabs {
+            if selectedTabIDs.contains(tab.id) {
+                found += 1
+                if found >= 2 { break }
+            }
+        }
+        let result = found >= 2
+        if var existing = cachedSelection, existing.stamp == row.stamp, existing.selectedVersion == selectedTabIDsVersion {
+            existing.hasMultipleVisible = result
+            cachedSelection = existing
+        } else {
+            cachedSelection = SelectionIndex(stamp: row.stamp, selectedVersion: selectedTabIDsVersion,
+                                             hasMultipleVisible: result, visibleCount: nil)
+        }
+        return result
     }
 
     var visibleSelectedTabCount: Int {
-        selectableTabs.filter { selectedTabIDs.contains($0.id) }.count
+        guard !selectedTabIDs.isEmpty else { return 0 }
+        let row = activeRowIndex()
+        if let cachedSelection, cachedSelection.stamp == row.stamp,
+           cachedSelection.selectedVersion == selectedTabIDsVersion,
+           let count = cachedSelection.visibleCount {
+            return count
+        }
+        var count = 0
+        for tab in selectableTabs where selectedTabIDs.contains(tab.id) {
+            count += 1
+        }
+        cachedSelection = SelectionIndex(stamp: row.stamp, selectedVersion: selectedTabIDsVersion,
+                                         hasMultipleVisible: count > 1, visibleCount: count)
+        return count
     }
 
     var selectedTabLinkCount: Int {
@@ -8831,7 +9342,13 @@ final class Browser: NSObject, ObservableObject {
 
     private func restoreRow(_ saved: Session.Shape, space: UUID, groups: [TabGroup]) -> Parked {
         var row: [Tab] = []
+        row.reserveCapacity(saved.tabs.count)
         var bySavedIndex: [Int: Tab] = [:]
+        bySavedIndex.reserveCapacity(saved.tabs.count)
+        let groupIDs: Set<UUID> = groups.isEmpty ? [] : Set(groups.map(\.id))
+        let hasGroups = !groupIDs.isEmpty
+        let pinsGoHome = prefs.pinsGoHome
+        let now = Date()
         for (savedIndex, entry) in saved.tabs.enumerated() {
             // An empty page is never written; the first builds of Split View
             // on main wrote one for an empty half.
@@ -8843,22 +9360,21 @@ final class Browser: NSObject, ObservableObject {
             // pins going home, a pin comes back at the page it was pinned at,
             // wherever it had been taken since.
             let home = Browser.home(of: entry, at: saved)
-            let url = prefs.pinsGoHome ? home ?? saved : saved
+            let url = pinsGoHome ? home ?? saved : saved
             let tab = Tab(space: space)
-            prepare(tab)
             tab.restore(url: url, title: url == saved ? entry.title : url.host ?? "", name: entry.name,
                         state: url == saved ? entry.keepsake?.state : nil)
             // Never later than now: a clock set wrong once would keep the tab forever.
-            if let touched = entry.touched { tab.touch(at: min(touched, Date()), looked: entry.unseen != true) }
-            tab.letGo = entry.letGo.map { min($0, Date()) }
-            tab.muted = entry.muted
+            if let touched = entry.touched { tab.touch(at: min(touched, now), looked: entry.unseen != true) }
+            tab.letGo = entry.letGo.map { min($0, now) }
+            if entry.muted { tab.muted = true }
             tab.pin = entry.pin
             tab.pinID = entry.pin == nil ? nil : entry.pinID
             tab.twinID = entry.pin == nil ? entry.twinID : nil
-            tab.listed = entry.pin != nil && entry.listed == true
+            if entry.pin != nil && entry.listed == true { tab.listed = true }
             tab.home = home
-            tab.groupID = entry.pin == nil && groups.contains(where: { $0.id == entry.groupID })
-                ? entry.groupID : nil
+            tab.groupID = (hasGroups && entry.pin == nil) ? entry.groupID.flatMap { groupIDs.contains($0) ? $0 : nil } : nil
+            prepare(tab)
             row.append(tab)
             bySavedIndex[savedIndex] = tab
         }
@@ -8867,19 +9383,27 @@ final class Browser: NSObject, ObservableObject {
         // Pairs, whether Split View is on or not: off, they wait, as groups
         // do. Each tab in one pair at most, and only a pair that still holds.
         var restoredSplits: [TabSplit] = []
-        var taken = Set<Tab.ID>()
-        for saved in saved.splits {
-            let members = saved.tabs.compactMap { bySavedIndex[$0] }
-            guard members.count == saved.tabs.count, members.count <= TabSplit.most,
-                  !members.contains(where: { taken.contains($0.id) }) else { continue }
-            let pair = TabSplit(tabs: members.map(\.id), axis: saved.axis, sizes: saved.sizes,
-                                focused: saved.focused.flatMap { bySavedIndex[$0]?.id })
-            guard Browser.holds(pair, in: row) else { continue }
-            restoredSplits.append(pair)
-            taken.formUnion(pair.tabs)
+        let active: Tab.ID?
+        if saved.splits.isEmpty {
+            active = said.flatMap { id in row.contains { $0.id == id } ? id : nil }
+        } else {
+            var positions: [Tab.ID: Int] = [:]
+            positions.reserveCapacity(row.count)
+            for (i, tab) in row.enumerated() { positions[tab.id] = i }
+            var taken = Set<Tab.ID>()
+            for saved in saved.splits {
+                let members = saved.tabs.compactMap { bySavedIndex[$0] }
+                guard members.count == saved.tabs.count, members.count <= TabSplit.most,
+                      !members.contains(where: { taken.contains($0.id) }) else { continue }
+                let pair = TabSplit(tabs: members.map(\.id), axis: saved.axis, sizes: saved.sizes,
+                                    focused: saved.focused.flatMap { bySavedIndex[$0]?.id })
+                guard Browser.holds(pair, in: row, positions: positions) else { continue }
+                restoredSplits.append(pair)
+                taken.formUnion(pair.tabs)
+            }
+            active = said.flatMap { positions[$0] != nil ? $0 : nil }
         }
         restoredSplits += pinnedPairs(in: row, space: space, besides: restoredSplits)
-        let active = said.flatMap { id in row.contains { $0.id == id } ? id : nil }
         return Parked(tabs: row, active: active, splits: restoredSplits)
     }
 

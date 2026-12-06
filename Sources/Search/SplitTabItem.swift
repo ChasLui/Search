@@ -20,8 +20,8 @@ import SwiftUI
 /// neither is lit. Two lit halves — the live one and the one under the
 /// pointer — meet square where they touch, so the two greys join with no
 /// notch between their corners.
-struct SplitTabItem: View {
-    @ObservedObject var browser: Browser
+struct SplitTabItem: View, Equatable {
+    let browser: Browser
     @ObservedObject var prefs: Preferences
     /// Its pages, in order: two to four. Each half watches its own.
     let pages: [Tab]
@@ -35,11 +35,64 @@ struct SplitTabItem: View {
     let interactive: Bool
     let pill: Namespace.ID
 
+    private let resolvedFocused: Tab.ID?
+    private let selectedMask: UInt8
+    private let pickedMask: UInt8
+    private let questionMask: UInt8
+    private let editingPageID: Tab.ID?
+    private let anyTabEditing: Bool
+
     @Environment(\.greys) private var greys
     /// The page under the pointer. Not private: a test starts it on a half.
     @State var hovered: Tab.ID? = nil
     /// Carried and about to come apart: the half that stays dims.
     @ObservedObject private var separation = PairSeparation.shared
+
+    init(browser: Browser, prefs: Preferences, pages: [Tab], width: CGFloat?, height: CGFloat,
+         live: Bool, focusedID: Tab.ID? = nil, interactive: Bool, pill: Namespace.ID, hovered: Tab.ID? = nil) {
+        self.browser = browser
+        self.prefs = prefs
+        self.pages = pages
+        self.width = width
+        self.height = height
+        self.live = live
+        self.focusedID = focusedID
+        self.interactive = interactive
+        self.pill = pill
+        _hovered = State(initialValue: hovered)
+        self.resolvedFocused = live ? (focusedID ?? browser.activeID) : nil
+        var sel: UInt8 = 0
+        var picked: UInt8 = 0
+        var q: UInt8 = 0
+        var editTab: Tab.ID?
+        let editingID = browser.editingTab
+        let hasSelected = !browser.selectedTabIDs.isEmpty
+        let hasQuestions = !browser.paneQuestions.isEmpty
+        for (i, tab) in pages.enumerated() where i < 8 {
+            let bit: UInt8 = 1 << i
+            if hasSelected && browser.selectedTabIDs.contains(tab.id) {
+                sel |= bit
+                if browser.isPickedAmongOthers(tab) { picked |= bit }
+            }
+            if editingID == tab.id { editTab = tab.id }
+            if hasQuestions && browser.paneQuestions.contains(where: { $0.tab == tab.id }) { q |= bit }
+        }
+        self.selectedMask = sel
+        self.pickedMask = picked
+        self.questionMask = q
+        self.editingPageID = editTab
+        self.anyTabEditing = editingID != nil
+    }
+
+    static func == (a: SplitTabItem, b: SplitTabItem) -> Bool {
+        a.browser === b.browser && a.prefs === b.prefs
+            && a.pages.count == b.pages.count && zip(a.pages, b.pages).allSatisfy { $0 === $1 }
+            && a.width == b.width && a.height == b.height && a.live == b.live
+            && a.resolvedFocused == b.resolvedFocused && a.interactive == b.interactive && a.pill == b.pill
+            && a.selectedMask == b.selectedMask && a.pickedMask == b.pickedMask
+            && a.questionMask == b.questionMask && a.editingPageID == b.editingPageID
+            && a.anyTabEditing == b.anyTabEditing
+    }
 
     private var stacked: Bool { width == nil }
     /// In the column, its pages side by side on one line rather than a line
@@ -48,7 +101,7 @@ struct SplitTabItem: View {
     /// Across the top, the outline is as tall as a tab's pill (28 points)
     /// rather than the strip, so a pair stands as high as the tabs beside it.
     private var inset: CGFloat { stacked ? 0 : max(0, (height - SplitTabHalf.pillHeight) / 2) }
-    private var focused: Tab.ID? { live ? (focusedID ?? browser.activeID) : nil }
+    private var focused: Tab.ID? { resolvedFocused }
 
     var body: some View {
         Group {
@@ -61,7 +114,7 @@ struct SplitTabItem: View {
                                 .fill(Palette.hairline)
                                 .frame(width: 1)
                                 .padding(.vertical, 7)
-                                .opacity(lit(pages[index - 1]) || lit(pages[index]) ? 0 : 1)
+                                .opacity(lit(index - 1) || lit(index) ? 0 : 1)
                                 .allowsHitTesting(false)
                         }
                         half(at: index)
@@ -83,7 +136,7 @@ struct SplitTabItem: View {
                                 .frame(height: 1)
                                 .padding(.horizontal, 10)
                                 .offset(y: CGFloat(index) * height - 0.5)
-                                .opacity(lit(pages[index - 1]) || lit(pages[index]) ? 0 : 1)
+                                .opacity(lit(index - 1) || lit(index) ? 0 : 1)
                         }
                     }
                     .allowsHitTesting(false)
@@ -127,24 +180,31 @@ struct SplitTabItem: View {
 
     /// A half wearing a grey: the live one, a selected one, the one under
     /// the pointer.
-    private func lit(_ tab: Tab) -> Bool {
-        focused == tab.id || hovered == tab.id || browser.selectedTabIDs.contains(tab.id)
+    private func lit(_ index: Int) -> Bool {
+        let tab = pages[index]
+        return focused == tab.id || hovered == tab.id || (index < 8 && (selectedMask & (1 << index)) != 0)
     }
 
     private func half(at index: Int) -> some View {
         let tab = pages[index]
         let count = CGFloat(pages.count)
+        let bit: UInt8 = index < 8 ? (1 << index) : 0
         return SplitTabHalf(
             browser: browser,
             prefs: prefs,
             tab: tab,
             nav: tab.nav,
             focused: focused == tab.id,
+            selected: (selectedMask & bit) != 0,
+            pickedAmongOthers: (pickedMask & bit) != 0,
+            editingThis: interactive && editingPageID == tab.id,
+            anyTabEditing: anyTabEditing,
+            hasQuestion: (questionMask & bit) != 0,
             stacked: stacked,
             first: index == 0,
             last: index == pages.count - 1,
-            joinedBefore: index > 0 && lit(pages[index - 1]),
-            joinedAfter: index < pages.count - 1 && lit(pages[index + 1]),
+            joinedBefore: index > 0 && lit(index - 1),
+            joinedAfter: index < pages.count - 1 && lit(index + 1),
             height: height,
             titleRoom: width.map { ($0 - (count - 1)) / count - SplitTabHalf.fixed },
             interactive: interactive,
@@ -175,11 +235,16 @@ private struct SplitTabHalf: View {
 
     @Environment(\.greys) private var greys
     @Environment(\.tabShortcutNumbers) private var shortcutNumbers
-    @ObservedObject var browser: Browser
+    let browser: Browser
     @ObservedObject var prefs: Preferences
     @ObservedObject var tab: Tab
     @ObservedObject var nav: Navigation
     let focused: Bool
+    let selected: Bool
+    let pickedAmongOthers: Bool
+    let editingThis: Bool
+    let anyTabEditing: Bool
+    let hasQuestion: Bool
     let stacked: Bool
     /// The top half in the column, the left one across the top.
     let first: Bool
@@ -210,7 +275,7 @@ private struct SplitTabHalf: View {
     private var playing: Bool { !nav.loading && (tab.noisy || tab.muted) }
     /// Never in a copy that takes no clicks (the map of every space's rows):
     /// a second field there takes the keys and ends the edit (see SideRow).
-    private var editing: Bool { interactive && browser.editingTab == tab.id }
+    private var editing: Bool { editingThis }
     /// Where the page is, said on the half you're on (Settings › Tabs › Show
     /// the address on the tab you're on).
     /// With room for the site's name beside its lock and port; else the
@@ -244,7 +309,7 @@ private struct SplitTabHalf: View {
             })
             .modifier(ModifiedTabClick(browser: browser, tab: tab, enabled: interactive && !editing))
             .overlay {
-                if browser.selectedTabIDs.contains(tab.id) {
+                if selected {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .strokeBorder(Palette.ink.opacity(0.35), lineWidth: 1)
                         .allowsHitTesting(false)
@@ -312,7 +377,7 @@ private struct SplitTabHalf: View {
             }
             .clipShape(shape)
             .matchedGeometryEffect(id: "live", in: pill)
-        } else if browser.selectedTabIDs.contains(tab.id) {
+        } else if selected {
             shape.fill(greys.washOnTile)
         } else if hovering {
             shape.fill(greys.hoverOnTile)
@@ -326,7 +391,7 @@ private struct SplitTabHalf: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: stacked ? height : 16)
                 .contentShape(Rectangle())
-                .modifier(TabPress(enabled: stacked && interactive && !editing && !browser.isPickedAmongOthers(tab), active: focused, selected: $selectedOnPress) {
+                .modifier(TabPress(enabled: stacked && interactive && !editing && !pickedAmongOthers, active: focused, selected: $selectedOnPress) {
                     browser.clearTabSelection()
                     browser.focusPane(tab)
                 })
@@ -340,7 +405,7 @@ private struct SplitTabHalf: View {
                 // pointer has its own, taking its place from the title, as a
                 // tab's does (#2108).
                 if interactive && stacked { closeButton }
-                else if interactive && hovering && browser.editingTab == nil {
+                else if interactive && hovering && !anyTabEditing {
                     closeButton
                         .help(Text(LocalizedStringKey(first ? "Close the left page" : last ? "Close the right page" : "Close this page"), bundle: Language.resources))
                         .transition(.opacity)
@@ -367,11 +432,11 @@ private struct SplitTabHalf: View {
                         .foregroundStyle(Palette.muted)
                 }
                 if !narrow {
-                    PopupSign(browser: browser, tab: tab)
-                    TranslateSign(tab: tab)
+                    if !tab.blockedPopups.isEmpty { PopupSign(browser: browser, tab: tab) }
+                    if tab.translation != nil { TranslateSign(tab: tab) }
                 }
                 // The page is asking something, over its half of the stage.
-                if browser.paneQuestions.contains(where: { $0.tab == tab.id }) {
+                if hasQuestion {
                     Circle()
                         .fill(Palette.muted)
                         .frame(width: 5, height: 5)
