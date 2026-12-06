@@ -233,16 +233,29 @@ struct HistoryPanel: View {
 
     private func refresh() {
         traces = browser.history.everything(matching: browser.recallHunt)
+        guard !traces.isEmpty else { lines = []; return }
         let calendar = Calendar.current
-        let grouped = Dictionary(grouping: traces) { calendar.startOfDay(for: $0.last) }
         var made: [Listed] = []
-        for day in grouped.keys.sorted(by: >) {
-            let rows = grouped[day]!.sorted { $0.last > $1.last }
-            made.append(Listed(id: "day " + day.description, kind: .day(day)))
-            for (index, trace) in rows.enumerated() {
-                made.append(Listed(id: trace.id, kind: .trace(trace, first: index == 0, last: index == rows.count - 1)))
+        made.reserveCapacity(traces.count + 16)
+        var dayStart = calendar.startOfDay(for: traces[0].last)
+        var groupStart = 0
+        func flush(_ end: Int) {
+            made.append(Listed(id: "day " + dayStart.description, kind: .day(dayStart)))
+            let lastIndex = end - 1
+            for index in groupStart..<end {
+                let trace = traces[index]
+                made.append(Listed(id: trace.id, kind: .trace(trace, first: index == groupStart, last: index == lastIndex)))
             }
         }
+        for index in 1..<traces.count {
+            let date = traces[index].last
+            if date < dayStart {
+                flush(index)
+                dayStart = calendar.startOfDay(for: date)
+                groupStart = index
+            }
+        }
+        flush(traces.count)
         lines = made
     }
 
@@ -406,47 +419,72 @@ struct DownloadsPanel: View {
     private var current: [FetchEntry] { fetches.entries.filter { $0.profile == browser.profileID } }
 
     @ViewBuilder
+    private func listRows(current: [FetchEntry], kept: [Keep]) -> some View {
+        if !current.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Caption("ui.current_downloads", localized: true)
+                Card {
+                    ForEach(Array(current.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 { Rule() }
+                        FetchRow(
+                            entry: entry,
+                            prefs: browser.prefs,
+                            pause: { browser.pauseDownload(entry) },
+                            resume: { browser.resumeDownload(entry) },
+                            retry: { browser.retryDownload(entry) },
+                            cancel: { browser.cancelDownload(entry) }
+                        )
+                    }
+                }
+            }
+        }
+
+        if !kept.isEmpty {
+            Caption("ui.completed", localized: true)
+                .padding(.top, current.isEmpty ? 0 : 10)
+                .padding(.bottom, 6)
+            ForEach(Array(kept.enumerated()), id: \.element.id) { index, keep in
+                let first = index == 0
+                let last = index == kept.count - 1
+                VStack(spacing: 0) {
+                    if !first { Rule() }
+                    KeptRow(
+                        keep: keep,
+                        prefs: browser.prefs,
+                        open: { loot.open(keep) },
+                        reveal: { loot.reveal(keep) },
+                        forget: { loot.forget(keep) }
+                    )
+                }
+                .background(Palette.ground)
+                .clipShape(HistoryPanel.Slice(first: first, last: last))
+                .overlay(
+                    HistoryPanel.Slice(first: first, last: last)
+                        .strokeBorder(Palette.hairline, lineWidth: 1)
+                        .padding(.top, first ? 0 : -1)
+                        .padding(.bottom, last ? 0 : -1)
+                        .clipped()
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
     private var list: some View {
         let current = current
-        if current.isEmpty && loot.kept.isEmpty {
+        let kept = loot.kept
+        if current.isEmpty && kept.isEmpty {
             Card { Nothing("ui.nothing_downloaded_yet") }
         } else {
             FadingScroll {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if !current.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Caption("ui.current_downloads", localized: true)
-                            Card {
-                                ForEach(Array(current.enumerated()), id: \.element.id) { index, entry in
-                                    if index > 0 { Rule() }
-                                    FetchRow(
-                                        entry: entry,
-                                        prefs: browser.prefs,
-                                        pause: { browser.pauseDownload(entry) },
-                                        resume: { browser.resumeDownload(entry) },
-                                        retry: { browser.retryDownload(entry) },
-                                        cancel: { browser.cancelDownload(entry) }
-                                    )
-                                }
-                            }
+                Group {
+                    if kept.count > 24 {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            listRows(current: current, kept: kept)
                         }
-                    }
-
-                    if !loot.kept.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Caption("ui.completed", localized: true)
-                            Card {
-                                ForEach(Array(loot.kept.enumerated()), id: \.element.id) { index, keep in
-                                    if index > 0 { Rule() }
-                                    KeptRow(
-                                        keep: keep,
-                                        prefs: browser.prefs,
-                                        open: { loot.open(keep) },
-                                        reveal: { loot.reveal(keep) },
-                                        forget: { loot.forget(keep) }
-                                    )
-                                }
-                            }
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            listRows(current: current, kept: kept)
                         }
                     }
                 }
@@ -690,15 +728,16 @@ struct DownloadsPanel: View {
         @State private var hovering = false
 
         var body: some View {
+            let exists = keep.stillThere
             HStack(spacing: 12) {
-                Image(systemName: keep.stillThere ? "doc" : "doc.badge.ellipsis")
+                Image(systemName: exists ? "doc" : "doc.badge.ellipsis")
                     .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(keep.stillThere ? Palette.muted : Palette.faint)
+                    .foregroundStyle(exists ? Palette.muted : Palette.faint)
                     .frame(width: 18)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(keep.name)
                         .font(.system(size: 13))
-                        .foregroundStyle(keep.stillThere ? Palette.ink : Palette.faint)
+                        .foregroundStyle(exists ? Palette.ink : Palette.faint)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(keep.from.isEmpty ? When.said(keep.date) : "\(keep.from) · \(When.said(keep.date))")
@@ -710,11 +749,11 @@ struct DownloadsPanel: View {
                 if hovering {
                     if prefs.downloadIcons {
                         HStack(spacing: 2) {
-                            if keep.stillThere { QuickIcon("folder", language.text("Show in Finder", fallback: "Show in Finder"), act: reveal) }
+                            if exists { QuickIcon("folder", language.text("Show in Finder", fallback: "Show in Finder"), act: reveal) }
                             QuickIcon("xmark", language.text("Remove", fallback: "Remove"), tint: .red, act: forget)
                         }
                     } else {
-                        if keep.stillThere { Quick("Show in Finder", act: reveal) }
+                        if exists { Quick("Show in Finder", act: reveal) }
                         Quick("Remove", tint: .red.opacity(0.75), act: forget)
                     }
                 }
@@ -724,22 +763,19 @@ struct DownloadsPanel: View {
             .background(hovering ? Palette.hover : .clear)
             .contentShape(Rectangle())
             .contextMenu { if let address = keep.address { CopyAddress(address: address) } }
-            .modifier(DragOut(keep: keep))
-            .onTapGesture { if keep.stillThere { open() } }
+            .modifier(DragOut(keep: keep, exists: exists))
+            .onTapGesture { if exists { open() } }
             .onHover { hovering = $0 }
             .animation(Motion.quick, value: hovering)
         }
     }
 
-    /// A finished download dragged out of the list as its file, onto a page
-    /// or into another app, with the file's own icon under the pointer. A
-    /// row whose file has gone has nothing to drag. The drag starts only
-    /// once the pointer moves, so a click still opens the file.
     private struct DragOut: ViewModifier {
         let keep: Keep
+        let exists: Bool
 
         func body(content: Content) -> some View {
-            if keep.stillThere {
+            if exists {
                 content.onDrag {
                     keep.dragged ?? NSItemProvider()
                 } preview: {

@@ -97,22 +97,85 @@ enum SiteSearch {
     /// `learnedToo`: the sites learned from visits are Personal's (see
     /// Profiles.swift); another profile's window is offered the built-in
     /// ones only, so no profile's field says where another has been.
+    private struct BuiltInEntry {
+        let site: SearchSite
+        let spacedName: String?
+        let compactNames: [String]
+    }
+
+    private struct LearnedEntry {
+        let site: SearchSite
+        let firstLabel: String
+        let hostCount: Int
+    }
+
+    private static let builtInEntries: [BuiltInEntry] = builtIn.map { site in
+        let lowerName = site.name.lowercased()
+        let spaced = lowerName.contains(" ") ? lowerName : nil
+        let host = site.host.hasPrefix("www.") ? String(site.host.dropFirst(4)) : site.host
+        let compact = [lowerName.replacingOccurrences(of: " ", with: ""), host] + site.aliases
+        return BuiltInEntry(site: site, spacedName: spaced, compactNames: compact)
+    }
+
+    private static let builtInRegistrable: Set<String> = Set(builtIn.map {
+        Registrable.systemDomain(of: bare($0.host))
+    })
+
+    private static var shapeCache: [String: Shape?] = [:]
+
+    private static func shape(for template: String) -> Shape? {
+        if let cached = shapeCache[template] { return cached }
+        let parsed = Shape(template)
+        if shapeCache.count >= 512 { shapeCache.removeAll(keepingCapacity: true) }
+        shapeCache[template] = parsed
+        return parsed
+    }
+
+    private static func normalizedWord(_ typed: String) -> String {
+        var clean = true
+        var prevSpace = true
+        var trailingSpace = false
+        for b in typed.utf8 {
+            if b >= 0x80 || (b >= 0x41 && b <= 0x5A) { clean = false; break }
+            if b == 0x20 {
+                if prevSpace { clean = false; break }
+                prevSpace = true
+                trailingSpace = true
+            } else if b <= 0x20 {
+                clean = false; break
+            } else {
+                prevSpace = false
+                trailingSpace = false
+            }
+        }
+        if clean && !trailingSpace { return typed }
+        return typed.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
     static func match(_ typed: String, learnedToo: Bool = true, keywords: [Keyword] = [],
                       visits: ([SearchSite]) -> [String: Int] = { _ in [:] }) -> SearchSite? {
-        let word = typed.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard word.count >= 2, !word.contains("/") else { return nil }
-        let spaced = word.contains(" ")
-        func names(_ site: SearchSite) -> [String] {
-            if spaced { return site.name.contains(" ") ? [site.name.lowercased()] : [] }
-            let host = site.host.hasPrefix("www.") ? String(site.host.dropFirst(4)) : site.host
-            return [site.name.lowercased().replacingOccurrences(of: " ", with: ""), host] + site.aliases
-        }
+        let word = normalizedWord(typed)
+        guard word.count >= 2, !word.utf8.contains(0x2F) else { return nil }
+        let spaced = word.utf8.contains(0x20)
         struct Found { let site: SearchSite; let length: Int; let whole: Bool; let builtIn: Bool }
         var found: [Found] = []
-        for site in builtIn {
-            let fits = names(site).filter { $0.hasPrefix(word) }
-            guard let length = fits.map(\.count).min() else { continue }
-            found.append(Found(site: site, length: length, whole: fits.contains(word), builtIn: true))
+        if spaced {
+            for entry in builtInEntries {
+                guard let name = entry.spacedName, name.hasPrefix(word) else { continue }
+                found.append(Found(site: entry.site, length: name.count, whole: name == word, builtIn: true))
+            }
+        } else {
+            for entry in builtInEntries {
+                var minLen = Int.max
+                var isWhole = false
+                for candidate in entry.compactNames where candidate.hasPrefix(word) {
+                    let len = candidate.count
+                    if len < minLen { minLen = len }
+                    if candidate == word { isWhole = true }
+                }
+                guard minLen != Int.max else { continue }
+                found.append(Found(site: entry.site, length: minLen, whole: isWhole, builtIn: true))
+            }
         }
         for keyword in keywords where Keyword.accepts(keyword.template) {
             let key = keyword.keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -124,23 +187,32 @@ enum SiteSearch {
                 template: keyword.template,
                 aliases: [key]
             )
-            let fits = names(site).filter { $0.hasPrefix(word) }
-            guard let length = fits.map(\.count).min() else { continue }
-            found.append(Found(site: site, length: length, whole: fits.contains(word), builtIn: true))
+            let candidates: [String]
+            if spaced {
+                candidates = site.name.contains(" ") ? [site.name.lowercased()] : []
+            } else {
+                let bareHost = site.host.hasPrefix("www.") ? String(site.host.dropFirst(4)) : site.host
+                candidates = [site.name.lowercased().replacingOccurrences(of: " ", with: ""), bareHost] + site.aliases
+            }
+            var minLen = Int.max
+            var isWhole = false
+            for candidate in candidates where candidate.hasPrefix(word) {
+                let len = candidate.count
+                if len < minLen { minLen = len }
+                if candidate == word { isWhole = true }
+            }
+            guard minLen != Int.max else { continue }
+            found.append(Found(site: site, length: minLen, whole: isWhole, builtIn: true))
         }
         if learnedToo, !spaced {
-            for site in learned where site.host.hasPrefix(word) {
-                let label = site.host.split(separator: ".").first.map(String.init) ?? site.host
-                // Measured by its whole address, so a built-in name as short
-                // stays first; named whole by it or by its first part.
-                found.append(Found(site: site, length: site.host.count,
-                                   whole: word == site.host || word == label, builtIn: false))
+            for entry in learnedMatchEntries where entry.site.host.hasPrefix(word) {
+                found.append(Found(site: entry.site, length: entry.hostCount,
+                                   whole: word == entry.site.host || word == entry.firstLabel, builtIn: false))
             }
         }
         guard found.count > 1 else { return found.first?.site }
         let whole = found.filter(\.whole)
         let pool = whole.isEmpty ? found : whole
-        // History is read only when it has something to decide.
         let seen = visits(pool.map(\.site))
         func count(_ one: Found) -> Int { seen[one.site.host] ?? 0 }
         let ranked = pool.sorted { a, b in
@@ -149,8 +221,6 @@ enum SiteSearch {
             return count(a) > count(b)
         }
         guard let first = ranked.first else { return nil }
-        // Ten visits at least, and three times the other's: a habit, not a
-        // page seen once. Never over a site the words name whole.
         if whole.isEmpty, let busiest = ranked.max(by: { count($0) < count($1) }),
            count(busiest) >= 10, count(busiest) >= 3 * count(first) {
             return busiest.site
@@ -158,24 +228,14 @@ enum SiteSearch {
         return first.site
     }
 
-    // MARK: - what was searched there before
-
-    /// The words a search page of this site was asked, read back out of its
-    /// address, or nil when the address isn't one of the site's searches.
     static func words(in url: URL, searchedOn site: SearchSite) -> String? {
-        guard let words = Shape(site.template)?.words(in: url)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let words = shape(for: site.template)?.words(in: url)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !words.isEmpty, words.count <= 200, !words.contains(where: \.isNewline) else { return nil }
         return words
     }
 
-    /// The words this site was searched for before, newest first and each
-    /// once, read back out of the search pages in the history: where the
-    /// site's template puts them, a query's value ("?q=%s") or the end of
-    /// the path ("/search/%s"). Nothing is asked of anyone: a site with no
-    /// suggestions of its own (Reddit, GitHub) still has what you searched
-    /// it for.
     static func pastSearches(on site: SearchSite, in traces: [History.Trace], most: Int = 50) -> [String] {
-        guard let shape = Shape(site.template) else { return [] }
+        guard let shape = shape(for: site.template) else { return [] }
         var seen: Set<String> = []
         var out: [String] = []
         for trace in traces {
@@ -189,12 +249,10 @@ enum SiteSearch {
         return out
     }
 
-    /// Where a template puts the words, to find them again in an address.
     private struct Shape {
         let host: String
         let port: Int?
         let path: String
-        /// The query item that holds them, or nil when the path ends with them.
         let item: String?
 
         init?(_ template: String) {
@@ -213,14 +271,46 @@ enum SiteSearch {
             }
         }
 
+        private static func matchesBareHost(_ rawHost: String, _ target: String) -> Bool {
+            let h = rawHost.utf8
+            let t = target.utf8
+            var start = h.startIndex
+            var count = h.count
+            if count >= 4 {
+                let i0 = start
+                let i1 = h.index(after: i0)
+                let i2 = h.index(after: i1)
+                let i3 = h.index(after: i2)
+                if (h[i0] | 0x20) == 0x77 && (h[i1] | 0x20) == 0x77 && (h[i2] | 0x20) == 0x77 && h[i3] == 0x2E {
+                    start = h.index(after: i3)
+                    count -= 4
+                }
+            }
+            if count == t.count {
+                var hi = start
+                var ti = t.startIndex
+                var asciiOnly = true
+                while hi < h.endIndex {
+                    let hb = h[hi]
+                    if hb >= 0x80 { asciiOnly = false; break }
+                    let lhb = (hb >= 0x41 && hb <= 0x5A) ? (hb | 0x20) : hb
+                    if lhb != t[ti] { return false }
+                    hi = h.index(after: hi)
+                    ti = t.index(after: ti)
+                }
+                if asciiOnly { return true }
+            }
+            var lowered = rawHost.lowercased()
+            if lowered.hasPrefix("www.") { lowered = String(lowered.dropFirst(4)) }
+            return lowered == target
+        }
+
         func words(in url: URL) -> String? {
+            guard let rawHost = url.host(percentEncoded: false), Self.matchesBareHost(rawHost, self.host) else { return nil }
             guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                  var host = parts.host?.lowercased() else { return nil }
-            if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
-            guard host == self.host, Self.nonstandardPort(in: parts) == port else { return nil }
+                  Self.nonstandardPort(in: parts) == port else { return nil }
             if let item {
                 guard parts.path == path || parts.path == path + "/" || path == parts.path + "/" else { return nil }
-                // A form's own submit writes spaces as +.
                 return parts.percentEncodedQueryItems?.first(where: { $0.name == item })?.value?
                     .replacingOccurrences(of: "+", with: " ").removingPercentEncoding
             }
@@ -230,7 +320,6 @@ enum SiteSearch {
             return rest.removingPercentEncoding
         }
 
-        /// An explicit default port is the same as leaving it off.
         private static func nonstandardPort(in parts: URLComponents) -> Int? {
             let scheme = parts.scheme?.lowercased()
             guard let port = parts.port, !(scheme == "http" && port == 80), !(scheme == "https" && port == 443) else { return nil }
@@ -238,25 +327,35 @@ enum SiteSearch {
         }
     }
 
-    // MARK: - learned from sites you visit (OpenSearch)
-
     private static var file: URL { Store.file("search-sites.json") }
     private static var loaded: [SearchSite]?
-    /// Never more than this many: the oldest go first.
+    private static var cachedLearnedEntries: [LearnedEntry]?
     static let most = 40
+
+    private static func makeLearnedEntries(_ sites: [SearchSite]) -> [LearnedEntry] {
+        sites.map { site in
+            let label = site.host.split(separator: ".").first.map(String.init) ?? site.host
+            return LearnedEntry(site: site, firstLabel: label, hostCount: site.host.count)
+        }
+    }
+
+    private static var learnedMatchEntries: [LearnedEntry] {
+        if let cachedLearnedEntries { return cachedLearnedEntries }
+        let entries = makeLearnedEntries(learned)
+        cachedLearnedEntries = entries
+        return entries
+    }
 
     static var learned: [SearchSite] {
         if let loaded { return loaded }
         let read = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([SearchSite].self, from: $0) } ?? []
-        // Named by their address, whatever an earlier build wrote.
         let kept = read.filter { Keyword.accepts($0.template) && sameSite($0.template, $0.host) }
             .map { SearchSite(name: $0.host, host: $0.host, template: $0.template) }
         loaded = kept
+        cachedLearnedEntries = makeLearnedEntries(kept)
         return kept
     }
 
-    /// What a page's `<link rel="search">` asks, in Search's own world: the
-    /// description's address, only on the page's own site and over https.
     static let lookup = """
     (function () {
       var link = document.querySelector('link[rel~="search"][type="application/opensearchdescription+xml"][href]');
@@ -264,19 +363,13 @@ enum SiteSearch {
     })();
     """
 
-    /// A site's own home page, open in an ordinary tab, has said where its
-    /// search is: the description is read from that site — https only, 64 KB
-    /// at most, without the browser's cookies — and the site joins the list.
-    /// Nothing is ever fetched for a site not visited, in the background or
-    /// from a private tab (see Browser, where this is called).
     static func learn(from page: URL, description: URL) {
         guard page.scheme == "https", description.scheme == "https",
               let host = siteHost(page.absoluteString), sameSite(description.absoluteString, host),
-              !builtIn.contains(where: { Vault.registrable(bare($0.host)) == Vault.registrable(host) }),
+              !builtInRegistrable.contains(Registrable.systemDomain(of: host)),
               !learned.contains(where: { $0.host == host }) else { return }
         var request = URLRequest(url: description, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpShouldHandleCookies = false
-        // Redirected only within the site: nothing is read from one not visited.
         let configuration = URLSessionConfiguration.ephemeral
         ProxyNetwork.stamp(configuration)
         let session = URLSession(configuration: configuration, delegate: SameSiteRedirects(host: host), delegateQueue: .main)
@@ -293,22 +386,20 @@ enum SiteSearch {
         }.resume()
     }
 
-    /// A learned site kept: named by its address, the only name it can't
-    /// choose for itself, so the row and the chip say where the words go.
-    /// (Its description's own name is left unread for that reason.)
     static func adopt(host: String, template: String) {
         guard Keyword.accepts(template), sameSite(template, host),
               !learned.contains(where: { $0.host == host }) else { return }
         var list = learned + [SearchSite(name: host, host: host, template: template)]
         if list.count > most { list.removeFirst(list.count - most) }
         loaded = list
+        cachedLearnedEntries = makeLearnedEntries(list)
         let snapshot = list
         Disk.write(file) { try? JSONEncoder().encode(snapshot) }
     }
 
-    /// Forgotten, all of them: with the history (Browser.clearHistory).
     static func forget() {
         loaded = []
+        cachedLearnedEntries = []
         try? FileManager.default.removeItem(at: file)
     }
 
@@ -317,7 +408,6 @@ enum SiteSearch {
         return first.hasPrefix("www.") ? String(first.dropFirst(4)) : first
     }
 
-    /// An address's host, without its www — a template's with its %s filled.
     private static func siteHost(_ address: String) -> String? {
         guard let url = URL(string: address.replacingOccurrences(of: "%s", with: "x")),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
@@ -325,13 +415,10 @@ enum SiteSearch {
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
-    /// `address` is on the same site as `host` — the same registrable
-    /// domain, as the public suffix list has it, so foo.github.io can't name
-    /// github.io — and so the words go where the page said they would.
     static func sameSite(_ address: String, _ host: String) -> Bool {
         guard let other = siteHost(address) else { return false }
         let mine = bare(host)
-        return other == mine || Vault.registrable(other) == Vault.registrable(mine)
+        return other == mine || Registrable.systemDomain(of: other) == Registrable.systemDomain(of: mine)
     }
 }
 

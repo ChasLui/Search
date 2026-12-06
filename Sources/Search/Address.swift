@@ -40,65 +40,218 @@ enum Address {
         return URL(fileURLWithPath: path)
     }
 
-    static func url(from typed: String) -> URL? {
-        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.contains(" ") else { return nil }
+    private static let lanSuffixes: [(exact: String, dot: String)] =
+        ["local", "lan", "home", "home.arpa", "localdomain", "internal"].map { ($0, "." + $0) }
 
-        // Written with a scheme, it is taken at its word.
-        if let split = text.range(of: "://") {
-            let scheme = text[..<split.lowerBound].lowercased()
+    private enum HostKind {
+        case invalid
+        case local
+        case remote
+    }
+
+    private static func hasASCIIPrefix(_ text: String, _ lower: StaticString) -> Bool {
+        let t = text.utf8
+        let pCount = lower.utf8CodeUnitCount
+        guard t.count >= pCount else { return false }
+        return lower.withUTF8Buffer { p in
+            var idx = t.startIndex
+            for i in 0..<pCount {
+                let b = t[idx]
+                let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                if lb != p[i] { return false }
+                idx = t.index(after: idx)
+            }
+            return true
+        }
+    }
+
+    private static func trimmed(_ typed: String) -> String {
+        let utf8 = typed.utf8
+        guard let first = utf8.first, let last = utf8.last else { return typed }
+        if first > 0x20 && first < 0x7F && last > 0x20 && last < 0x7F { return typed }
+        return typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func lowercasedHost(_ slice: Substring) -> String {
+        var needsLower = false
+        for b in slice.utf8 {
+            if b >= 0x80 { return slice.lowercased() }
+            if b >= 0x41 && b <= 0x5A { needsLower = true }
+        }
+        return needsLower ? slice.lowercased() : String(slice)
+    }
+
+    private static func findSchemeSeparator(_ text: String) -> String.UTF8View.Index? {
+        let utf8 = text.utf8
+        var idx = utf8.startIndex
+        while idx < utf8.endIndex {
+            if utf8[idx] == 0x3A {
+                let n1 = utf8.index(after: idx)
+                if n1 < utf8.endIndex, utf8[n1] == 0x2F {
+                    let n2 = utf8.index(after: n1)
+                    if n2 < utf8.endIndex, utf8[n2] == 0x2F {
+                        return idx
+                    }
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return nil
+    }
+
+    static func url(from typed: String) -> URL? {
+        let text = trimmed(typed)
+        guard !text.isEmpty, !text.utf8.contains(0x20) else { return nil }
+
+        if let sep = findSchemeSeparator(text) {
+            let scheme = lowercasedHost(text[..<sep])
             guard ours.contains(scheme) else { return nil }
             return URL(string: text)
         }
-        if text.lowercased().hasPrefix("about:") || text.lowercased().hasPrefix("data:") {
+        if hasASCIIPrefix(text, "about:") || hasASCIIPrefix(text, "data:") {
             return URL(string: text)
         }
 
-        // Everything else has to look like a host before it gets a scheme put
-        // in front of it. "hello world" is not a website, and neither is "todo".
-        let head = text.prefix { $0 != "/" && $0 != "?" && $0 != "#" }
-        guard !head.contains("@") else { return nil }   // an email address
-        // This Mac by its IPv6 address, [::1]:3000, is a place too.
+        let utf8 = text.utf8
+        var headEnd = utf8.startIndex
+        var firstColon: String.UTF8View.Index?
+        while headEnd < utf8.endIndex {
+            let b = utf8[headEnd]
+            if b == 0x2F || b == 0x3F || b == 0x23 { break }
+            if b == 0x40 { return nil }
+            if b == 0x3A, firstColon == nil { firstColon = headEnd }
+            headEnd = utf8.index(after: headEnd)
+        }
+        let head = text[..<headEnd]
         if head.hasPrefix("[::1]") { return URL(string: "http://" + text) }
-        let host = (head.split(separator: ":").first ?? head).lowercased()
-        guard looksLikeHost(host) else { return nil }
-
-        // A local server almost never has a certificate, so https there is a
-        // connection failure rather than a page. The same goes for a device
-        // on the network by its name, printer.local or homeassistant.local.
-        let local = host == "localhost"
-            || host.hasSuffix(".localhost")
-            || lanName(host)
-            || host == "127.0.0.1"
-            || host == "0.0.0.0"
-            || privateRange(host)
-        return URL(string: (local ? "http://" : "https://") + text)
+        let hostSlice = firstColon.map { text[..<$0] } ?? head
+        let host = lowercasedHost(hostSlice)
+        switch classifyHost(host) {
+        case .invalid: return nil
+        case .local: return URL(string: "http://" + text)
+        case .remote: return URL(string: "https://" + text)
+        }
     }
 
-    /// A name that only means something on a home or office network: Bonjour
-    /// (.local) and what routers hand out (.lan, .home, .home.arpa,
-    /// .localdomain, .internal). No certificate authority names these, so
-    /// https there is a failure, not a page.
     static func lanName(_ host: String) -> Bool {
-        ["local", "lan", "home", "home.arpa", "localdomain", "internal"].contains { host == $0 || host.hasSuffix("." + $0) }
+        lanSuffixes.contains { host == $0.exact || host.hasSuffix($0.dot) }
     }
 
-    /// The private ranges, where Docker and many offices put their machines.
-    /// Four numbers and nothing more, as Dialogs.isLoopback has it: 10.io is
-    /// a website, not 10.0.0.0/8.
-    private static func privateRange(_ host: String) -> Bool {
-        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
-        let octets = parts.compactMap { UInt8($0) }
-        guard parts.count == 4, octets.count == 4 else { return false }
-        return octets[0] == 10
-            || (octets[0] == 192 && octets[1] == 168)
-            || (octets[0] == 172 && (16...31).contains(octets[1]))
+    private static func classifyHost(_ host: String) -> HostKind {
+        if host == "localhost" { return .local }
+        let utf8 = host.utf8
+        guard !utf8.isEmpty else { return .invalid }
+
+        var labelCount = 0
+        var allIPv4 = true
+        var o0: UInt8 = 0, o1: UInt8 = 0, o2: UInt8 = 0, o3: UInt8 = 0
+        var allDomainLabels = true
+        var lastLabelStart = utf8.startIndex
+        var lastLabelHasNonASCII = false
+        var lastLabelASCIILetters = true
+        var lastLabelASCIICount = 0
+
+        var start = utf8.startIndex
+        while true {
+            var end = start
+            var labelHasNonASCII = false
+            var labelAllASCIIDigits = true
+            var labelAllASCIILetters = true
+            var labelAllASCIIHostChars = true
+            var ipv4Val = 0
+            var byteCount = 0
+            while end < utf8.endIndex, utf8[end] != 0x2E {
+                let b = utf8[end]
+                byteCount += 1
+                if b >= 0x80 {
+                    labelHasNonASCII = true
+                    labelAllASCIIDigits = false
+                    labelAllASCIILetters = false
+                    labelAllASCIIHostChars = false
+                } else {
+                    if b >= 0x30 && b <= 0x39 {
+                        labelAllASCIILetters = false
+                        if labelAllASCIIDigits {
+                            ipv4Val = ipv4Val * 10 + Int(b - 0x30)
+                            if ipv4Val > 255 { labelAllASCIIDigits = false }
+                        }
+                    } else if b >= 0x61 && b <= 0x7A {
+                        labelAllASCIIDigits = false
+                    } else if b == 0x2D {
+                        labelAllASCIIDigits = false
+                        labelAllASCIILetters = false
+                    } else {
+                        labelAllASCIIDigits = false
+                        labelAllASCIILetters = false
+                        labelAllASCIIHostChars = false
+                    }
+                }
+                end = utf8.index(after: end)
+            }
+
+            if byteCount == 0 {
+                allIPv4 = false
+                allDomainLabels = false
+            } else {
+                if allIPv4 {
+                    if labelAllASCIIDigits && labelCount < 4 {
+                        let v = UInt8(ipv4Val)
+                        switch labelCount {
+                        case 0: o0 = v
+                        case 1: o1 = v
+                        case 2: o2 = v
+                        default: o3 = v
+                        }
+                    } else {
+                        allIPv4 = false
+                    }
+                }
+                if allDomainLabels {
+                    let lastByte = utf8[utf8.index(before: end)]
+                    if utf8[start] == 0x2D || lastByte == 0x2D {
+                        allDomainLabels = false
+                    } else if labelHasNonASCII {
+                        let sub = host[start..<end]
+                        if !sub.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) {
+                            allDomainLabels = false
+                        }
+                    } else if !labelAllASCIIHostChars {
+                        allDomainLabels = false
+                    }
+                }
+            }
+
+            lastLabelStart = start
+            lastLabelHasNonASCII = labelHasNonASCII
+            lastLabelASCIILetters = labelAllASCIILetters
+            lastLabelASCIICount = byteCount
+            labelCount += 1
+
+            if end == utf8.endIndex { break }
+            start = utf8.index(after: end)
+        }
+
+        if labelCount == 4 && allIPv4 {
+            let local = host == "127.0.0.1"
+                || host == "0.0.0.0"
+                || o0 == 10
+                || (o0 == 192 && o1 == 168)
+                || (o0 == 172 && o1 >= 16 && o1 <= 31)
+            return local ? .local : .remote
+        }
+
+        guard labelCount >= 2, allDomainLabels else { return .invalid }
+        if lastLabelHasNonASCII {
+            let tld = host[lastLabelStart...]
+            guard tld.count >= 2, tld.allSatisfy(\.isLetter) else { return .invalid }
+        } else {
+            guard lastLabelASCIICount >= 2, lastLabelASCIILetters else { return .invalid }
+        }
+
+        let local = host.hasSuffix(".localhost") || lanName(host)
+        return local ? .local : .remote
     }
 
-    /// Dev servers say they are listening on 0.0.0.0 — every address this
-    /// Mac has — and print that as the address to open. WebKit refuses to go
-    /// there and shows nothing at all, where Chrome opens this Mac, so it is
-    /// opened as localhost, the same server.
     static func reachable(_ url: URL) -> URL? {
         guard url.host() == "0.0.0.0", ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -107,59 +260,100 @@ enum Address {
         return parts.url
     }
 
-    private static func looksLikeHost(_ host: String) -> Bool {
-        if host == "localhost" { return true }
-
-        // Four numbers is an address on the local network as often as not.
-        let numbers = host.split(separator: ".", omittingEmptySubsequences: false)
-        if numbers.count == 4, numbers.allSatisfy({ UInt8($0) != nil }) { return true }
-
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard labels.count >= 2 else { return false }
-        guard labels.allSatisfy({ label in
-            !label.isEmpty
-                && !label.hasPrefix("-")
-                && !label.hasSuffix("-")
-                && label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
-        }) else { return false }
-
-        // The last label carries the weight: a dotted thing ending in letters is
-        // a domain, a dotted thing ending in digits is a version number.
-        let tld = labels[labels.count - 1]
-        return tld.count >= 2 && tld.allSatisfy { $0.isLetter }
-    }
-
-    /// A page's address as the field shows it for editing: something that,
-    /// sent as it is, goes back to the same page. The scheme is left off only
-    /// when the field would put that very scheme back, and a bare "/" only
-    /// when nothing follows it — a port, a query, a fragment, plain http to
-    /// somewhere that isn't this Mac or the local network, all stay.
     static func editable(_ page: URL) -> String {
         let full = page.absoluteString
-        guard let scheme = page.scheme, full.lowercased().hasPrefix(scheme.lowercased() + "://") else { return full }
-        let short = String(full.dropFirst(scheme.count + 3))
-        var candidates = [short]
-        if page.path() == "/", page.query() == nil, page.fragment() == nil, short.hasSuffix("/") {
-            candidates.insert(String(short.dropLast()), at: 0)
+        guard let scheme = page.scheme else { return full }
+        let fullUTF8 = full.utf8
+        let schemeCount = scheme.utf8.count
+        guard fullUTF8.count >= schemeCount + 3 else { return full }
+        var idx = fullUTF8.startIndex
+        var schemeHadUpper = false
+        for sb in scheme.utf8 {
+            let fb = fullUTF8[idx]
+            if fb >= 0x41 && fb <= 0x5A { schemeHadUpper = true }
+            let lfb = (fb >= 0x41 && fb <= 0x5A) ? (fb | 0x20) : fb
+            let lsb = (sb >= 0x41 && sb <= 0x5A) ? (sb | 0x20) : sb
+            if lfb != lsb { return full }
+            idx = fullUTF8.index(after: idx)
         }
-        for candidate in candidates {
-            guard let back = url(from: candidate) else { continue }
-            if back.absoluteString == full || back.absoluteString + "/" == full { return candidate }
+        let c0 = idx
+        let c1 = fullUTF8.index(after: c0)
+        let c2 = fullUTF8.index(after: c1)
+        guard fullUTF8[c0] == 0x3A, fullUTF8[c1] == 0x2F, fullUTF8[c2] == 0x2F else { return full }
+        let shortStart = fullUTF8.index(after: c2)
+
+        if !schemeHadUpper && (scheme == "https" || scheme == "http") {
+            var cleanASCII = true
+            var hasSchemeSep = false
+            var firstSlash: String.UTF8View.Index?
+            var hasQueryOrHash = false
+            var headEnd = fullUTF8.endIndex
+            var headHasAt = false
+            var headFirstColon: String.UTF8View.Index?
+            var scan = shortStart
+            while scan < fullUTF8.endIndex {
+                let b = fullUTF8[scan]
+                if b <= 0x20 || b >= 0x7F { cleanASCII = false; break }
+                if headEnd == fullUTF8.endIndex {
+                    if b == 0x2F || b == 0x3F || b == 0x23 {
+                        headEnd = scan
+                    } else if b == 0x40 {
+                        headHasAt = true
+                    } else if b == 0x3A, headFirstColon == nil {
+                        headFirstColon = scan
+                    }
+                }
+                if b == 0x2F, firstSlash == nil { firstSlash = scan }
+                if b == 0x3F || b == 0x23 { hasQueryOrHash = true }
+                if b == 0x3A {
+                    let n1 = fullUTF8.index(after: scan)
+                    if n1 < fullUTF8.endIndex, fullUTF8[n1] == 0x2F {
+                        let n2 = fullUTF8.index(after: n1)
+                        if n2 < fullUTF8.endIndex, fullUTF8[n2] == 0x2F { hasSchemeSep = true }
+                    }
+                }
+                scan = fullUTF8.index(after: scan)
+            }
+            if cleanASCII && !hasSchemeSep && !headHasAt && shortStart < fullUTF8.endIndex && fullUTF8[shortStart] != 0x5B {
+                let shortSlice = full[shortStart...]
+                let shortString = String(shortSlice)
+                if !hasASCIIPrefix(shortString, "about:") && !hasASCIIPrefix(shortString, "data:") {
+                    let hostSlice = headFirstColon.map { full[shortStart..<$0] } ?? full[shortStart..<headEnd]
+                    let kind = classifyHost(lowercasedHost(hostSlice))
+                    let matchesScheme = (scheme == "https" && kind == .remote) || (scheme == "http" && kind == .local)
+                    if matchesScheme {
+                        let lastIdx = fullUTF8.index(before: fullUTF8.endIndex)
+                        if !hasQueryOrHash, firstSlash == lastIdx, fullUTF8[lastIdx] == 0x2F {
+                            return String(full[shortStart..<lastIdx])
+                        }
+                        return shortString
+                    }
+                    return full
+                }
+            }
+        }
+
+        let short = String(full[shortStart...])
+        if page.path() == "/", page.query() == nil, page.fragment() == nil, short.hasSuffix("/") {
+            let bare = String(short.dropLast())
+            if let back = url(from: bare), back.absoluteString == full || back.absoluteString + "/" == full {
+                return bare
+            }
+        }
+        if let back = url(from: short), back.absoluteString == full || back.absoluteString + "/" == full {
+            return short
         }
         return full
     }
 
-    /// The full address when the whole field shows its shortened form. A
-    /// partial selection, or text the person has changed, keeps native copy.
     static func copied(_ text: String, selection: NSRange, from page: URL?) -> String? {
         guard let page, text == editable(page), selection.location == 0,
               selection.length == (text as NSString).length else { return nil }
         return page.absoluteString
     }
 
-    /// An address as a row shows it: without a leading www.
     static func withoutWWW(_ address: String) -> String {
-        address.lowercased().hasPrefix("www.") ? String(address.dropFirst(4)) : address
+        hasASCIIPrefix(address, "www.") ? String(address.dropFirst(4)) : address
     }
 
     /// What the tab says before the page has told us its title: the address,

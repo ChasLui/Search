@@ -202,7 +202,8 @@ struct BookmarksBar: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(Palette.muted)
                 } else {
-                    Mark(icon: Favicons.shared.cached(for: node.address), letter: String((node.host ?? "•").prefix(1)).uppercased(), size: 13)
+                    let url = node.address
+                    Mark(icon: Favicons.shared.cached(for: url), letter: String((url?.host()?.lowercased() ?? "•").prefix(1)).uppercased(), size: 13)
                 }
                 if !bare {
                     Text(node.title)
@@ -296,7 +297,7 @@ struct BookmarkActions: View {
 
     @ViewBuilder
     func moveMenu(_ node: Bookmark) -> some View {
-        let targets = Bookmarks.folders(bookmarks.roots).filter { !Bookmarks.holds($0.node.id, node) }
+        let targets = Bookmarks.moveTargets(for: node, from: Bookmarks.folders(bookmarks.roots))
         let inFolder = BookmarkActions.inFolder(node, bookmarks.roots)
         if !targets.isEmpty || inFolder {
             Menu {
@@ -527,10 +528,9 @@ struct SideBookmarks: View {
                     .font(.system(size: compact ? 12 : 11))
                     .foregroundStyle(Palette.muted)
             } else {
-                // Letters or icons, as the tabs show them; a tile its icon,
-                // as on the bar.
-                Mark(icon: tile || prefs.glyph == .icons ? Favicons.shared.cached(for: node.address) : nil,
-                     letter: String((node.host ?? "•").prefix(1)).uppercased(), size: compact ? 16 : 15)
+                let addr = node.address
+                Mark(icon: tile || prefs.glyph == .icons ? Favicons.shared.cached(for: addr) : nil,
+                     letter: String((addr?.host()?.lowercased() ?? "•").prefix(1)).uppercased(), size: compact ? 16 : 15)
             }
         }
     }

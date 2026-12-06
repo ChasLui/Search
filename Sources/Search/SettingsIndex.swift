@@ -129,23 +129,42 @@ enum SettingsIndex {
         .init(id: "extensions", page: .extensions, title: "Installed", icon: "puzzlepiece.extension"),
     ]
 
-    static func group(_ id: String) -> SettingsGroup? { groups.first { $0.id == id } }
-    static func groups(of page: SettingsPanel.Page) -> [SettingsGroup] { groups.filter { $0.page == page } }
-    static func items(in group: String) -> [SettingsItem] {
-        items.filter { $0.group == group && !$0.findOnly && !$0.advanced && $0.within == nil }
-    }
-    /// The rows under a page's Advanced, in the order of its groups.
-    static func advanced(of page: SettingsPanel.Page) -> [SettingsItem] {
-        groups(of: page).flatMap { group in
-            items.filter { $0.group == group.id && $0.advanced && !$0.findOnly && $0.within == nil }
+    private static let groupByID: [String: SettingsGroup] = Dictionary(groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    private static let groupsByPage: [SettingsPanel.Page: [SettingsGroup]] = Dictionary(grouping: groups, by: \.page)
+    private static let itemByID: [String: SettingsItem] = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    private static let itemsByGroup: [String: [SettingsItem]] = Dictionary(
+        grouping: items.filter { !$0.findOnly && !$0.advanced && $0.within == nil },
+        by: \.group
+    )
+    private static let linesByRow: [String: [SettingsItem]] = {
+        var map: [String: [SettingsItem]] = [:]
+        for item in items {
+            if let within = item.within { map[within, default: []].append(item) }
         }
-    }
-    /// The lines of a row that holds several.
-    static func lines(of row: String) -> [SettingsItem] { items.filter { $0.within == row } }
-    /// The find field's results with no line drawn twice. A line whose row
-    /// was found too is left out, since the row shows it underneath. The
-    /// exception is a line that doesn't apply right now: its row hides it,
-    /// so it stays in the results on its own, dimmed.
+        return map
+    }()
+    private static let advancedByPage: [SettingsPanel.Page: [SettingsItem]] = {
+        var byGroup: [String: [SettingsItem]] = [:]
+        for item in items where item.advanced && !item.findOnly && item.within == nil {
+            byGroup[item.group, default: []].append(item)
+        }
+        var byPage: [SettingsPanel.Page: [SettingsItem]] = [:]
+        for (page, pageGroups) in groupsByPage {
+            var list: [SettingsItem] = []
+            for group in pageGroups {
+                if let rows = byGroup[group.id] { list.append(contentsOf: rows) }
+            }
+            byPage[page] = list
+        }
+        return byPage
+    }()
+    private static let drawnItems: [SettingsItem] = items.filter { !$0.findOnly && $0.within == nil }
+
+    static func group(_ id: String) -> SettingsGroup? { groupByID[id] }
+    static func groups(of page: SettingsPanel.Page) -> [SettingsGroup] { groupsByPage[page] ?? [] }
+    static func items(in group: String) -> [SettingsItem] { itemsByGroup[group] ?? [] }
+    static func advanced(of page: SettingsPanel.Page) -> [SettingsItem] { advancedByPage[page] ?? [] }
+    static func lines(of row: String) -> [SettingsItem] { linesByRow[row] ?? [] }
     @MainActor static func drawnOnce(_ found: [SettingsItem], _ prefs: Preferences) -> [SettingsItem] {
         let ids = Set(found.map(\.id))
         return found.filter { line in
@@ -153,9 +172,7 @@ enum SettingsIndex {
             return !applies(line, prefs)
         }
     }
-    /// Every row a page draws, Advanced included: what the cut in half
-    /// of 27 Nov 2026 counted.
-    static var drawn: [SettingsItem] { items.filter { !$0.findOnly && $0.within == nil } }
+    static var drawn: [SettingsItem] { drawnItems }
 
     // MARK: - rows
 
@@ -1114,72 +1131,313 @@ enum SettingsIndex {
         }
     }
 
-    static func item(_ id: String) -> SettingsItem? { items.first { $0.id == id } }
+    static func item(_ id: String) -> SettingsItem? { itemByID[id] }
 
-    // MARK: - finding
+    private struct BitSet320 {
+        static let capacity = 320
+        var w0: UInt64 = 0, w1: UInt64 = 0, w2: UInt64 = 0, w3: UInt64 = 0, w4: UInt64 = 0
 
-    /// The rows whose words match what was typed, in the order of the
-    /// sections. Every word typed has to be found somewhere in the row; a
-    /// single ASCII letter, at the start of one of its words (a lone "d" was in
-    /// 175 of the rows, every one of them drawn at the first key).
-    @MainActor private static var soughtLanguage: InterfaceLanguage?
-    @MainActor private static var soughtCache: [(item: SettingsItem, hay: [UInt8], starts: Set<Character>)] = []
+        @inline(__always)
+        var isEmpty: Bool { (w0 | w1 | w2 | w3 | w4) == 0 }
 
-    @MainActor static func find(_ typed: String) -> [SettingsItem] {
-        let words = typed.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !words.isEmpty else { return [] }
-        let rows = currentSought()
-        let bytes = words.map { Array($0.utf8) }
-        return rows
-            .filter { row in
-                zip(words, bytes).allSatisfy { word, bytes in
-                    word.count == 1 && word.first!.isASCII ? row.starts.contains(word.first!) : Self.holds(row.hay, bytes)
+        @inline(__always)
+        mutating func set(_ bit: Int) {
+            let mask = UInt64(1) &<< (bit & 63)
+            switch bit >> 6 {
+            case 0: w0 |= mask
+            case 1: w1 |= mask
+            case 2: w2 |= mask
+            case 3: w3 |= mask
+            default: w4 |= mask
+            }
+        }
+
+        @inline(__always)
+        mutating func formIntersection(_ other: BitSet320) {
+            w0 &= other.w0
+            w1 &= other.w1
+            w2 &= other.w2
+            w3 &= other.w3
+            w4 &= other.w4
+        }
+
+        @inline(__always)
+        func forEachBit(_ body: (Int) -> Void) {
+            @inline(__always)
+            func scan(_ word: UInt64, base: Int) {
+                var w = word
+                while w != 0 {
+                    body(base + w.trailingZeroBitCount)
+                    w &= w &- 1
                 }
             }
-            .map(\.item)
-    }
-
-    /// Whether the row's words hold the typed ones, byte for byte: both are
-    /// lowercased the same way, and String's own search, Unicode-aware,
-    /// cost a millisecond a key over the index.
-    private static func holds(_ hay: [UInt8], _ word: [UInt8]) -> Bool {
-        hay.withUnsafeBytes { hay in
-            word.withUnsafeBytes { word in
-                memmem(hay.baseAddress, hay.count, word.baseAddress, word.count) != nil
-            }
+            if w0 != 0 { scan(w0, base: 0) }
+            if w1 != 0 { scan(w1, base: 64) }
+            if w2 != 0 { scan(w2, base: 128) }
+            if w3 != 0 { scan(w3, base: 192) }
+            if w4 != 0 { scan(w4, base: 256) }
         }
     }
 
-    /// Each row's English and localized words, lowercased, and the letters its
-    /// words start with, rebuilt on demand when the effective interface language
-    /// changes and kept in the order of the sections (idea 1333).
-    @MainActor private static func currentSought() -> [(item: SettingsItem, hay: [UInt8], starts: Set<Character>)] {
-        let language = Language.shared.effective
-        if soughtLanguage == language, !soughtCache.isEmpty { return soughtCache }
-        let order = SettingsPanel.Page.allCases
-        let groupIndex = Dictionary(groups.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let pageOf = Dictionary(groups.map { ($0.id, $0.page) }, uniquingKeysWith: { first, _ in first })
-        let localizedAdvanced = Language.shared.text("settings.advanced", fallback: "Advanced")
-        soughtCache = items
-            .map { item -> (item: SettingsItem, hay: String, starts: Set<Character>, rank: (Int, Int)) in
-                let page = pageOf[item.group] ?? .general
-                let group = SettingsIndex.group(item.group)
-                // A row under Advanced is found by that word too, in English or the active language.
-                let english = [item.title, item.detail, item.more ?? "", group?.title ?? "", page.title,
-                               item.advanced ? "advanced" : ""]
-                let localized = [item.localizedTitle, item.localizedDetail, item.localizedMore ?? "",
-                                 group?.localizedTitle ?? "", page.localizedTitle,
-                                 item.advanced ? localizedAdvanced : ""]
-                let hay = (english + localized + item.words + item.keys).joined(separator: " ").lowercased()
-                let starts = Set(hay.split { !$0.isLetter && !$0.isNumber }.compactMap(\.first))
-                return (item, hay, starts, (order.firstIndex(of: page) ?? 0, groupIndex[item.group] ?? 0))
+    private struct SoughtRow {
+        let item: SettingsItem
+        let offset: Int
+        let length: Int
+        let asciiLo: UInt64
+        let asciiHi: UInt64
+    }
+
+    private struct SoughtIndex {
+        let language: InterfaceLanguage
+        let slab: [UInt8]
+        let rows: [SoughtRow]
+        let useBitSet: Bool
+        let allRows: BitSet320
+        let singleASCII: [[SettingsItem]]
+        let asciiStartBits: [BitSet320]
+        let bigrams: [UInt16: BitSet320]
+        let trigrams: [UInt32: BitSet320]
+    }
+
+    @MainActor private static var soughtIndex: SoughtIndex?
+
+    @MainActor static func find(_ typed: String) -> [SettingsItem] {
+        let index = currentSought()
+        var singleASCIIByte: UInt8?
+        do {
+            let utf8 = typed.utf8
+            var found: UInt8 = 0
+            var count = 0
+            var ok = true
+            for b in utf8 {
+                if b >= 0x80 { ok = false; break }
+                if b == 0x20 || (b >= 0x09 && b <= 0x0D) { continue }
+                count += 1
+                if count > 1 { ok = false; break }
+                found = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
             }
-            // Stable: rows of one group keep the order they are written in.
-            .enumerated()
-            .sorted { ($0.element.rank.0, $0.element.rank.1, $0.offset) < ($1.element.rank.0, $1.element.rank.1, $1.offset) }
-            .map { ($0.element.item, Array($0.element.hay.utf8), $0.element.starts) }
-        soughtLanguage = language
-        return soughtCache
+            if ok {
+                if count == 0 { return [] }
+                singleASCIIByte = found
+            }
+        }
+        if let b = singleASCIIByte {
+            return index.singleASCII[Int(b)]
+        }
+
+        let words = typed.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return [] }
+        if words.count == 1, words[0].count == 1, let ch = words[0].first, ch.isASCII, let b = ch.asciiValue {
+            return index.singleASCII[Int(b)]
+        }
+
+        var asciiChecks: [UInt8] = []
+        var byteChecks: [[UInt8]] = []
+        for word in words {
+            if word.count == 1, let ch = word.first, ch.isASCII, let b = ch.asciiValue {
+                asciiChecks.append(b)
+            } else {
+                byteChecks.append(Array(word.utf8))
+            }
+        }
+
+        if index.useBitSet {
+            var candidates = index.allRows
+            for b in asciiChecks {
+                candidates.formIntersection(index.asciiStartBits[Int(b)])
+                if candidates.isEmpty { return [] }
+            }
+            for bytes in byteChecks {
+                let len = bytes.count
+                if len >= 3 {
+                    var i = 0
+                    let last = len - 3
+                    while true {
+                        let tri = (UInt32(bytes[i]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i + 2])
+                        guard let bits = index.trigrams[tri] else { return [] }
+                        candidates.formIntersection(bits)
+                        if candidates.isEmpty { return [] }
+                        if i == last { break }
+                        i = min(last, i + 2)
+                    }
+                } else if len == 2 {
+                    let bi = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
+                    guard let bits = index.bigrams[bi] else { return [] }
+                    candidates.formIntersection(bits)
+                    if candidates.isEmpty { return [] }
+                }
+            }
+            var out: [SettingsItem] = []
+            index.slab.withUnsafeBytes { slabBuf in
+                guard let base = slabBuf.baseAddress else { return }
+                candidates.forEachBit { rowIdx in
+                    let row = index.rows[rowIdx]
+                    let ptr = base + row.offset
+                    for bytes in byteChecks {
+                        let ok = bytes.withUnsafeBytes { w in
+                            memmem(ptr, row.length, w.baseAddress, w.count) != nil
+                        }
+                        if !ok { return }
+                    }
+                    out.append(row.item)
+                }
+            }
+            return out
+        }
+
+        var out: [SettingsItem] = []
+        index.slab.withUnsafeBytes { slabBuf in
+            guard let base = slabBuf.baseAddress else { return }
+            for row in index.rows {
+                var matched = true
+                for b in asciiChecks {
+                    let has = b < 64 ? ((row.asciiLo & (UInt64(1) &<< b)) != 0) : ((row.asciiHi & (UInt64(1) &<< (b &- 64))) != 0)
+                    if !has { matched = false; break }
+                }
+                if !matched { continue }
+                let ptr = base + row.offset
+                for bytes in byteChecks {
+                    let ok = bytes.withUnsafeBytes { w in
+                        memmem(ptr, row.length, w.baseAddress, w.count) != nil
+                    }
+                    if !ok { matched = false; break }
+                }
+                if matched { out.append(row.item) }
+            }
+        }
+        return out
+    }
+
+    @MainActor private static func currentSought() -> SoughtIndex {
+        let language = Language.shared.effective
+        if let cached = soughtIndex, cached.language == language { return cached }
+        let order = SettingsPanel.Page.allCases
+        let pageRank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        let groupIndex = Dictionary(groups.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let localizedAdvanced = Language.shared.text("settings.advanced", fallback: "Advanced")
+
+        let ordered = items.enumerated()
+            .sorted { a, b in
+                let ga = groupByID[a.element.group]
+                let gb = groupByID[b.element.group]
+                let ra = (pageRank[ga?.page ?? .general] ?? 0, groupIndex[a.element.group] ?? 0, a.offset)
+                let rb = (pageRank[gb?.page ?? .general] ?? 0, groupIndex[b.element.group] ?? 0, b.offset)
+                return ra < rb
+            }
+            .map(\.element)
+
+        let useBitSet = ordered.count <= BitSet320.capacity
+        var slab: [UInt8] = []
+        slab.reserveCapacity(ordered.count * 512)
+        var rows: [SoughtRow] = []
+        rows.reserveCapacity(ordered.count)
+        var allRows = BitSet320()
+        var singleASCII = [[SettingsItem]](repeating: [], count: 128)
+        var asciiStartBits = [BitSet320](repeating: BitSet320(), count: 128)
+        var bigrams: [UInt16: BitSet320] = [:]
+        var trigrams: [UInt32: BitSet320] = [:]
+        if useBitSet {
+            bigrams.reserveCapacity(2048)
+            trigrams.reserveCapacity(8192)
+        }
+
+        for (rowIdx, item) in ordered.enumerated() {
+            let group = groupByID[item.group]
+            let page = group?.page ?? .general
+            let engTitle = item.title
+            let engDetail = item.detail
+            let engMore = item.more ?? ""
+            let engGroup = group?.title ?? ""
+            let engPage = page.title
+            let engAdv = item.advanced ? "advanced" : ""
+
+            var parts: [String] = []
+            parts.reserveCapacity(16)
+            parts.append(engTitle)
+            if !engDetail.isEmpty { parts.append(engDetail) }
+            if !engMore.isEmpty { parts.append(engMore) }
+            if !engGroup.isEmpty { parts.append(engGroup) }
+            if !engPage.isEmpty { parts.append(engPage) }
+            if !engAdv.isEmpty { parts.append(engAdv) }
+
+            let locTitle = item.localizedTitle
+            if !locTitle.isEmpty && locTitle != engTitle { parts.append(locTitle) }
+            let locDetail = item.localizedDetail
+            if !locDetail.isEmpty && locDetail != engDetail { parts.append(locDetail) }
+            if let locMore = item.localizedMore, !locMore.isEmpty && locMore != engMore { parts.append(locMore) }
+            if let locGroup = group?.localizedTitle, !locGroup.isEmpty && locGroup != engGroup { parts.append(locGroup) }
+            let locPage = page.localizedTitle
+            if !locPage.isEmpty && locPage != engPage { parts.append(locPage) }
+            if item.advanced && !localizedAdvanced.isEmpty && localizedAdvanced.lowercased() != engAdv { parts.append(localizedAdvanced) }
+
+            parts.append(contentsOf: item.words)
+            parts.append(contentsOf: item.keys)
+
+            let hay = parts.joined(separator: " ").lowercased()
+
+            var asciiLo: UInt64 = 0
+            var asciiHi: UInt64 = 0
+            var prevWord = false
+            for ch in hay {
+                let isWord = ch.isLetter || ch.isNumber
+                if isWord && !prevWord, ch.isASCII, let b = ch.asciiValue {
+                    if b < 64 { asciiLo |= UInt64(1) &<< b } else { asciiHi |= UInt64(1) &<< (b &- 64) }
+                }
+                prevWord = isWord
+            }
+
+            let offset = slab.count
+            slab.append(contentsOf: hay.utf8)
+            let length = slab.count - offset
+            rows.append(SoughtRow(item: item, offset: offset, length: length, asciiLo: asciiLo, asciiHi: asciiHi))
+
+            var m = asciiLo
+            while m != 0 {
+                let b = m.trailingZeroBitCount
+                singleASCII[b].append(item)
+                if useBitSet { asciiStartBits[b].set(rowIdx) }
+                m &= m &- 1
+            }
+            m = asciiHi
+            while m != 0 {
+                let b = 64 + m.trailingZeroBitCount
+                singleASCII[b].append(item)
+                if useBitSet { asciiStartBits[b].set(rowIdx) }
+                m &= m &- 1
+            }
+
+            if useBitSet {
+                allRows.set(rowIdx)
+                if length >= 2 {
+                    let end2 = offset + length - 1
+                    for i in offset..<end2 {
+                        let bi = (UInt16(slab[i]) << 8) | UInt16(slab[i + 1])
+                        bigrams[bi, default: BitSet320()].set(rowIdx)
+                    }
+                }
+                if length >= 3 {
+                    let end3 = offset + length - 2
+                    for i in offset..<end3 {
+                        let tri = (UInt32(slab[i]) << 16) | (UInt32(slab[i + 1]) << 8) | UInt32(slab[i + 2])
+                        trigrams[tri, default: BitSet320()].set(rowIdx)
+                    }
+                }
+            }
+        }
+
+        let built = SoughtIndex(
+            language: language,
+            slab: slab,
+            rows: rows,
+            useBitSet: useBitSet,
+            allRows: allRows,
+            singleASCII: singleASCII,
+            asciiStartBits: asciiStartBits,
+            bigrams: bigrams,
+            trigrams: trigrams
+        )
+        soughtIndex = built
+        return built
     }
 
     /// Whether a dependent row means anything as things are set now. Its

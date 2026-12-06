@@ -41,8 +41,6 @@ enum BookmarksFile {
         (try? parse(text, control: ImportFile.Control())) ?? []
     }
 
-    /// Parses matching tags as they are found, so cancellation remains
-    /// responsive even for very large exported bookmark files.
     static func parse(
         _ text: String,
         control: ImportFile.Control,
@@ -50,85 +48,215 @@ enum BookmarksFile {
         dropped: Dropped? = nil
     ) throws -> [Bookmark] {
         try control.checkCancellation()
-        // One pass over the tags that matter. A folder's heading is kept
-        // until its list opens; a list that closes hands its pages to the
-        // folder that holds it.
-        let ns = text as NSString
 
         var stack: [(title: String?, nodes: [Bookmark])] = []
         var root: [Bookmark] = []
         var heading: String?
-        // The bookmarks bar, as Chrome and Firefox mark it: its pages go to
-        // the top, as bringing Chrome's in directly puts them.
         var bar = false
 
         func append(_ node: Bookmark) {
             if stack.isEmpty { root.append(node) } else { stack[stack.count - 1].nodes.append(node) }
         }
 
-        var parsedThrough = 0
-        var failure: Error?
-        tagExpression.enumerateMatches(in: text, options: [.reportProgress], range: NSRange(location: 0, length: ns.length)) { match, flags, stop in
-            do {
-                try control.checkCancellation()
-            } catch {
-                failure = error
-                stop.pointee = true
-                return
-            }
-            guard let match else {
-                if flags.contains(.progress) { progress("Parsing bookmarks", parsedThrough, ns.length) }
-                return
-            }
-            parsedThrough = max(parsedThrough, NSMaxRange(match.range))
-            if match.range(at: 1).location != NSNotFound {
-                let tag = ns.substring(with: match.range(at: 1)).uppercased()
-                let attributes = ns.substring(with: match.range(at: 2))
-                let title = clean(ns.substring(with: match.range(at: 3)))
-                if tag == "H3" {
-                    heading = title
-                    bar = attribute(toolbarExpression, in: attributes)?.lowercased() == "true"
-                } else if let href = attribute(hrefExpression, in: attributes) {
-                    if let url = webAddress(href) {
-                        append(.site(title.isEmpty ? (url.host() ?? href) : title, url))
-                    } else {
-                        dropped?.count += 1
+        var copy = text
+        try copy.withUTF8 { bytes in
+            let count = bytes.count
+            guard let base = bytes.baseAddress, count > 0 else { return }
+
+            var pos = 0
+            var parsedThrough = 0
+            var tagsSinceCheck = 0
+
+            while pos < count {
+                guard let ltPtr = memchr(base + pos, 0x3C, count - pos) else { break }
+                let lt = UnsafeRawPointer(base).distance(to: ltPtr)
+                let after = lt + 1
+                guard after < count else { break }
+
+                let b1 = bytes[after]
+                var handled = false
+
+                if (b1 | 0x20) == 0x61, after + 1 < count, !isWordByte(bytes[after + 1]) {
+                    if let gtPtr = memchr(base + after + 1, 0x3E, count - (after + 1)) {
+                        let openClose = UnsafeRawPointer(base).distance(to: gtPtr)
+                        if let closeRange = findClosingTag(bytes, from: openClose + 1, tag0: 0x61, tag1: nil) {
+                            let attrs = UnsafeBufferPointer(rebasing: bytes[(after + 1)..<openClose])
+                            let body = UnsafeBufferPointer(rebasing: bytes[(openClose + 1)..<closeRange.start])
+                            let title = clean(body)
+                            if let href = extractAttribute(hrefName, in: attrs) {
+                                if let url = webAddress(href) {
+                                    append(.site(title.isEmpty ? (url.host() ?? href) : title, url))
+                                } else {
+                                    dropped?.count += 1
+                                }
+                            }
+                            pos = closeRange.end
+                            parsedThrough = pos
+                            handled = true
+                        }
+                    }
+                } else if (b1 | 0x20) == 0x68, after + 2 < count, bytes[after + 1] == 0x33, !isWordByte(bytes[after + 2]) {
+                    if let gtPtr = memchr(base + after + 2, 0x3E, count - (after + 2)) {
+                        let openClose = UnsafeRawPointer(base).distance(to: gtPtr)
+                        if let closeRange = findClosingTag(bytes, from: openClose + 1, tag0: 0x68, tag1: 0x33) {
+                            let attrs = UnsafeBufferPointer(rebasing: bytes[(after + 2)..<openClose])
+                            let body = UnsafeBufferPointer(rebasing: bytes[(openClose + 1)..<closeRange.start])
+                            heading = clean(body)
+                            bar = extractAttribute(toolbarName, in: attrs)?.lowercased() == "true"
+                            pos = closeRange.end
+                            parsedThrough = pos
+                            handled = true
+                        }
+                    }
+                } else {
+                    let closing = b1 == 0x2F
+                    let dlStart = closing ? after + 1 : after
+                    if dlStart + 1 < count,
+                       (bytes[dlStart] | 0x20) == 0x64,
+                       (bytes[dlStart + 1] | 0x20) == 0x6C,
+                       (dlStart + 2 == count || !isWordByte(bytes[dlStart + 2])),
+                       let gtPtr = memchr(base + dlStart + 2, 0x3E, count - (dlStart + 2)) {
+                        let closeGT = UnsafeRawPointer(base).distance(to: gtPtr)
+                        if !closing {
+                            if stack.count >= 64 {
+                                stack.append((nil, []))
+                            } else if heading == nil, stack.isEmpty, root.isEmpty {
+                                stack.append((nil, []))
+                            } else if bar, stack.count <= 1 {
+                                stack.append((nil, []))
+                            } else {
+                                stack.append((heading ?? "Folder", []))
+                            }
+                            heading = nil
+                            bar = false
+                        } else if let list = stack.popLast() {
+                            if let title = list.title { append(.folder(title, list.nodes)) }
+                            else if stack.isEmpty { root += list.nodes }
+                            else { stack[stack.count - 1].nodes += list.nodes }
+                        }
+                        pos = closeGT + 1
+                        parsedThrough = pos
+                        handled = true
                     }
                 }
-            } else if ns.substring(with: match.range(at: 4)).isEmpty {
-                // <DL>: the list of the folder just named — or, the first
-                // time, of the file itself. Past a depth no one files at,
-                // a list's pages join the folder that holds it, so a file
-                // nested without end can't be too deep to keep.
-                if stack.count >= 64 {
-                    stack.append((nil, []))
-                } else if heading == nil, stack.isEmpty, root.isEmpty {
-                    stack.append((nil, []))
-                } else if bar, stack.count <= 1 {
-                    stack.append((nil, []))
+
+                if handled {
+                    tagsSinceCheck += 1
+                    if tagsSinceCheck >= 64 {
+                        tagsSinceCheck = 0
+                        progress("Parsing bookmarks", parsedThrough, count)
+                        try control.checkCancellation()
+                    }
                 } else {
-                    stack.append((heading ?? "Folder", []))
+                    pos = after
                 }
-                heading = nil
-                bar = false
-            } else if let list = stack.popLast() {
-                // </DL>
-                if let title = list.title { append(.folder(title, list.nodes)) } else if stack.isEmpty { root += list.nodes } else { stack[stack.count - 1].nodes += list.nodes }
             }
-            progress("Parsing bookmarks", parsedThrough, ns.length)
+
+            try control.checkCancellation()
+            progress("Parsing bookmarks", count, count)
         }
-        if let failure { throw failure }
-        try control.checkCancellation()
-        progress("Parsing bookmarks", ns.length, ns.length)
-        // A file cut short: what was open still counts.
+
         while let list = stack.popLast() {
             try control.checkCancellation()
-            if let title = list.title { append(.folder(title, list.nodes)) } else if stack.isEmpty { root += list.nodes } else { stack[stack.count - 1].nodes += list.nodes }
+            if let title = list.title { append(.folder(title, list.nodes)) }
+            else if stack.isEmpty { root += list.nodes }
+            else { stack[stack.count - 1].nodes += list.nodes }
         }
         return root
     }
 
-    /// The scheme is case-insensitive. Keep the path and query as exported.
+    private static let hrefName: [UInt8] = Array("href".utf8)
+    private static let toolbarName: [UInt8] = Array("personal_toolbar_folder".utf8)
+
+    @inline(__always)
+    private static func isWordByte(_ b: UInt8) -> Bool {
+        (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39) || b == 0x5F || b >= 0x80
+    }
+
+    @inline(__always)
+    private static func isSpace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C || b == 0x0B
+    }
+
+    private static func findClosingTag(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        from start: Int,
+        tag0: UInt8,
+        tag1: UInt8?
+    ) -> (start: Int, end: Int)? {
+        guard let base = bytes.baseAddress else { return nil }
+        let count = bytes.count
+        var pos = start
+        while pos < count {
+            guard let ltPtr = memchr(base + pos, 0x3C, count - pos) else { return nil }
+            let lt = UnsafeRawPointer(base).distance(to: ltPtr)
+            if lt + 2 < count, bytes[lt + 1] == 0x2F, (bytes[lt + 2] | 0x20) == tag0 {
+                var i = lt + 3
+                if let tag1 {
+                    guard i < count, bytes[i] == tag1 else { pos = lt + 1; continue }
+                    i += 1
+                }
+                while i < count, isSpace(bytes[i]) { i += 1 }
+                if i < count, bytes[i] == 0x3E {
+                    return (lt, i + 1)
+                }
+            }
+            pos = lt + 1
+        }
+        return nil
+    }
+
+    private static func extractAttribute(_ target: [UInt8], in attrs: UnsafeBufferPointer<UInt8>) -> String? {
+        guard let base = attrs.baseAddress else { return nil }
+        let count = attrs.count
+        let targetCount = target.count
+        var i = 0
+        while i < count {
+            while i < count, isSpace(attrs[i]) { i += 1 }
+            let nameStart = i
+            while i < count, !isSpace(attrs[i]), attrs[i] != 0x3D { i += 1 }
+            let nameLen = i - nameStart
+            while i < count, isSpace(attrs[i]) { i += 1 }
+            guard i < count else { break }
+            guard attrs[i] == 0x3D else { continue }
+            i += 1
+            while i < count, isSpace(attrs[i]) { i += 1 }
+            guard i < count else { break }
+
+            let valStart: Int
+            let valEnd: Int
+            let quote = attrs[i]
+            if quote == 0x22 || quote == 0x27 {
+                i += 1
+                valStart = i
+                if let endPtr = memchr(base + i, Int32(quote), count - i) {
+                    valEnd = UnsafeRawPointer(base).distance(to: endPtr)
+                    i = valEnd + 1
+                } else {
+                    valEnd = count
+                    i = count
+                }
+            } else {
+                valStart = i
+                while i < count, !isSpace(attrs[i]), attrs[i] != 0x3E { i += 1 }
+                valEnd = i
+            }
+
+            if nameLen == targetCount {
+                var match = true
+                for k in 0..<targetCount {
+                    let b = attrs[nameStart + k]
+                    let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                    if lb != target[k] { match = false; break }
+                }
+                if match {
+                    return decodeBytes(UnsafeBufferPointer(rebasing: attrs[valStart..<valEnd]))
+                }
+            }
+        }
+        return nil
+    }
+
     private static func webAddress(_ text: String) -> URL? {
         guard let url = URL(string: text), let scheme = url.scheme else { return nil }
         let lower = scheme.lowercased()
@@ -139,47 +267,127 @@ enum BookmarksFile {
         return parts.url
     }
 
-    private static let tagExpression = try! NSRegularExpression(
-        pattern: #"<(H3|A)\b([^>]*)>(.*?)</\1\s*>|<(/?)DL\b[^>]*>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
-    private static let hrefExpression = attributeExpression("HREF")
-    private static let toolbarExpression = attributeExpression("PERSONAL_TOOLBAR_FOLDER")
-    private static let numberedEntityExpression = try! NSRegularExpression(pattern: #"&#(x?)([0-9a-fA-F]+);"#)
-
-    private static func attributeExpression(_ name: String) -> NSRegularExpression {
-        try! NSRegularExpression(pattern: name + #"\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))"#, options: .caseInsensitive)
-    }
-
-    private static func attribute(_ expression: NSRegularExpression, in text: String) -> String? {
-        let ns = text as NSString
-        guard let match = expression.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        for group in 2...4 where match.range(at: group).location != NSNotFound {
-            return decode(ns.substring(with: match.range(at: group)))
+    private static func clean(_ bytes: UnsafeBufferPointer<UInt8>) -> String {
+        guard let base = bytes.baseAddress, !bytes.isEmpty else { return "" }
+        let decoded: String
+        if memchr(base, 0x3C, bytes.count) == nil {
+            decoded = decodeBytes(bytes)
+        } else {
+            var stripped: [UInt8] = []
+            stripped.reserveCapacity(bytes.count)
+            var i = 0
+            while i < bytes.count {
+                if let ltPtr = memchr(base + i, 0x3C, bytes.count - i) {
+                    let lt = UnsafeRawPointer(base).distance(to: ltPtr)
+                    if lt > i { stripped.append(contentsOf: bytes[i..<lt]) }
+                    if let gtPtr = memchr(base + lt + 1, 0x3E, bytes.count - (lt + 1)) {
+                        i = UnsafeRawPointer(base).distance(to: gtPtr) + 1
+                    } else {
+                        stripped.append(contentsOf: bytes[lt..<bytes.count])
+                        break
+                    }
+                } else {
+                    stripped.append(contentsOf: bytes[i..<bytes.count])
+                    break
+                }
+            }
+            decoded = stripped.withUnsafeBufferPointer { decodeBytes($0) }
         }
-        return nil
+        return decoded.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// A title without any markup left in it, its entities decoded.
-    private static func clean(_ text: String) -> String {
-        let bare = text.replacingOccurrences(of: #"<[^>]*>"#, with: "", options: .regularExpression)
-        return decode(bare).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func decode(_ text: String) -> String {
-        guard text.contains("&") else { return text }
-        var out = text
-        for (entity, character) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&nbsp;", " ")] {
-            out = out.replacingOccurrences(of: entity, with: character, options: .caseInsensitive)
+    private static func decodeBytes(_ bytes: UnsafeBufferPointer<UInt8>) -> String {
+        guard let base = bytes.baseAddress, !bytes.isEmpty else { return "" }
+        guard memchr(base, 0x26, bytes.count) != nil else {
+            return String(decoding: bytes, as: UTF8.self)
         }
-        // Numbered ones, then the ampersand itself last, so "&amp;lt;" stays "&lt;".
-        let ns = out as NSString
-        for match in numberedEntityExpression.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
-            let hex = ns.substring(with: match.range(at: 1)) == "x"
-            let digits = ns.substring(with: match.range(at: 2))
-            if let code = UInt32(digits, radix: hex ? 16 : 10), let scalar = Unicode.Scalar(code) {
-                out = (out as NSString).replacingCharacters(in: match.range, with: String(Character(scalar)))
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        let count = bytes.count
+        var i = 0
+        while i < count {
+            guard let ampPtr = memchr(base + i, 0x26, count - i) else {
+                out.append(contentsOf: bytes[i..<count])
+                break
+            }
+            let amp = UnsafeRawPointer(base).distance(to: ampPtr)
+            if amp > i { out.append(contentsOf: bytes[i..<amp]) }
+            let searchLimit = min(count, amp + 14)
+            var semi = -1
+            var j = amp + 1
+            while j < searchLimit {
+                let b = bytes[j]
+                if b == 0x3B { semi = j; break }
+                if b == 0x26 || isSpace(b) { break }
+                j += 1
+            }
+            if semi > amp + 1, let consumed = decodeEntity(bytes, start: amp + 1, end: semi, into: &out) {
+                i = consumed
+            } else {
+                out.append(0x26)
+                i = amp + 1
             }
         }
-        return out.replacingOccurrences(of: "&amp;", with: "&", options: .caseInsensitive)
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func decodeEntity(_ bytes: UnsafeBufferPointer<UInt8>, start: Int, end: Int, into out: inout [UInt8]) -> Int? {
+        let len = end - start
+        if bytes[start] == 0x23 {
+            guard len >= 2 else { return nil }
+            let hex = bytes[start + 1] == 0x78
+            let dStart = hex ? start + 2 : start + 1
+            guard dStart < end else { return nil }
+            var value: UInt32 = 0
+            for idx in dStart..<end {
+                let b = bytes[idx]
+                let digit: UInt32
+                if b >= 0x30 && b <= 0x39 {
+                    digit = UInt32(b - 0x30)
+                } else if hex && b >= 0x61 && b <= 0x66 {
+                    digit = UInt32(b - 0x61 + 10)
+                } else if hex && b >= 0x41 && b <= 0x46 {
+                    digit = UInt32(b - 0x41 + 10)
+                } else {
+                    return nil
+                }
+                let (mul, o1) = value.multipliedReportingOverflow(by: hex ? 16 : 10)
+                let (sum, o2) = mul.addingReportingOverflow(digit)
+                if o1 || o2 { return nil }
+                value = sum
+            }
+            guard let scalar = Unicode.Scalar(value) else { return nil }
+            for u in scalar.utf8 { out.append(u) }
+            return end + 1
+        }
+
+        @inline(__always)
+        func eq(_ literal: StaticString) -> Bool {
+            guard len == literal.utf8CodeUnitCount else { return false }
+            return literal.withUTF8Buffer { p in
+                for k in 0..<len {
+                    let b = bytes[start + k]
+                    let lb = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                    if lb != p[k] { return false }
+                }
+                return true
+            }
+        }
+
+        switch len {
+        case 2:
+            if eq("lt") { out.append(0x3C); return end + 1 }
+            if eq("gt") { out.append(0x3E); return end + 1 }
+        case 3:
+            if eq("amp") { out.append(0x26); return end + 1 }
+        case 4:
+            if eq("quot") { out.append(0x22); return end + 1 }
+            if eq("apos") { out.append(0x27); return end + 1 }
+            if eq("nbsp") { out.append(0x20); return end + 1 }
+        default:
+            break
+        }
+        return nil
     }
 
     // MARK: - writing one
