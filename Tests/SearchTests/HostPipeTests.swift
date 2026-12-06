@@ -793,11 +793,11 @@ extension HostPipeTests {
     func testAChildThatLeftTheGroupKeepsTheConnectionAndGoesWithThePort() async throws {
         let childFile = folder.appendingPathComponent("child.pid")
         pids.append(childFile)
-        let (script, pidFile) = try host(escaping(childFile))
+        let (script, pidFile) = try fastHost(mode: "escape", childFile: childFile, fallback: escaping(childFile))
         let exits = Counter()
         let pipe = pipe(script, exits: exits)
         try pipe.start()
-        XCTAssertTrue(settle { self.alive(childFile) && !self.alive(pidFile) }, "the host handed over and exited")
+        XCTAssertTrue(settle(10) { self.alive(childFile) && !self.alive(pidFile) }, "the host handed over and exited")
         let child = try XCTUnwrap(pid(childFile))
         XCTAssertNotEqual(getpgid(child), pid(pidFile), "the child is meant to have left the host's group")
         // The same program, started after the host, holding nothing of the

@@ -83,7 +83,10 @@ final class PasteAndGoTests: XCTestCase {
             window.contentView = nil
             window.close()
         }
-        try await Task.sleep(for: .milliseconds(400))
+        let deadline = ProcessInfo.processInfo.systemUptime + 3.0
+        while !(window.firstResponder is NSTextView), ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
         let delegate: AnyObject? = editor.delegate
         let field = try XCTUnwrap(delegate as? AddressField.Field)

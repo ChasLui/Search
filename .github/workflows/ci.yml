@@ -86,7 +86,7 @@ jobs:
           echo "name=$artifact" >> "$GITHUB_OUTPUT"
 
       # actions/upload-artifact v7.0.2
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d2290b10a24752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ steps.dmg.outputs.name }}
           path: build/${{ steps.dmg.outputs.name }}.dmg

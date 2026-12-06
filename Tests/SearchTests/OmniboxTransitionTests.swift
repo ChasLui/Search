@@ -100,7 +100,11 @@ final class OmniboxTransitionTests: XCTestCase {
             window.close()
         }
 
-        func fieldFrame() throws -> CGRect {
+        func fieldFrame() async throws -> CGRect {
+            let deadline = ProcessInfo.processInfo.systemUptime + 3.0
+            while addressField(in: content) == nil, ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
             let field = try XCTUnwrap(addressField(in: content))
             return field.convert(field.bounds, to: content)
         }
@@ -109,13 +113,13 @@ final class OmniboxTransitionTests: XCTestCase {
             prefs.sidePosition = side
             prefs.fieldOnWindow = false
             try await Task.sleep(for: .milliseconds(450))
-            let pageField = try fieldFrame()
+            let pageField = try await fieldFrame()
             let offset = (side == .left ? prefs.columnWidth : -prefs.columnWidth) / 2
             XCTAssertEqual(pageField.midX, content.bounds.midX + offset, accuracy: 2)
 
             prefs.fieldOnWindow = true
             try await Task.sleep(for: .milliseconds(450))
-            let windowField = try fieldFrame()
+            let windowField = try await fieldFrame()
             XCTAssertEqual(windowField.midX, content.bounds.midX, accuracy: 2)
             XCTAssertEqual(windowField.midY, pageField.midY, accuracy: 2)
         }
@@ -137,7 +141,7 @@ final class OmniboxTransitionTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(450))
         XCTAssertTrue(browser.active?.isBlank == true && browser.activeSplit != nil)
         let left = page.web.convert(page.web.bounds, to: content)
-        let right = try fieldFrame()
+        let right = try await fieldFrame()
         XCTAssertGreaterThan(right.midX, content.bounds.midX + 30)
         XCTAssertEqual(right.midX, (left.maxX + content.bounds.maxX - prefs.columnWidth) / 2, accuracy: 8)
     }
