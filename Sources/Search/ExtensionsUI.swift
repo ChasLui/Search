@@ -195,11 +195,11 @@ struct ExtensionsPage: View {
 
         var body: some View {
             let context = extensions.contexts[item.id]
-            let sites = context.map(Extensions.asksForSites) == true
+            let sites = context.map(extensions.asksForSites(for:)) == true
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
                     Group {
-                        if let icon = context?.webExtension.icon(for: CGSize(width: 32, height: 32)) {
+                        if let icon = context.flatMap(extensions.icon32(for:)) {
                             Image(nsImage: icon).resizable().interpolation(.high)
                         } else {
                             Image(systemName: "puzzlepiece.extension").foregroundStyle(Palette.muted)
@@ -227,7 +227,7 @@ struct ExtensionsPage: View {
                                 .textSelection(.enabled)
                         }
                         // Running, but without what it is for (#1208).
-                        if let limit = context.flatMap({ Extensions.localizedCantDo($0.webExtension.manifest) }) {
+                        if let limit = context.flatMap(extensions.localizedCantDo(for:)) {
                             Text(limit)
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(Palette.unsafe)
@@ -324,7 +324,7 @@ struct ExtensionsPage: View {
                 parts.append(Language.shared.text("extension.shows_in_new_tabs", fallback: "shows in new tabs"))
             }
             if context?.hasAccessToPrivateData == true { parts.append(Language.shared.text("extension.allowed_private", fallback: "allowed in private tabs")) }
-            if let errors = context.map(Extensions.errors(of:)), !errors.isEmpty { parts.append(Language.shared.count("count.warnings", errors.count)) }
+            if let count = context.map(extensions.errorCount(for:)), count > 0 { parts.append(Language.shared.count("count.warnings", count)) }
             return parts.joined(separator: " · ")
         }
     }

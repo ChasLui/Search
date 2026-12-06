@@ -71,13 +71,41 @@ final class Extensions: NSObject, ObservableObject {
     /// When `controller` was made: WebKit counts its first five seconds as
     /// the browser starting (see `installReason`).
     private let controllerMade: Date
-    @Published private(set) var installed: [Installed] = []
+    @Published private(set) var installed: [Installed] = [] {
+        didSet { invalidateButtonCache() }
+    }
     /// The loaded ones, by id.
     @Published private(set) var contexts: [String: WKWebExtensionContext] = [:] {
-        didSet { ExtensionExternal.contextsChanged() }
+        didSet {
+            ExtensionExternal.contextsChanged()
+            refreshContextCapabilities()
+            invalidateButtonCache()
+        }
     }
+    private(set) var hasWebAccessibleResources = false
+    private(set) var hasContextMenus = false
+
+    func refreshContextCapabilities() {
+        var webAccessible = false
+        var menus = false
+        for context in contexts.values {
+            if !webAccessible,
+               !(context.webExtension.manifest["web_accessible_resources"] as? [Any] ?? []).isEmpty {
+                webAccessible = true
+            }
+            if !menus, context.hasPermission(.contextMenus) {
+                menus = true
+            }
+            if webAccessible && menus { break }
+        }
+        hasWebAccessibleResources = webAccessible
+        hasContextMenus = menus
+    }
+
     /// Bumped when any extension's button changes — icon, badge, enabled.
-    @Published private(set) var actionsChanged = 0
+    @Published private(set) var actionsChanged = 0 {
+        didSet { invalidateButtonCache() }
+    }
     /// Store ids being fetched and installed right now.
     @Published private(set) var busy: Set<String> = []
     /// Errors an extension's pages and worker ran into, newest last, a few
@@ -103,6 +131,77 @@ final class Extensions: NSObject, ObservableObject {
     /// something: the window in front's (see Windows.swift).
     var browser: Browser? { Browsers.front ?? Browsers.primary }
     private var adapters: [Tab.ID: ExtensionTab] = [:]
+    private var tabHomes: [Tab.ID: Browser] = [:]
+    private var pendingExternalCache: [String: (mtime: Date?, patterns: [String])] = [:]
+    private struct ButtonCacheKey: Equatable {
+        let generation: Int
+        let browser: ObjectIdentifier?
+        let active: Tab.ID?
+        let peek: Tab.ID?
+    }
+    private var cachedButtonsKey: ButtonCacheKey?
+    private var cachedButtons: [Button]?
+    private var cachedPinnedKey: ButtonCacheKey?
+    private var cachedPinnedButtons: [Button]?
+    private var actionsDirty = false
+    private var cachedAsksForSites: [ObjectIdentifier: Bool] = [:]
+    private var cachedIcons32: [ObjectIdentifier: NSImage?] = [:]
+    private var cachedHasCantDo: [ObjectIdentifier: Bool] = [:]
+    private var cachedErrorCounts: [ObjectIdentifier: Int] = [:]
+
+    private func invalidateButtonCache() {
+        cachedButtonsKey = nil
+        cachedButtons = nil
+        cachedPinnedKey = nil
+        cachedPinnedButtons = nil
+    }
+
+    private func currentButtonCacheKey() -> ButtonCacheKey {
+        let current = browser
+        return ButtonCacheKey(
+            generation: actionsChanged,
+            browser: current.map(ObjectIdentifier.init),
+            active: current?.activeID,
+            peek: current.flatMap { shownPeek(of: $0) }?.id
+        )
+    }
+
+    func asksForSites(for context: WKWebExtensionContext) -> Bool {
+        let key = ObjectIdentifier(context.webExtension)
+        if let hit = cachedAsksForSites[key] { return hit }
+        let value = Extensions.asksForSites(context)
+        cachedAsksForSites[key] = value
+        return value
+    }
+
+    func icon32(for context: WKWebExtensionContext) -> NSImage? {
+        let key = ObjectIdentifier(context.webExtension)
+        if let hit = cachedIcons32[key] { return hit }
+        let value = context.webExtension.icon(for: CGSize(width: 32, height: 32))
+        cachedIcons32[key] = value
+        return value
+    }
+
+    func localizedCantDo(for context: WKWebExtensionContext) -> String? {
+        let key = ObjectIdentifier(context.webExtension)
+        let hasLimit: Bool
+        if let hit = cachedHasCantDo[key] {
+            hasLimit = hit
+        } else {
+            hasLimit = Extensions.cantDo(context.webExtension.manifest) != nil
+            cachedHasCantDo[key] = hasLimit
+        }
+        guard hasLimit else { return nil }
+        return Extensions.localizedCantDo(context.webExtension.manifest)
+    }
+
+    func errorCount(for context: WKWebExtensionContext) -> Int {
+        let key = ObjectIdentifier(context)
+        if let hit = cachedErrorCounts[key] { return hit }
+        let count = Extensions.errors(of: context).count
+        cachedErrorCounts[key] = count
+        return count
+    }
     /// Each window's row as WebKit last heard it, by browser.
     private var orders: [ObjectIdentifier: [Tab.ID]] = [:]
     private var watching: [Tab.ID: [AnyCancellable]] = [:]
@@ -289,12 +388,20 @@ final class Extensions: NSObject, ObservableObject {
         guard starting, let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else { return [] }
         var listings: [String: [String]] = [:]
+        let fm = FileManager.default
         for item in installed where item.enabled && contexts[item.id] == nil {
             let manifest = Self.folder(for: item.id).appendingPathComponent("manifest.json")
+            let mtime = (try? fm.attributesOfItem(atPath: manifest.path)[.modificationDate]) as? Date
+            if let cached = pendingExternalCache[item.id], cached.mtime == mtime {
+                if !cached.patterns.isEmpty { listings[item.id] = cached.patterns }
+                continue
+            }
             guard let data = try? Data(contentsOf: manifest),
                   let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             else { continue }
-            listings[item.id] = ExtensionExternal.patterns(in: object)
+            let patterns = ExtensionExternal.patterns(in: object)
+            pendingExternalCache[item.id] = (mtime, patterns)
+            if !patterns.isEmpty { listings[item.id] = patterns }
         }
         return ExtensionExternal.pendingIDs(for: url, in: listings)
     }
@@ -332,6 +439,7 @@ final class Extensions: NSObject, ObservableObject {
 
     private func markStarted() {
         started = true
+        pendingExternalCache.removeAll()
         releaseLoaded()
         let waiting = onStarted
         onStarted = []
@@ -470,15 +578,6 @@ final class Extensions: NSObject, ObservableObject {
         Browsers.primary.map { visibleTabs(of: $0, for: context) } ?? []
     }
 
-    /// Each extension's view of a row, from what WebKit has told it: a move's
-    /// old index counts only the tabs that extension knew of.
-    private func visibleOrders(_ order: [Tab.ID]) -> [String: [Tab.ID]] {
-        contexts.mapValues { context in
-            let open = context.openTabs
-            return order.filter { id in adapters[id].map { open.contains($0) } ?? false }
-        }
-    }
-
     /// The tab at `index` of the window an extension sees with this frame —
     /// `left, top, width, height` from windows.getAll(), whose order is
     /// WebKit's (the window in front first), not Browsers.all's. WebKit
@@ -517,6 +616,9 @@ final class Extensions: NSObject, ObservableObject {
                 batch?.homes = homes
             }
             return batch?.homes?[tab.id]
+        }
+        if let home = tabHomes[tab.id], following[ObjectIdentifier(home)] != nil {
+            return home
         }
         return Browsers.all.first { $0.tabs.contains { $0.id == tab.id } }
     }
@@ -569,6 +671,7 @@ final class Extensions: NSObject, ObservableObject {
     func attach(_ browser: Browser) {
         let key = ObjectIdentifier(browser)
         guard following[key] == nil else { return }
+        for tab in browser.tabs where seen(tab) { tabHomes[tab.id] = browser }
         controller.didOpenWindow(window(of: browser))
         following[key] = [
             browser.$tabs
@@ -598,15 +701,20 @@ final class Extensions: NSObject, ObservableObject {
         let key = ObjectIdentifier(browser)
         anchors.removeValue(forKey: key)
         guard following.removeValue(forKey: key) != nil else { return }
-        for id in orders.removeValue(forKey: key) ?? [] {
-            if let adapter = adapters[id] {
-                for context in contexts.values where context.openTabs.contains(adapter) {
-                    context.didCloseTab(adapter, windowIsClosing: true)
+        let removed = orders.removeValue(forKey: key) ?? []
+        if !removed.isEmpty {
+            let openBefore = contexts.values.map { ($0, $0.openTabs) }
+            for id in removed {
+                if tabHomes[id] === browser { tabHomes[id] = nil }
+                if let adapter = adapters[id] {
+                    for (context, open) in openBefore where open.contains(adapter) {
+                        context.didCloseTab(adapter, windowIsClosing: true)
+                    }
                 }
+                adapters[id] = nil
+                watching[id] = nil
+                leftSite(id, to: nil)
             }
-            adapters[id] = nil
-            watching[id] = nil
-            leftSite(id, to: nil)
         }
         if let window = windows.removeValue(forKey: key) { controller.didCloseWindow(window) }
         ExtensionWatch.groups.changed()
@@ -624,25 +732,31 @@ final class Extensions: NSObject, ObservableObject {
         defer { if outer { batch = nil } }
         let key = ObjectIdentifier(browser)
         let order = orders[key] ?? []
-        let oldOrders = visibleOrders(order)
         let now = tabs.filter(seen)
         let ids = now.map(\.id)
         let kept = Set(ids)
         let gone = order.filter { !kept.contains($0) }
-        // Each extension's open tabs, asked of WebKit once: it builds the
-        // set afresh on every ask, and asked per tab gone, a thousand tabs
-        // leaving with a space cost a thousand sets each.
         let openBefore = contexts.values.map { ($0, $0.openTabs) }
+        var oldOrders: [String: [Tab.ID]] = [:]
+        oldOrders.reserveCapacity(openBefore.count)
+        for (context, open) in openBefore {
+            oldOrders[context.uniqueIdentifier] = order.filter { id in adapters[id].map { open.contains($0) } ?? false }
+        }
+        var otherTabHome: [Tab.ID: Browser] = [:]
+        if !gone.isEmpty && Browsers.all.count > 1 {
+            for other in Browsers.all where other !== browser {
+                for tab in other.tabs where otherTabHome[tab.id] == nil {
+                    otherTabHome[tab.id] = other
+                }
+            }
+        }
         for id in gone {
-            // Moved to another window rather than closed: that window says
-            // so when it takes it (see below).
-            if Browsers.all.contains(where: { $0 !== browser && $0.tabs.contains { $0.id == id } }) {
+            if let dest = otherTabHome[id] {
+                tabHomes[id] = dest
                 inTransit[id] = (key, oldOrders)
                 continue
             }
-            // Lifted into a small window (Little.swift): still a page, just
-            // not in the row. Told of as one with no window, the way a peek
-            // is, once the row has let it go.
+            if tabHomes[id] === browser { tabHomes[id] = nil }
             if let little = LittleWindow.holding(id) {
                 if let adapter = adapters[id] {
                     for (context, open) in openBefore where open.contains(adapter) {
@@ -663,29 +777,50 @@ final class Extensions: NSObject, ObservableObject {
             watching[id] = nil
             leftSite(id, to: nil)
         }
+        for tab in now { tabHomes[tab.id] = browser }
         let before = Set(order)
+        var otherOrderOwner: [Tab.ID: ObjectIdentifier]?
+        var otherOrdersVisible: [ObjectIdentifier: [String: [Tab.ID]]] = [:]
+        var movedFromOrders: [ObjectIdentifier: Set<Tab.ID>] = [:]
         for tab in now where !before.contains(tab.id) {
-            // Kept from a peek or a small window: extensions hear of it as a
-            // new tab in this window, as of any link opened into the row. The
-            // windowless one they had goes without a word, as an offscreen
-            // document does (the shim drops a window -1 onRemoved).
             if aside.remove(tab.id) != nil, let was = adapters.removeValue(forKey: tab.id) {
-                for context in contexts.values where context.openTabs.contains(was) {
+                for (context, open) in openBefore where open.contains(was) {
                     context.didCloseTab(was, windowIsClosing: false)
                 }
                 watching[tab.id] = nil
             }
-            let from = inTransit.removeValue(forKey: tab.id)
-                ?? orders.first(where: { $0.key != key && $0.value.contains(tab.id) })
-                    .map { ($0.key, visibleOrders($0.value)) }
+            var from = inTransit.removeValue(forKey: tab.id)
+            if from == nil, orders.count > 1 {
+                if otherOrderOwner == nil {
+                    var map: [Tab.ID: ObjectIdentifier] = [:]
+                    for (otherKey, otherIds) in orders where otherKey != key {
+                        for otherID in otherIds where map[otherID] == nil { map[otherID] = otherKey }
+                    }
+                    otherOrderOwner = map
+                }
+                if let otherKey = otherOrderOwner?[tab.id], let otherList = orders[otherKey] {
+                    let visible: [String: [Tab.ID]]
+                    if let cached = otherOrdersVisible[otherKey] {
+                        visible = cached
+                    } else {
+                        var computed: [String: [Tab.ID]] = [:]
+                        computed.reserveCapacity(openBefore.count)
+                        for (context, open) in openBefore {
+                            computed[context.uniqueIdentifier] = otherList.filter { id in adapters[id].map { open.contains($0) } ?? false }
+                        }
+                        otherOrdersVisible[otherKey] = computed
+                        visible = computed
+                    }
+                    from = (otherKey, visible)
+                }
+            }
             if let from, let other = windows[from.0] {
-                // From another window: a move between windows, as WebKit has it.
                 for context in contexts.values where seen(tab, for: context) {
                     if let index = from.1[context.uniqueIdentifier]?.firstIndex(of: tab.id) {
                         context.didMoveTab(adapter(for: tab), from: index, in: other)
                     }
                 }
-                orders[from.0]?.removeAll { $0 == tab.id }
+                movedFromOrders[from.0, default: []].insert(tab.id)
                 continue
             }
             for context in contexts.values where seen(tab, for: context) {
@@ -693,22 +828,36 @@ final class Extensions: NSObject, ObservableObject {
             }
             watch(tab)
         }
-        // Moves: anything whose position changed among the ones that stayed,
-        // in each extension's own count.
+        for (otherKey, movedIDs) in movedFromOrders {
+            orders[otherKey]?.removeAll { movedIDs.contains($0) }
+        }
         let present = Set(ids)
         for context in contexts.values {
             let oldOrder = oldOrders[context.uniqueIdentifier] ?? []
             let stayed = oldOrder.filter(present.contains)
             let current = visibleTabs(of: browser, for: context).map(\.id)
-            let kept = Set(stayed)
-            for (id, now) in zip(stayed, current.filter(kept.contains)) where id != now {
-                if let adapter = adapters[id], let oldIndex = oldOrder.firstIndex(of: id), current.firstIndex(of: id) != oldIndex {
-                    context.didMoveTab(adapter, from: oldIndex, in: window(of: browser))
+            let keptStayed = Set(stayed)
+            let currentStayed = current.filter(keptStayed.contains)
+            var hasMove = false
+            for (id, nowID) in zip(stayed, currentStayed) where id != nowID {
+                hasMove = true
+                break
+            }
+            guard hasMove else { continue }
+            var oldIndexByID: [Tab.ID: Int] = [:]
+            oldIndexByID.reserveCapacity(oldOrder.count)
+            for (idx, id) in oldOrder.enumerated() where oldIndexByID[id] == nil { oldIndexByID[id] = idx }
+            var currentIndexByID: [Tab.ID: Int] = [:]
+            currentIndexByID.reserveCapacity(current.count)
+            for (idx, id) in current.enumerated() where currentIndexByID[id] == nil { currentIndexByID[id] = idx }
+            let win = window(of: browser)
+            for (id, nowID) in zip(stayed, currentStayed) where id != nowID {
+                if let adapter = adapters[id], let oldIndex = oldIndexByID[id], currentIndexByID[id] != oldIndex {
+                    context.didMoveTab(adapter, from: oldIndex, in: win)
                 }
             }
         }
         orders[key] = ids
-        // A tab opened or closed can make a group or end one.
         ExtensionWatch.groups.changed()
     }
 
@@ -721,6 +870,7 @@ final class Extensions: NSObject, ObservableObject {
     /// first worked there. chrome.tabs.query still lists only the row.
     func openedAside(_ tab: Tab) {
         guard seen(tab), aside.insert(tab.id).inserted else { return }
+        tabHomes[tab.id] = nil
         let adapter = adapter(for: tab)
         adapter.aside = true
         for context in contexts.values where seen(tab, for: context) {
@@ -733,6 +883,7 @@ final class Extensions: NSObject, ObservableObject {
     /// which follow() takes care of.
     func closedAside(_ tab: Tab) {
         guard aside.remove(tab.id) != nil else { return }
+        tabHomes[tab.id] = nil
         if let adapter = adapters[tab.id] {
             for context in contexts.values where context.openTabs.contains(adapter) {
                 context.didCloseTab(adapter, windowIsClosing: false)
@@ -746,9 +897,11 @@ final class Extensions: NSObject, ObservableObject {
     /// An extension loaded while a peek was open learns of it as it does of
     /// the row, which WebKit reads from the windows.
     private func openAside(in context: WKWebExtensionContext) {
+        guard !aside.isEmpty else { return }
+        let open = context.openTabs
         for id in aside {
             guard let adapter = adapters[id], let tab = adapter.tab, seen(tab, for: context),
-                  !context.openTabs.contains(adapter) else { continue }
+                  !open.contains(adapter) else { continue }
             context.didOpenTab(adapter)
         }
     }
@@ -1009,6 +1162,11 @@ final class Extensions: NSObject, ObservableObject {
         loadedAt[id] = nil
         // Its ports read as gone only once WebKit has had a turn.
         DispatchQueue.main.async { ExtensionNative.stopOrphans() }
+        let extKey = ObjectIdentifier(context.webExtension)
+        cachedAsksForSites.removeValue(forKey: extKey)
+        cachedIcons32.removeValue(forKey: extKey)
+        cachedHasCantDo.removeValue(forKey: extKey)
+        cachedErrorCounts.removeValue(forKey: ObjectIdentifier(context))
         contexts[id] = nil
         actionsChanged += 1
         // Disable/remove must release resources even when WebKit refuses the
@@ -1413,12 +1571,22 @@ final class Extensions: NSObject, ObservableObject {
     private func watch(_ context: WKWebExtensionContext) {
         let id = context.uniqueIdentifier
         grantWatchers[id]?.forEach { NotificationCenter.default.removeObserver($0) }
-        grantWatchers[id] = ExtensionOptionalGrants.observe(context)
+        var watchers = ExtensionOptionalGrants.observe(context)
+        let center = NotificationCenter.default
+        for name in [WKWebExtensionContext.permissionsWereGrantedNotification,
+                     WKWebExtensionContext.grantedPermissionsWereRemovedNotification] {
+            watchers.append(center.addObserver(forName: name, object: context, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshContextCapabilities() }
+            })
+        }
+        grantWatchers[id] = watchers
         if let old = errorWatchers[id] { NotificationCenter.default.removeObserver(old) }
         errorWatchers[id] = NotificationCenter.default.addObserver(forName: WKWebExtensionContext.errorsDidUpdateNotification, object: context, queue: .main) { [weak self, weak context] _ in
             MainActor.assumeIsolated {
                 guard let self, let context, self.contexts[id] === context else { return }
-                let failed = Extensions.errors(of: context).contains {
+                let errs = Extensions.errors(of: context)
+                self.cachedErrorCounts[ObjectIdentifier(context)] = errs.count
+                let failed = errs.contains {
                     $0.domain == WKWebExtensionContext.errorDomain && $0.code == WKWebExtensionContext.Error.backgroundContentFailedToLoad.rawValue
                 }
                 guard failed else { return }
@@ -1454,8 +1622,25 @@ final class Extensions: NSObject, ObservableObject {
     }
 
     var pinnedButtons: [Button] {
-        let pressable = Dictionary(buttons.filter(\.pinned).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return pinnedIDs.compactMap { pressable[$0] }
+        let key = currentButtonCacheKey()
+        if cachedPinnedKey == key, let cached = cachedPinnedButtons { return cached }
+        let itemsByID = Dictionary(installed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let built: [Button] = pinnedIDs.compactMap { id in
+            guard let item = itemsByID[id], let context = contexts[id],
+                  let action = context.action(for: activeAdapter(for: context)) else { return nil }
+            return Button(
+                id: item.id,
+                name: item.name,
+                label: action.label.isEmpty ? item.name : action.label,
+                icon: action.icon(for: CGSize(width: 16, height: 16)),
+                badge: action.badgeText,
+                enabled: action.isEnabled,
+                pinned: true
+            )
+        }
+        cachedPinnedKey = key
+        cachedPinnedButtons = built
+        return built
     }
 
     func movePinned(_ id: String, to index: Int) {
@@ -1498,6 +1683,7 @@ final class Extensions: NSObject, ObservableObject {
         let permissions = Extensions.grants(found, in: staged)
         try ExtensionFiles.replace(staged, at: finalFolder)
         unload(id)
+        pendingExternalCache[id] = nil
         errors[id] = nil
         workersChanged()
         let item = Installed(
@@ -1534,6 +1720,7 @@ final class Extensions: NSObject, ObservableObject {
 
     func remove(_ id: String) {
         unload(id)
+        pendingExternalCache[id] = nil
         ExtensionCapture.forget(id)
         errors[id] = nil
         Extensions.setSettings([:], for: id)
@@ -1961,13 +2148,119 @@ final class Extensions: NSObject, ObservableObject {
     /// out, so nothing is reached that wasn't; schemes are kept as written.
     nonisolated static func fewest(_ patterns: [WKWebExtension.MatchPattern]) -> [WKWebExtension.MatchPattern] {
         var seen = Set<String>()
+        seen.reserveCapacity(patterns.count)
         let unique = patterns.filter { seen.insert($0.string).inserted }
-        return unique.filter { pattern in
-            !unique.contains { other in
-                other.string != pattern.string && covers(other, pattern)
-                    && (!covers(pattern, other) || other.string < pattern.string)
+        guard unique.count > 1 else { return unique }
+
+        struct Entry {
+            let pattern: WKWebExtension.MatchPattern
+            let string: String
+            let scheme: String
+            let host: String
+            let isWildcard: Bool
+            let baseHost: String
+            let path: String
+            let pathPrefix: Substring
+            let isAllPaths: Bool
+        }
+        struct Bucket {
+            var starHost: [Int] = []
+            var wildByBase: [String: [Int]] = [:]
+            var exactByHost: [String: [Int]] = [:]
+        }
+
+        var entries: [Entry?] = []
+        entries.reserveCapacity(unique.count)
+        var buckets: [String: Bucket] = [:]
+
+        for (index, pattern) in unique.enumerated() {
+            guard !pattern.matchesAllURLs,
+                  let scheme = pattern.scheme?.lowercased(),
+                  let host = pattern.host?.lowercased(),
+                  let path = pattern.path else {
+                entries.append(nil)
+                continue
+            }
+            let isWildcard = host.hasPrefix("*.")
+            let baseHost = isWildcard ? String(host.dropFirst(2)) : host
+            let prefix = path.firstIndex(of: "*").map { path[..<$0] } ?? Substring(path)
+            let entry = Entry(
+                pattern: pattern, string: pattern.string, scheme: scheme, host: host,
+                isWildcard: isWildcard, baseHost: baseHost, path: path, pathPrefix: prefix,
+                isAllPaths: path == "/*"
+            )
+            entries.append(entry)
+            if host == "*" {
+                if entry.isAllPaths { buckets[scheme, default: Bucket()].starHost.insert(index, at: 0) }
+                else { buckets[scheme, default: Bucket()].starHost.append(index) }
+            } else if isWildcard {
+                if entry.isAllPaths { buckets[scheme, default: Bucket()].wildByBase[baseHost, default: []].insert(index, at: 0) }
+                else { buckets[scheme, default: Bucket()].wildByBase[baseHost, default: []].append(index) }
+            } else {
+                if entry.isAllPaths { buckets[scheme, default: Bucket()].exactByHost[host, default: []].insert(index, at: 0) }
+                else { buckets[scheme, default: Bucket()].exactByHost[host, default: []].append(index) }
             }
         }
+
+        func hostCovers(_ outer: Entry, _ inner: Entry) -> Bool {
+            if outer.host == "*" { return true }
+            if outer.isWildcard {
+                return inner.host != "*" && (inner.baseHost == outer.baseHost || inner.baseHost.hasSuffix("." + outer.baseHost))
+            }
+            return inner.host == outer.host
+        }
+
+        func subsumed(_ item: Entry, by cand: Entry) -> Bool {
+            guard cand.string != item.string, item.path.hasPrefix(cand.pathPrefix) else { return false }
+            guard cand.isAllPaths || cand.pattern.matches(item.pattern) else { return false }
+            let reverseCovers = hostCovers(item, cand) && cand.path.hasPrefix(item.pathPrefix)
+                && (item.isAllPaths || item.pattern.matches(cand.pattern))
+            return !reverseCovers || cand.string < item.string
+        }
+
+        var result: [WKWebExtension.MatchPattern] = []
+        result.reserveCapacity(unique.count)
+        for (index, pattern) in unique.enumerated() {
+            guard let item = entries[index], let bucket = buckets[item.scheme] else {
+                result.append(pattern)
+                continue
+            }
+            var covered = false
+            for candIndex in bucket.starHost where candIndex != index {
+                if let cand = entries[candIndex], subsumed(item, by: cand) {
+                    covered = true
+                    break
+                }
+            }
+            if !covered && item.host != "*" {
+                var cur = Substring(item.baseHost)
+                while !cur.isEmpty {
+                    if let list = bucket.wildByBase[String(cur)] {
+                        for candIndex in list where candIndex != index {
+                            if let cand = entries[candIndex], subsumed(item, by: cand) {
+                                covered = true
+                                break
+                            }
+                        }
+                        if covered { break }
+                    }
+                    guard let dot = cur.firstIndex(of: ".") else { break }
+                    cur = cur[cur.index(after: dot)...]
+                }
+            }
+            if !covered && !item.isWildcard && item.host != "*" {
+                if let list = bucket.exactByHost[item.host] {
+                    for candIndex in list where candIndex != index {
+                        if let cand = entries[candIndex], subsumed(item, by: cand) {
+                            covered = true
+                            break
+                        }
+                    }
+                }
+            }
+            if !covered { result.append(pattern) }
+        }
+        return result
     }
 
     /// Whether every address `inner` reaches, `outer` reaches too, with the
@@ -2334,8 +2627,9 @@ final class Extensions: NSObject, ObservableObject {
 
     /// One per loaded extension that has something to press, in install order.
     var buttons: [Button] {
-        _ = actionsChanged
-        return installed.compactMap { item in
+        let key = currentButtonCacheKey()
+        if cachedButtonsKey == key, let cached = cachedButtons { return cached }
+        let built: [Button] = installed.compactMap { item in
             guard let context = contexts[item.id], let action = context.action(for: activeAdapter(for: context)) else { return nil }
             return Button(
                 id: item.id,
@@ -2347,6 +2641,9 @@ final class Extensions: NSObject, ObservableObject {
                 pinned: item.pinned ?? false
             )
         }
+        cachedButtonsKey = key
+        cachedButtons = built
+        return built
     }
 
     /// When you last clicked each extension's button or its line in the
@@ -2376,12 +2673,16 @@ final class Extensions: NSObject, ObservableObject {
     static func watchTouches() {
         guard touching == nil else { return }
         touching = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { event in
+            guard !Extensions.shared.contexts.isEmpty else { return event }
             var view: NSView? = event.type == .keyDown
                 ? event.window?.firstResponder as? NSView
                 : event.window?.contentView?.superview?.hitTest(event.locationInWindow)
             while let found = view, !(found is WKWebView) { view = found.superview }
             if view != nil { Extensions.pageTouched = Date() }
-            if let url = (view as? WKWebView)?.url, url.scheme?.lowercased() == Extensions.scheme, let id = url.host() {
+            if let url = (view as? WKWebView)?.url,
+               let scheme = url.scheme,
+               scheme == Extensions.scheme || scheme.lowercased() == Extensions.scheme,
+               let id = url.host() {
                 Extensions.touched[id] = Date()
             }
             return event
@@ -2666,7 +2967,13 @@ extension Extensions: WKWebExtensionControllerDelegate {
     }
 
     func webExtensionController(_ controller: WKWebExtensionController, didUpdate action: WKWebExtension.Action, forExtensionContext context: WKWebExtensionContext) {
-        actionsChanged += 1
+        guard !actionsDirty else { return }
+        actionsDirty = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.actionsDirty = false
+            self.actionsChanged += 1
+        }
     }
 
     /// The popup page, in a popover of the browser's own (ExtensionPopup

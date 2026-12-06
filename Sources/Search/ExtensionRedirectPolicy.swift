@@ -21,8 +21,9 @@ enum ExtensionRedirectPolicy {
         let rest = String(path[path.index(at, offsetBy: 3)...])
         components.percentEncodedPath = String(path[..<at])
         if first == query {
-            if let hash = rest.lowercased().range(of: "%23") {
-                let split = rest.index(rest.startIndex, offsetBy: rest.lowercased().distance(from: rest.lowercased().startIndex, to: hash.lowerBound))
+            let lowerRest = rest.lowercased()
+            if let hash = lowerRest.range(of: "%23") {
+                let split = rest.index(rest.startIndex, offsetBy: lowerRest.distance(from: lowerRest.startIndex, to: hash.lowerBound))
                 components.percentEncodedQuery = String(rest[..<split])
                 components.percentEncodedFragment = String(rest[rest.index(split, offsetBy: 3)...])
             } else {
@@ -97,10 +98,22 @@ enum ExtensionRedirectPolicy {
         let clean = pattern.hasPrefix("/") ? String(pattern.dropFirst()) : pattern
         guard !clean.split(separator: "/", omittingEmptySubsequences: false)
             .contains(where: { $0 == "." || $0 == ".." || $0.isEmpty }) else { return false }
-        let expression = "\\A" + clean.components(separatedBy: "*")
-            .map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: ".*") + "\\z"
-        guard let regex = try? NSRegularExpression(pattern: expression) else { return false }
-        return regex.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)) != nil
+        return wildcardMatches(clean, path)
+    }
+
+    private static func wildcardMatches(_ pattern: String, _ text: String) -> Bool {
+        let parts = pattern.split(separator: "*", omittingEmptySubsequences: false)
+        guard parts.count > 1 else { return text == pattern }
+        let prefix = parts[0], suffix = parts[parts.count - 1]
+        guard text.hasPrefix(prefix) else { return false }
+        let afterPrefix = text.dropFirst(prefix.count)
+        guard afterPrefix.hasSuffix(suffix) else { return false }
+        var between = afterPrefix.dropLast(suffix.count)
+        for piece in parts.dropFirst().dropLast() where !piece.isEmpty {
+            guard let found = between.range(of: piece, options: .literal) else { return false }
+            between = between[found.upperBound...]
+        }
+        return true
     }
 
     private static func origin(_ source: URL, matches pattern: String) -> Bool {

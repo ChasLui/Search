@@ -613,7 +613,7 @@ enum ExtensionShims {
             let text = try? String(contentsOf: url, encoding: .utf8)
             let path = String(url.standardizedFileURL.path.dropFirst(folderPathLength))
             // An empty one is marked: there is nothing to run in it.
-            let empty = text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
+            let empty = text.map { $0.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains) } ?? false
             scripts.append((empty ? "-" : "") + path)
 
             guard url.lastPathComponent != file, var source = text else { continue }
@@ -651,7 +651,17 @@ enum ExtensionShims {
     /// compiling the function at all: it is only read, not built.
     nonisolated static func contentShim(_ full: String) -> String {
         guard let end = full.range(of: contentEnd) else { return full }
-        return "if (!globalThis.__searchShim) " + String(full[..<end.lowerBound]) + "})();\n"
+        let prefix = full[..<end.lowerBound]
+        var out = "if (!globalThis.__searchShim) "
+        out.reserveCapacity(prefix.utf8.count / 2 + 40)
+        prefix.enumerateLines { line, _ in
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            if trimmed.isEmpty || trimmed.hasPrefix("//") { return }
+            out.append(contentsOf: trimmed)
+            out.append("\n")
+        }
+        out.append("})();\n")
+        return out
     }
 
     /// WebKit's web process crashes (JSStorage::defineOwnProperty, a null
@@ -844,26 +854,33 @@ enum ExtensionShims {
       // the manifest makes web-accessible to that page, only in the top
       // frame), and the element then hears load, or error, as it would have. Nothing else changes: a page without
       // such a policy loads the script itself, as before.
+      let onIframeSrc = null, mergedSetAttribute = false;
       if (inContent && runtime && typeof runtime.getURL === "function" && typeof document !== "undefined"
           && root.HTMLScriptElement && root.Node && Element) {
         const own = runtime.getURL("");
-        // The address as the content script writes it: read back, WebKit
-        // gives an extension's address masked (webkit-masked-url://hidden/),
-        // the attribute as well as the property.
         const written = new WeakMap();
+        let trackedScripts = 0;
         const scriptSrc = Object.getOwnPropertyDescriptor(root.HTMLScriptElement.prototype, "src");
         if (scriptSrc && scriptSrc.set) {
           Object.defineProperty(root.HTMLScriptElement.prototype, "src", { ...scriptSrc, set(value) {
-            try { written.set(this, String(value)); } catch (e) {}
+            try { written.set(this, String(value)); trackedScripts++; } catch (e) {}
             return scriptSrc.set.call(this, value);
           } });
         }
         const setAttribute = Element.prototype.setAttribute;
         Object.defineProperty(Element.prototype, "setAttribute", { configurable: true, writable: true, value: function (name, value) {
-          try { if (this instanceof root.HTMLScriptElement && String(name).toLowerCase() === "src") written.set(this, String(value)); } catch (e) {}
+          const isSrc = typeof name === "string"
+            ? name.length === 3 && (name === "src" || name === "SRC" || name.toLowerCase() === "src")
+            : String(name).toLowerCase() === "src";
+          if (isSrc) {
+            try {
+              if (this instanceof root.HTMLScriptElement) { written.set(this, String(value)); trackedScripts++; }
+              else if (onIframeSrc && this instanceof HTMLIFrameElement) { onIframeSrc(this, value); }
+            } catch (e) {}
+          }
           return setAttribute.apply(this, arguments);
         } });
-        // Element → its address, while the page's policy may still refuse it.
+        mergedSetAttribute = true;
         const ours = new Map();
         const note = (node) => {
           try {
@@ -877,9 +894,12 @@ enum ExtensionShims {
         const watch = (proto, name, all) => {
           const f = proto && proto[name];
           if (typeof f !== "function") return;
-          Object.defineProperty(proto, name, { configurable: true, writable: true, value: function (...args) {
-            if (all) args.forEach(note); else note(args[0]);
-            return f.apply(this, args);
+          Object.defineProperty(proto, name, { configurable: true, writable: true, value: function () {
+            if (trackedScripts > 0) {
+              if (all) { for (let i = 0; i < arguments.length; i++) note(arguments[i]); }
+              else note(arguments[0]);
+            }
+            return f.apply(this, arguments);
           } });
         };
         watch(root.Node.prototype, "appendChild");
@@ -888,7 +908,10 @@ enum ExtensionShims {
         for (const name of ["append", "prepend", "after", "before", "replaceWith"]) watch(Element.prototype, name, true);
         if (Element.prototype.insertAdjacentElement) {
           const f = Element.prototype.insertAdjacentElement;
-          Object.defineProperty(Element.prototype, "insertAdjacentElement", { configurable: true, writable: true, value: function (where, node) { note(node); return f.call(this, where, node); } });
+          Object.defineProperty(Element.prototype, "insertAdjacentElement", { configurable: true, writable: true, value: function (where, node) {
+            if (trackedScripts > 0) note(node);
+            return f.call(this, where, node);
+          } });
         }
         // The page's own world reads the address masked too, its
         // document.currentScript.src included, where Chrome gives it: a
@@ -969,19 +992,6 @@ enum ExtensionShims {
           RequestUpdateCheckStatus: { THROTTLED: "throttled", NO_UPDATE: "no_update", UPDATE_AVAILABLE: "update_available" },
         })) missing(key, value);
       }
-      // One of the extension's pages in a frame of a website — Vimium's bar,
-      // the list iCloud Passwords opens under a field. WebKit runs it in the
-      // website's process, which it trusts with no more than a content
-      // script: a single call to tabs, windows, scripting… and WebKit takes
-      // the process for compromised and ends it. The page reloads, and a
-      // frame that makes the call as it loads reloads it for ever. Chrome
-      // gives such a frame everything, so here the worker makes those calls
-      // for it (see `__searchCall`).
-      const embedded = !inContent && typeof window !== "undefined" && window.top !== window && (() => {
-        try { const a = location.ancestorOrigins; if (a && a.length) return [...a].some((o) => o !== location.origin); } catch (e) {}
-        try { return window.top.location.origin !== location.origin; } catch (e) { return true; }
-      })();
-
       // WebKit's objects are kept — WebKit finds an extension's listeners
       // through them, and a replacement would hide them. Members are set on
       // them instead: a method lives on the prototype, so an own property of
@@ -1028,6 +1038,435 @@ enum ExtensionShims {
             if (reply && reply.error) throw new Error(reply.error);
             return reply ? reply.value : undefined;
           });
+      const event = () => {
+        const listeners = new Set();
+        return {
+          addListener: (f) => listeners.add(f), removeListener: (f) => listeners.delete(f),
+          hasListener: (f) => listeners.has(f), hasListeners: () => listeners.size > 0,
+          listeners,
+        };
+      };
+
+      const manifest = (() => { try { return runtime.getManifest(); } catch (e) { return {}; } })();
+      const backgroundPage = manifest.background || {};
+      const hasWorker = !!(backgroundPage.service_worker || backgroundPage.scripts || backgroundPage.page);
+      const offscreenCapable = [...(manifest.permissions || []), ...(manifest.optional_permissions || [])].includes("offscreen");
+      const blobBase = runtime && typeof runtime.getURL === "function" ? "blob:" + runtime.getURL("") : "";
+      let blobURLs = null;
+      if (typeof root.fetch === "function" && typeof root.ReadableStream === "function") {
+        const original = root.fetch;
+        const send = Object.getPrototypeOf(runtime).sendMessage;
+        const ask = (request, signal) => new Promise((resolve, reject) => {
+          let timer, settled = false;
+          const finish = (error, value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+            error ? reject(error) : resolve(value);
+          };
+          const abort = () => finish(new DOMException("The operation was aborted.", "AbortError"));
+          if (signal?.aborted) return abort();
+          signal?.addEventListener("abort", abort, { once: true });
+          timer = setTimeout(() => finish(new TypeError("Blob owner did not respond")), 10000);
+          Promise.resolve(send.call(runtime, { __searchBlob: request })).then(
+            (reply) => {
+              if (settled && request.open && reply?.key) ask({ key: reply.key, close: true }).catch(() => {});
+              if (reply && !reply.error) finish(null, reply);
+              else finish(new TypeError(reply?.error || "Blob URL is unavailable"));
+            },
+            (error) => finish(error));
+        });
+        put(root, "fetch", function (input, init) {
+          let url;
+          try { url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url; } catch (e) {}
+          if (typeof url !== "string" || !url.startsWith(blobBase)) return original.apply(this, arguments);
+          const objectURL = url.split("#", 1)[0];
+          if (blobURLs && blobURLs.has(objectURL)) return original.apply(this, arguments);
+          let request;
+          try { request = new Request(input, init); } catch (e) { return Promise.reject(e); }
+          if (request.method !== "GET" || request.mode !== "cors" || request.integrity || request.headers.has("Range")) return original.apply(this, arguments);
+          return (async () => {
+            const signal = request.signal;
+            const opened = await ask({ open: objectURL }, signal);
+            let done = false, offset = 0, controller;
+            const close = () => {
+              if (done) return;
+              done = true;
+              signal.removeEventListener("abort", abort);
+              ask({ key: opened.key, close: true }).catch(() => {});
+            };
+            const abort = () => { close(); controller?.error(new DOMException("The operation was aborted.", "AbortError")); };
+            const stream = new ReadableStream({
+              start(value) { controller = value; },
+              async pull(value) {
+                if (done) return;
+                try {
+                  const reply = await ask({ key: opened.key, offset }, signal);
+                  if (done) return;
+                  const text = atob(reply.chunk), bytes = new Uint8Array(text.length);
+                  for (let i = 0; i < text.length; ++i) bytes[i] = text.charCodeAt(i);
+                  offset += bytes.length;
+                  if (bytes.length) value.enqueue(bytes);
+                  if (reply.end) { close(); value.close(); }
+                } catch (error) { if (!done) { close(); value.error(error); } }
+              },
+              cancel() { close(); },
+            }, { highWaterMark: 0 });
+            signal.addEventListener("abort", abort, { once: true });
+            if (signal.aborted) abort();
+            const response = new Response(stream, { statusText: "OK", headers: { "Content-Type": opened.type, "Content-Length": String(opened.size) } });
+            Object.defineProperty(response, "url", { value: objectURL });
+            return response;
+          })();
+        });
+      }
+      if (runtime) {
+        const names = new Set();
+        for (let o = runtime; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) Object.getOwnPropertyNames(o).forEach((k) => names.add(k));
+        for (const name of names) {
+          if (name === "constructor" || /^on[A-Z]/.test(name)) continue;
+          let f; try { f = runtime[name]; } catch (e) { continue; }
+          if (typeof f === "function") put(runtime, name, f.bind(runtime));
+        }
+      }
+      // Where framed pages share their localStorage (see below, at
+      // `embedded && sharedArea`): the extension's session storage, which
+      // WebKit keeps to its own pages and worker, away from its content
+      // scripts in a website's process (unless the extension itself opens
+      // it to them with setAccessLevel, which WebKit won't let the shim
+      // cover); gone when Search quits, until a page writes again. Hidden
+      // from the extension too, so this comes before content scripts return.
+      const sharedKey = "__searchFramedLocalStorage";
+      const sharedArea = chrome.storage && chrome.storage.session;
+      // The copy itself, for the worker only (see `__searchFramedStorage`).
+      let readShared = async () => undefined;
+      if (sharedArea && typeof sharedArea.get === "function") {
+        const get = sharedArea.get.bind(sharedArea);
+        readShared = () => Promise.resolve(get(sharedKey)).then((all) => all ? all[sharedKey] : undefined);
+        const answer = (p, callback) => {
+          if (typeof callback !== "function") return p;
+          p.then(callback, (error) => withLastError(error, callback));
+        };
+        put(sharedArea, "get", (keys, callback) => {
+          if (typeof keys === "function") { callback = keys; keys = null; }
+          return answer(Promise.resolve(get(keys === undefined ? null : keys)).then((all) => {
+            if (all && typeof all === "object" && sharedKey in all) { all = { ...all }; delete all[sharedKey]; }
+            return all;
+          }), callback);
+        });
+        if (typeof sharedArea.getKeys === "function") {
+          const getKeys = sharedArea.getKeys.bind(sharedArea);
+          put(sharedArea, "getKeys", (callback) => answer(Promise.resolve(getKeys())
+            .then((keys) => Array.isArray(keys) ? keys.filter((key) => key !== sharedKey) : keys), callback));
+        }
+        if (typeof sharedArea.getBytesInUse === "function") {
+          const bytes = sharedArea.getBytesInUse.bind(sharedArea);
+          put(sharedArea, "getBytesInUse", (keys, callback) => {
+            if (typeof keys === "function") { callback = keys; keys = null; }
+            if (keys === null || keys === undefined) {
+              return answer(Promise.all([bytes(null), bytes(sharedKey)]).then(([all, hidden]) => Math.max(0, (all || 0) - (hidden || 0))), callback);
+            }
+            const asked = (Array.isArray(keys) ? keys : [keys]).filter((key) => key !== sharedKey);
+            return answer(asked.length ? Promise.resolve(bytes(asked)) : Promise.resolve(0), callback);
+          });
+        }
+        const hide = (ev, withArea) => {
+          if (!ev || typeof ev.addListener !== "function") return;
+          const add = ev.addListener.bind(ev), remove = ev.removeListener.bind(ev), has = ev.hasListener.bind(ev);
+          const wrapped = new WeakMap();
+          put(ev, "addListener", (listener) => {
+            if (typeof listener !== "function") return add(listener);
+            let w = wrapped.get(listener);
+            if (!w) {
+              w = (changes, area) => {
+                if (changes && sharedKey in changes && (!withArea || area === "session")) {
+                  changes = { ...changes }; delete changes[sharedKey];
+                  if (!Object.keys(changes).length) return;
+                }
+                return listener(changes, area);
+              };
+              wrapped.set(listener, w);
+            }
+            return add(w);
+          });
+          put(ev, "removeListener", (listener) => remove(wrapped.get(listener) || listener));
+          put(ev, "hasListener", (listener) => has(wrapped.get(listener) || listener));
+        };
+        hide(chrome.storage.onChanged, true);
+        hide(sharedArea.onChanged, false);
+      }
+      // Installed before the content-script return. Each passive subscription
+      // is bound natively to the background that this port connected to. A
+      // fresh connection that wakes a replacement must not lose its own port.
+      let checkWorker = () => {}, heard = 0;
+      let workerGeneration = Number("__SEARCH_WORKER_GENERATION__") || 0, workerSequence = 0;
+      const workerObserver = Math.random().toString(36).slice(2);
+      const workerPorts = new Set(), workerDisconnect = new WeakMap();
+      const cancelWorkerWatch = (watch) => {
+        if (!watch || !watch.waiting) return;
+        watch.waiting = false;
+        try {
+          if (inContent) root.webkit?.messageHandlers?.searchWorkerRecovery?.postMessage({ token: watch.token, cancel: true }).catch(() => {});
+          else native("background.unobserve", [watch.token]).catch(() => {});
+        } catch (e) {}
+      };
+      const collectedWorkerPort = typeof FinalizationRegistry === "function" ? new FinalizationRegistry((watch) => {
+        workerPorts.delete(watch);
+        cancelWorkerWatch(watch);
+      }) : null;
+      const watchWorker = () => {
+        if (!hasWorker) return null;
+        const token = workerObserver + ":" + (++workerSequence), expected = workerGeneration;
+        let answer;
+        try {
+          if (inContent) {
+            const bridge = root.webkit?.messageHandlers?.searchWorkerRecovery;
+            if (!bridge) return null; // Unknown WebKit world layout: keep native behavior.
+            answer = bridge.postMessage({ generation: expected, token });
+          } else answer = native("background.observe", [expected, token]);
+        } catch (e) { return null; }
+        const watch = { token, generation: expected, waiting: true, ref: null };
+        Promise.resolve(answer).then((generation) => {
+          if (!watch.waiting) return;
+          watch.waiting = false;
+          // nil means cancellation. The same context generation is valid:
+          // WebKit can replace only the background, as during an idle wake.
+          if (!Number.isSafeInteger(generation) || generation < watch.generation) return;
+          workerGeneration = Math.max(workerGeneration, generation);
+          const port = watch.ref && watch.ref.deref();
+          if (port) workerDisconnect.get(port)?.(true);
+        }, () => { watch.waiting = false; });
+        return watch;
+      };
+      if (typeof document !== "undefined" && root.addEventListener) {
+        root.addEventListener("pagehide", (event) => {
+          if (!event.persisted) for (const watch of workerPorts) cancelWorkerWatch(watch);
+        });
+      }
+      if (typeof document !== "undefined" && runtime && typeof runtime.connect === "function") {
+        const track = (port, watch) => {
+          if (workerDisconnect.has(port)) return port;
+          watch = watch === undefined ? watchWorker() : watch;
+          if (watch) {
+            watch.ref = new WeakRef(port);
+            workerPorts.add(watch);
+            collectedWorkerPort?.register(port, watch, watch);
+          }
+          try { port.onMessage.addListener(() => { heard = Date.now(); }); } catch (e) {}
+          const disconnected = event(), post = port.postMessage, disconnect = port.disconnect;
+          let closed = false;
+          const release = () => {
+            if (!watch) return;
+            workerPorts.delete(watch);
+            collectedWorkerPort?.unregister(watch);
+            cancelWorkerWatch(watch);
+          };
+          const finish = (synthetic = false) => {
+            if (closed) return;
+            closed = true;
+            release();
+            if (synthetic) try { disconnect.call(port); } catch (e) {}
+            for (const f of [...disconnected.listeners]) {
+              try { f(port); } catch (e) { setTimeout(() => { throw e; }); }
+            }
+          };
+          port.onDisconnect.addListener(() => finish());
+          const set = (key, value) => Object.defineProperty(port, key, { value, configurable: true, writable: true });
+          set("onDisconnect", disconnected);
+          set("postMessage", (message) => {
+            if (closed) throw new Error("Attempting to use a disconnected port object");
+            checkWorker();
+            return post.call(port, message);
+          });
+          set("disconnect", () => {
+            if (closed) return;
+            closed = true;
+            release();
+            disconnect.call(port);
+          });
+          workerDisconnect.set(port, finish);
+          return port;
+        };
+        const connect = runtime.connect.bind(runtime);
+        put(runtime, "connect", (...args) => {
+          if (typeof args[0] === "string" && args[0] && args[0] !== runtime.id) return connect(...args);
+          checkWorker();
+          // WebKit selects the connection's background before the following
+          // observation reads its identity. An absent/loading background is
+          // bound to the next creation, never to a retired worker.
+          return track(connect(...args));
+        });
+        const incoming = runtime.onConnect;
+        if (incoming && typeof incoming.addListener === "function") {
+          const add = incoming.addListener.bind(incoming), remove = incoming.removeListener.bind(incoming);
+          const has = incoming.hasListener.bind(incoming), wrapped = new WeakMap();
+          put(incoming, "addListener", (listener) => {
+            if (typeof listener !== "function") return add(listener);
+            let wrapper = wrapped.get(listener);
+            if (!wrapper) { wrapper = (port) => listener(track(port)); wrapped.set(listener, wrapper); }
+            return add(wrapper);
+          });
+          put(incoming, "removeListener", (listener) => remove(wrapped.get(listener) || listener));
+          put(incoming, "hasListener", (listener) => has(wrapped.get(listener) || listener));
+        }
+      }
+
+      if (inContent) {
+        // A content script reads an extension page's frame as
+        // webkit-masked-url://hidden/, src and attribute alike, even a frame
+        // of its own extension that it put there itself. Chrome gives the
+        // address back, and code that posts to the frame with that address as
+        // the target origin throws instead (Affinity Pathfinder hands its
+        // panel the finished sign-in so). So an address of this extension
+        // that its scripts set is what src gives them back, and only that.
+        if (root.HTMLIFrameElement && runtime && typeof runtime.getURL === "function") {
+          const ownBase = runtime.getURL("");
+          const given = new WeakMap();
+          // One of the extension's pages in a frame that itself stands in
+          // an empty frame, as Similarweb's panel does: a frame with no
+          // address, out of reach of the site's styles, and the panel's
+          // page in a frame inside it. WebKit checks
+          // web_accessible_resources against the address of the frame just
+          // above (WebExtensionURLSchemeHandler), there about:blank, which
+          // no pattern matches: the page is refused without a word, the
+          // frame stays blank, and Similarweb, waiting for it to load,
+          // never slid its panel in — its button did nothing. Chrome
+          // checks against the site the empty frame has its origin from.
+          //
+          // A document opened by a script of another takes that one's
+          // address (document.open), in WebKit's own record of the frame
+          // too. So the empty frame is opened and closed from here, its
+          // content lifted out before and put back after: the same nodes,
+          // with all that was set on them. Put back, the frame inside
+          // loads again and is let through, checked against the site as
+          // Chrome checks it. Closing fires `load` on the empty frame once
+          // more, a moment later; the extension, which built its panel
+          // when it first loaded, would build a second: that one event
+          // stops here. Not from a script that is in an empty frame
+          // itself: its own address is no better.
+          const empty = (d) => !!d && /^about:(blank|srcdoc)/.test(d.URL);
+          const house = (frame) => {
+            if (!frame.isConnected) return false;
+            const d = frame.ownerDocument;
+            const above = d !== document && empty(d) && !empty(document) && d.defaultView && d.defaultView.frameElement;
+            if (!above) return true;
+            const content = d.documentElement;
+            const hush = (event) => { event.stopImmediatePropagation(); heard(); };
+            const heard = () => above.removeEventListener("load", hush, true);
+            above.addEventListener("load", hush, true);
+            setTimeout(heard, 2000);
+            try {
+              if (content) d.removeChild(content);
+              d.open();
+              d.close();
+            } catch (e) { heard(); }
+            try {
+              if (content && !content.parentNode) {
+                if (d.documentElement) d.replaceChild(content, d.documentElement); else d.appendChild(content);
+              }
+            } catch (e) {}
+            return true;
+          };
+          // Given its address before it is put in a document, more often
+          // than after: looked at once the script that did both is done,
+          // and a few times more for one put in later.
+          const settle = (frame, waits) => {
+            if (house(frame) || !waits.length) return;
+            setTimeout(() => settle(frame, waits.slice(1)), waits[0]);
+          };
+          const remember = (frame, value) => {
+            const address = String(value);
+            if (address.startsWith(ownBase)) given.set(frame, address); else given.delete(frame);
+            if (given.has(frame)) Promise.resolve().then(() => settle(frame, [0, 50, 250, 1000]));
+          };
+          const proto = HTMLIFrameElement.prototype;
+          const d = Object.getOwnPropertyDescriptor(proto, "src");
+          if (d && d.get && d.set && d.configurable) {
+            Object.defineProperty(proto, "src", Object.assign({}, d, {
+              get() {
+                const shown = d.get.call(this);
+                return given.has(this) && shown.startsWith("webkit-masked-url:") ? given.get(this) : shown;
+              },
+              set(value) { remember(this, value); d.set.call(this, value); },
+            }));
+            onIframeSrc = remember;
+            if (!mergedSetAttribute) {
+              const setAttribute = Element.prototype.setAttribute;
+              Element.prototype.setAttribute = function (name, value) {
+                const isSrc = typeof name === "string"
+                  ? name.length === 3 && (name === "src" || name === "SRC" || name.toLowerCase() === "src")
+                  : String(name).toLowerCase() === "src";
+                if (isSrc && this instanceof HTMLIFrameElement) remember(this, value);
+                return setAttribute.apply(this, arguments);
+              };
+            }
+          }
+        }
+        // A frame inside this extension's own page — its offscreen
+        // document reading a site, say — is part of that page's tab, and
+        // WebKit brings none of its messages to the page around it. So a
+        // copy goes by way of another of the extension's contexts, which
+        // hands it to the page (see offscreen.sendMessage). Only there: in a
+        // frame of a website, the page above is the website's, and a second
+        // send would only cost every message a round trip (#192).
+        const insideOwnPage = (() => {
+          try {
+            const above = location.ancestorOrigins;
+            return window !== window.top && !!above && above.length > 0 && above[above.length - 1] + "/" === runtime.getURL("");
+          } catch (e) { return false; }
+        })();
+        if (offscreenCapable && insideOwnPage && runtime && typeof runtime.sendMessage === "function") {
+          const send = runtime.sendMessage.bind(runtime);
+          let sequence = 0;
+          const prefix = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join("-");
+          put(runtime, "sendMessage", (...args) => {
+            const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
+            const options = args[1];
+            const isOptions = options == null || (typeof options === "object" && !Array.isArray(options)
+              && Object.keys(options).every((key) => key === "includeTlsChannelId"));
+            const explicit = args.length >= 3 || (args.length === 2 && typeof args[0] === "string" && !isOptions);
+            const own = !explicit || !args[0] || args[0] === runtime.id;
+            const original = send(...args);
+            let answer = original;
+            if (own && args.length) {
+              const relay = send({ __searchOffscreenRelay: true, token: prefix + ":" + (++sequence),
+                message: args[explicit ? 1 : 0] }).then((reply) => {
+                  if (reply && reply.relayError) throw new Error(reply.relayError);
+                  return reply && reply.handled ? reply.value : undefined;
+                });
+              // An empty native reply must not beat the parent document's
+              // reply. Preserve the first actual response from either route.
+              answer = new Promise((resolve, reject) => {
+                let left = 2, failure;
+                const done = (value) => {
+                  if (value !== undefined) resolve(value);
+                  if (--left === 0) failure ? reject(failure) : resolve(undefined);
+                };
+                for (const response of [original, relay]) response.then(done, (error) => { failure = error; done(); });
+              });
+            }
+            if (!callback) return answer;
+            answer.then(callback, (error) => withLastError(error, callback));
+          });
+        }
+        return;
+      }
+      /* Search: a content script's shim ends here */
+
+      // One of the extension's pages in a frame of a website — Vimium's bar,
+      // the list iCloud Passwords opens under a field. WebKit runs it in the
+      // website's process, which it trusts with no more than a content
+      // script: a single call to tabs, windows, scripting… and WebKit takes
+      // the process for compromised and ends it. The page reloads, and a
+      // frame that makes the call as it loads reloads it for ever. Chrome
+      // gives such a frame everything, so here the worker makes those calls
+      // for it (see `__searchCall`).
+      const embedded = !inContent && typeof window !== "undefined" && window.top !== window && (() => {
+        try { const a = location.ancestorOrigins; if (a && a.length) return [...a].some((o) => o !== location.origin); } catch (e) {}
+        try { return window.top.location.origin !== location.origin; } catch (e) { return true; }
+      })();
+
       // Chrome's APIs take a callback last, or return a promise without one.
       const call = (api) => (...args) => {
         const callback = args.length && typeof args[args.length - 1] === "function" ? args.pop() : null;
@@ -1050,15 +1489,6 @@ enum ExtensionShims {
       // The name a framed page's tabs.connect goes to the worker under,
       // before the tab and the port's own name (see `embedded`).
       const tabsConnectRelay = "search-tabs-connect:";
-      const event = () => {
-        const listeners = new Set();
-        return {
-          addListener: (f) => listeners.add(f), removeListener: (f) => listeners.delete(f),
-          hasListener: (f) => listeners.has(f), hasListeners: () => listeners.size > 0,
-          listeners,
-        };
-      };
-
       // Several onMessage listeners: WebKit takes the first one's return —
       // usually undefined — as the answer, where Chrome waits for whichever
       // calls sendResponse or returns true. So the extension's listeners are
@@ -1170,10 +1600,6 @@ enum ExtensionShims {
         try { return chrome.extension && typeof chrome.extension.getBackgroundPage === "function" && chrome.extension.getBackgroundPage() === root; }
         catch (e) { return false; }
       })());
-      const manifest = (() => { try { return runtime.getManifest(); } catch (e) { return {}; } })();
-      const backgroundPage = manifest.background || {};
-      const hasWorker = !!(backgroundPage.service_worker || backgroundPage.scripts || backgroundPage.page);
-      const offscreenCapable = [...(manifest.permissions || []), ...(manifest.optional_permissions || [])].includes("offscreen");
       // A script a worker imports that isn't there: Chrome throws at once.
       // WebKit goes looking for it first, and while it does, runs the
       // promises already waiting — code that notes "still starting" until
@@ -2045,7 +2471,8 @@ enum ExtensionShims {
       // in WebKit. Keep the Blob where it was made; only this extension's
       // authenticated runtime messages may read it. Nothing is published to
       // a website, another extension, or the native network stack.
-      const blobURLs = new Map(), blobReads = new Map();
+      blobURLs = new Map();
+      const blobReads = new Map();
       const blobReaderPrefix = (root.crypto?.randomUUID?.() || me) + ":";
       let blobReaderSequence = 0;
       const releaseBlob = (key) => {
@@ -2057,7 +2484,6 @@ enum ExtensionShims {
         clearTimeout(entry.timer);
         entry.timer = setTimeout(() => releaseBlob(key), 120000);
       };
-      const blobBase = "blob:" + runtime.getURL("");
       // Attached only after this page creates a blob, and not joined to the
       // message channel: a listener on every extension page is someone the
       // worker waits on for every message.
@@ -2103,74 +2529,6 @@ enum ExtensionShims {
         if (end) releaseBlob(request.key);
         return { chunk: blobEncode(bytes), end };
       };
-      if (typeof root.fetch === "function" && typeof root.ReadableStream === "function") {
-        const original = root.fetch;
-        const send = Object.getPrototypeOf(runtime).sendMessage;
-        const ask = (request, signal) => new Promise((resolve, reject) => {
-          let timer, settled = false;
-          const finish = (error, value) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", abort);
-            error ? reject(error) : resolve(value);
-          };
-          const abort = () => finish(new DOMException("The operation was aborted.", "AbortError"));
-          if (signal?.aborted) return abort();
-          signal?.addEventListener("abort", abort, { once: true });
-          timer = setTimeout(() => finish(new TypeError("Blob owner did not respond")), 10000);
-          Promise.resolve(send.call(runtime, { __searchBlob: request })).then(
-            (reply) => {
-              if (settled && request.open && reply?.key) ask({ key: reply.key, close: true }).catch(() => {});
-              if (reply && !reply.error) finish(null, reply);
-              else finish(new TypeError(reply?.error || "Blob URL is unavailable"));
-            },
-            (error) => finish(error));
-        });
-        put(root, "fetch", function (input, init) {
-          let url;
-          try { url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url; } catch (e) {}
-          if (typeof url !== "string" || !url.startsWith(blobBase)) return original.apply(this, arguments);
-          const objectURL = url.split("#", 1)[0];
-          if (blobURLs.has(objectURL)) return original.apply(this, arguments);
-          let request;
-          try { request = new Request(input, init); } catch (e) { return Promise.reject(e); }
-          if (request.method !== "GET" || request.mode !== "cors" || request.integrity || request.headers.has("Range")) return original.apply(this, arguments);
-          return (async () => {
-            const signal = request.signal;
-            const opened = await ask({ open: objectURL }, signal);
-            let done = false, offset = 0, controller;
-            const close = () => {
-              if (done) return;
-              done = true;
-              signal.removeEventListener("abort", abort);
-              ask({ key: opened.key, close: true }).catch(() => {});
-            };
-            const abort = () => { close(); controller?.error(new DOMException("The operation was aborted.", "AbortError")); };
-            const stream = new ReadableStream({
-              start(value) { controller = value; },
-              async pull(value) {
-                if (done) return;
-                try {
-                  const reply = await ask({ key: opened.key, offset }, signal);
-                  if (done) return;
-                  const text = atob(reply.chunk), bytes = new Uint8Array(text.length);
-                  for (let i = 0; i < text.length; ++i) bytes[i] = text.charCodeAt(i);
-                  offset += bytes.length;
-                  if (bytes.length) value.enqueue(bytes);
-                  if (reply.end) { close(); value.close(); }
-                } catch (error) { if (!done) { close(); value.error(error); } }
-              },
-              cancel() { close(); },
-            }, { highWaterMark: 0 });
-            signal.addEventListener("abort", abort, { once: true });
-            if (signal.aborted) abort();
-            const response = new Response(stream, { statusText: "OK", headers: { "Content-Type": opened.type, "Content-Length": String(opened.size) } });
-            Object.defineProperty(response, "url", { value: objectURL });
-            return response;
-          })();
-        });
-      }
       const gather = (event, told) => {
         if (!event || typeof event.addListener !== "function") return;
         const add = event.addListener.bind(event);
@@ -2440,13 +2798,6 @@ enum ExtensionShims {
         if (background || relayHost) { attached = true; add(dispatch); if (told) join(); }
       };
       if (runtime) {
-        const names = new Set();
-        for (let o = runtime; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) Object.getOwnPropertyNames(o).forEach((k) => names.add(k));
-        for (const name of names) {
-          if (name === "constructor" || /^on[A-Z]/.test(name)) continue;
-          let f; try { f = runtime[name]; } catch (e) { continue; }
-          if (typeof f === "function") put(runtime, name, f.bind(runtime));
-        }
         // All but one: WebKit hands out runtime.getPlatformInfo afresh at each
         // read, past anything put in its place, and a copy called with any
         // other `this` never calls back. Vimium C's worker asks for it as
@@ -2470,323 +2821,6 @@ enum ExtensionShims {
           } catch (e) {}
         }
       }
-      // Where framed pages share their localStorage (see below, at
-      // `embedded && sharedArea`): the extension's session storage, which
-      // WebKit keeps to its own pages and worker, away from its content
-      // scripts in a website's process (unless the extension itself opens
-      // it to them with setAccessLevel, which WebKit won't let the shim
-      // cover); gone when Search quits, until a page writes again. Hidden
-      // from the extension too, so this comes before content scripts return.
-      const sharedKey = "__searchFramedLocalStorage";
-      const sharedArea = chrome.storage && chrome.storage.session;
-      // The copy itself, for the worker only (see `__searchFramedStorage`).
-      let readShared = async () => undefined;
-      if (sharedArea && typeof sharedArea.get === "function") {
-        const get = sharedArea.get.bind(sharedArea);
-        readShared = () => Promise.resolve(get(sharedKey)).then((all) => all ? all[sharedKey] : undefined);
-        const answer = (p, callback) => {
-          if (typeof callback !== "function") return p;
-          p.then(callback, (error) => withLastError(error, callback));
-        };
-        put(sharedArea, "get", (keys, callback) => {
-          if (typeof keys === "function") { callback = keys; keys = null; }
-          return answer(Promise.resolve(get(keys === undefined ? null : keys)).then((all) => {
-            if (all && typeof all === "object" && sharedKey in all) { all = { ...all }; delete all[sharedKey]; }
-            return all;
-          }), callback);
-        });
-        if (typeof sharedArea.getKeys === "function") {
-          const getKeys = sharedArea.getKeys.bind(sharedArea);
-          put(sharedArea, "getKeys", (callback) => answer(Promise.resolve(getKeys())
-            .then((keys) => Array.isArray(keys) ? keys.filter((key) => key !== sharedKey) : keys), callback));
-        }
-        if (typeof sharedArea.getBytesInUse === "function") {
-          const bytes = sharedArea.getBytesInUse.bind(sharedArea);
-          put(sharedArea, "getBytesInUse", (keys, callback) => {
-            if (typeof keys === "function") { callback = keys; keys = null; }
-            if (keys === null || keys === undefined) {
-              return answer(Promise.all([bytes(null), bytes(sharedKey)]).then(([all, hidden]) => Math.max(0, (all || 0) - (hidden || 0))), callback);
-            }
-            const asked = (Array.isArray(keys) ? keys : [keys]).filter((key) => key !== sharedKey);
-            return answer(asked.length ? Promise.resolve(bytes(asked)) : Promise.resolve(0), callback);
-          });
-        }
-        const hide = (ev, withArea) => {
-          if (!ev || typeof ev.addListener !== "function") return;
-          const add = ev.addListener.bind(ev), remove = ev.removeListener.bind(ev), has = ev.hasListener.bind(ev);
-          const wrapped = new WeakMap();
-          put(ev, "addListener", (listener) => {
-            if (typeof listener !== "function") return add(listener);
-            let w = wrapped.get(listener);
-            if (!w) {
-              w = (changes, area) => {
-                if (changes && sharedKey in changes && (!withArea || area === "session")) {
-                  changes = { ...changes }; delete changes[sharedKey];
-                  if (!Object.keys(changes).length) return;
-                }
-                return listener(changes, area);
-              };
-              wrapped.set(listener, w);
-            }
-            return add(w);
-          });
-          put(ev, "removeListener", (listener) => remove(wrapped.get(listener) || listener));
-          put(ev, "hasListener", (listener) => has(wrapped.get(listener) || listener));
-        };
-        hide(chrome.storage.onChanged, true);
-        hide(sharedArea.onChanged, false);
-      }
-      // Installed before the content-script return. Each passive subscription
-      // is bound natively to the background that this port connected to. A
-      // fresh connection that wakes a replacement must not lose its own port.
-      let checkWorker = () => {}, heard = 0;
-      let workerGeneration = Number("__SEARCH_WORKER_GENERATION__") || 0, workerSequence = 0;
-      const workerObserver = Math.random().toString(36).slice(2);
-      const workerPorts = new Set(), workerDisconnect = new WeakMap();
-      const cancelWorkerWatch = (watch) => {
-        if (!watch || !watch.waiting) return;
-        watch.waiting = false;
-        try {
-          if (inContent) root.webkit?.messageHandlers?.searchWorkerRecovery?.postMessage({ token: watch.token, cancel: true }).catch(() => {});
-          else native("background.unobserve", [watch.token]).catch(() => {});
-        } catch (e) {}
-      };
-      const collectedWorkerPort = typeof FinalizationRegistry === "function" ? new FinalizationRegistry((watch) => {
-        workerPorts.delete(watch);
-        cancelWorkerWatch(watch);
-      }) : null;
-      const watchWorker = () => {
-        if (!hasWorker) return null;
-        const token = workerObserver + ":" + (++workerSequence), expected = workerGeneration;
-        let answer;
-        try {
-          if (inContent) {
-            const bridge = root.webkit?.messageHandlers?.searchWorkerRecovery;
-            if (!bridge) return null; // Unknown WebKit world layout: keep native behavior.
-            answer = bridge.postMessage({ generation: expected, token });
-          } else answer = native("background.observe", [expected, token]);
-        } catch (e) { return null; }
-        const watch = { token, generation: expected, waiting: true, ref: null };
-        Promise.resolve(answer).then((generation) => {
-          if (!watch.waiting) return;
-          watch.waiting = false;
-          // nil means cancellation. The same context generation is valid:
-          // WebKit can replace only the background, as during an idle wake.
-          if (!Number.isSafeInteger(generation) || generation < watch.generation) return;
-          workerGeneration = Math.max(workerGeneration, generation);
-          const port = watch.ref && watch.ref.deref();
-          if (port) workerDisconnect.get(port)?.(true);
-        }, () => { watch.waiting = false; });
-        return watch;
-      };
-      if (typeof document !== "undefined" && root.addEventListener) {
-        root.addEventListener("pagehide", (event) => {
-          if (!event.persisted) for (const watch of workerPorts) cancelWorkerWatch(watch);
-        });
-      }
-      if (typeof document !== "undefined" && runtime && typeof runtime.connect === "function") {
-        const track = (port, watch) => {
-          if (workerDisconnect.has(port)) return port;
-          watch = watch === undefined ? watchWorker() : watch;
-          if (watch) {
-            watch.ref = new WeakRef(port);
-            workerPorts.add(watch);
-            collectedWorkerPort?.register(port, watch, watch);
-          }
-          try { port.onMessage.addListener(() => { heard = Date.now(); }); } catch (e) {}
-          const disconnected = event(), post = port.postMessage, disconnect = port.disconnect;
-          let closed = false;
-          const release = () => {
-            if (!watch) return;
-            workerPorts.delete(watch);
-            collectedWorkerPort?.unregister(watch);
-            cancelWorkerWatch(watch);
-          };
-          const finish = (synthetic = false) => {
-            if (closed) return;
-            closed = true;
-            release();
-            if (synthetic) try { disconnect.call(port); } catch (e) {}
-            for (const f of [...disconnected.listeners]) {
-              try { f(port); } catch (e) { setTimeout(() => { throw e; }); }
-            }
-          };
-          port.onDisconnect.addListener(() => finish());
-          const set = (key, value) => Object.defineProperty(port, key, { value, configurable: true, writable: true });
-          set("onDisconnect", disconnected);
-          set("postMessage", (message) => {
-            if (closed) throw new Error("Attempting to use a disconnected port object");
-            checkWorker();
-            return post.call(port, message);
-          });
-          set("disconnect", () => {
-            if (closed) return;
-            closed = true;
-            release();
-            disconnect.call(port);
-          });
-          workerDisconnect.set(port, finish);
-          return port;
-        };
-        const connect = runtime.connect.bind(runtime);
-        put(runtime, "connect", (...args) => {
-          if (typeof args[0] === "string" && args[0] && args[0] !== runtime.id) return connect(...args);
-          checkWorker();
-          // WebKit selects the connection's background before the following
-          // observation reads its identity. An absent/loading background is
-          // bound to the next creation, never to a retired worker.
-          return track(connect(...args));
-        });
-        const incoming = runtime.onConnect;
-        if (incoming && typeof incoming.addListener === "function") {
-          const add = incoming.addListener.bind(incoming), remove = incoming.removeListener.bind(incoming);
-          const has = incoming.hasListener.bind(incoming), wrapped = new WeakMap();
-          put(incoming, "addListener", (listener) => {
-            if (typeof listener !== "function") return add(listener);
-            let wrapper = wrapped.get(listener);
-            if (!wrapper) { wrapper = (port) => listener(track(port)); wrapped.set(listener, wrapper); }
-            return add(wrapper);
-          });
-          put(incoming, "removeListener", (listener) => remove(wrapped.get(listener) || listener));
-          put(incoming, "hasListener", (listener) => has(wrapped.get(listener) || listener));
-        }
-      }
-
-      if (inContent) {
-        // A content script reads an extension page's frame as
-        // webkit-masked-url://hidden/, src and attribute alike, even a frame
-        // of its own extension that it put there itself. Chrome gives the
-        // address back, and code that posts to the frame with that address as
-        // the target origin throws instead (Affinity Pathfinder hands its
-        // panel the finished sign-in so). So an address of this extension
-        // that its scripts set is what src gives them back, and only that.
-        if (root.HTMLIFrameElement && runtime && typeof runtime.getURL === "function") {
-          const ownBase = runtime.getURL("");
-          const given = new WeakMap();
-          // One of the extension's pages in a frame that itself stands in
-          // an empty frame, as Similarweb's panel does: a frame with no
-          // address, out of reach of the site's styles, and the panel's
-          // page in a frame inside it. WebKit checks
-          // web_accessible_resources against the address of the frame just
-          // above (WebExtensionURLSchemeHandler), there about:blank, which
-          // no pattern matches: the page is refused without a word, the
-          // frame stays blank, and Similarweb, waiting for it to load,
-          // never slid its panel in — its button did nothing. Chrome
-          // checks against the site the empty frame has its origin from.
-          //
-          // A document opened by a script of another takes that one's
-          // address (document.open), in WebKit's own record of the frame
-          // too. So the empty frame is opened and closed from here, its
-          // content lifted out before and put back after: the same nodes,
-          // with all that was set on them. Put back, the frame inside
-          // loads again and is let through, checked against the site as
-          // Chrome checks it. Closing fires `load` on the empty frame once
-          // more, a moment later; the extension, which built its panel
-          // when it first loaded, would build a second: that one event
-          // stops here. Not from a script that is in an empty frame
-          // itself: its own address is no better.
-          const empty = (d) => !!d && /^about:(blank|srcdoc)/.test(d.URL);
-          const house = (frame) => {
-            if (!frame.isConnected) return false;
-            const d = frame.ownerDocument;
-            const above = d !== document && empty(d) && !empty(document) && d.defaultView && d.defaultView.frameElement;
-            if (!above) return true;
-            const content = d.documentElement;
-            const hush = (event) => { event.stopImmediatePropagation(); heard(); };
-            const heard = () => above.removeEventListener("load", hush, true);
-            above.addEventListener("load", hush, true);
-            setTimeout(heard, 2000);
-            try {
-              if (content) d.removeChild(content);
-              d.open();
-              d.close();
-            } catch (e) { heard(); }
-            try {
-              if (content && !content.parentNode) {
-                if (d.documentElement) d.replaceChild(content, d.documentElement); else d.appendChild(content);
-              }
-            } catch (e) {}
-            return true;
-          };
-          // Given its address before it is put in a document, more often
-          // than after: looked at once the script that did both is done,
-          // and a few times more for one put in later.
-          const settle = (frame, waits) => {
-            if (house(frame) || !waits.length) return;
-            setTimeout(() => settle(frame, waits.slice(1)), waits[0]);
-          };
-          const remember = (frame, value) => {
-            const address = String(value);
-            if (address.startsWith(ownBase)) given.set(frame, address); else given.delete(frame);
-            if (given.has(frame)) Promise.resolve().then(() => settle(frame, [0, 50, 250, 1000]));
-          };
-          const proto = HTMLIFrameElement.prototype;
-          const d = Object.getOwnPropertyDescriptor(proto, "src");
-          if (d && d.get && d.set && d.configurable) {
-            Object.defineProperty(proto, "src", Object.assign({}, d, {
-              get() {
-                const shown = d.get.call(this);
-                return given.has(this) && shown.startsWith("webkit-masked-url:") ? given.get(this) : shown;
-              },
-              set(value) { remember(this, value); d.set.call(this, value); },
-            }));
-            const setAttribute = Element.prototype.setAttribute;
-            Element.prototype.setAttribute = function (name, value) {
-              if (this instanceof HTMLIFrameElement && String(name).toLowerCase() === "src") remember(this, value);
-              return setAttribute.apply(this, arguments);
-            };
-          }
-        }
-        // A frame inside this extension's own page — its offscreen
-        // document reading a site, say — is part of that page's tab, and
-        // WebKit brings none of its messages to the page around it. So a
-        // copy goes by way of another of the extension's contexts, which
-        // hands it to the page (see offscreen.sendMessage). Only there: in a
-        // frame of a website, the page above is the website's, and a second
-        // send would only cost every message a round trip (#192).
-        const insideOwnPage = (() => {
-          try {
-            const above = location.ancestorOrigins;
-            return window !== window.top && !!above && above.length > 0 && above[above.length - 1] + "/" === runtime.getURL("");
-          } catch (e) { return false; }
-        })();
-        if (offscreenCapable && insideOwnPage && runtime && typeof runtime.sendMessage === "function") {
-          const send = runtime.sendMessage.bind(runtime);
-          let sequence = 0;
-          const prefix = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join("-");
-          put(runtime, "sendMessage", (...args) => {
-            const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
-            const options = args[1];
-            const isOptions = options == null || (typeof options === "object" && !Array.isArray(options)
-              && Object.keys(options).every((key) => key === "includeTlsChannelId"));
-            const explicit = args.length >= 3 || (args.length === 2 && typeof args[0] === "string" && !isOptions);
-            const own = !explicit || !args[0] || args[0] === runtime.id;
-            const original = send(...args);
-            let answer = original;
-            if (own && args.length) {
-              const relay = send({ __searchOffscreenRelay: true, token: prefix + ":" + (++sequence),
-                message: args[explicit ? 1 : 0] }).then((reply) => {
-                  if (reply && reply.relayError) throw new Error(reply.relayError);
-                  return reply && reply.handled ? reply.value : undefined;
-                });
-              // An empty native reply must not beat the parent document's
-              // reply. Preserve the first actual response from either route.
-              answer = new Promise((resolve, reject) => {
-                let left = 2, failure;
-                const done = (value) => {
-                  if (value !== undefined) resolve(value);
-                  if (--left === 0) failure ? reject(failure) : resolve(undefined);
-                };
-                for (const response of [original, relay]) response.then(done, (error) => { failure = error; done(); });
-              });
-            }
-            if (!callback) return answer;
-            answer.then(callback, (error) => withLastError(error, callback));
-          });
-        }
-        return;
-      }
-      /* Search: a content script's shim ends here */
 
       // An extension's page framed in a website, as Vimium's Vomnibar is:
       // its content script focuses the frame on a key press, and the page
@@ -4999,26 +5033,54 @@ enum ExtensionShims {
           const blind = seesTabs ? tabs.filter((t) => !t.url && t.index >= 0) : [];
           const placed = seesGroups ? tabs.filter((t) => t.index >= 0) : [];
           const unsure = quick && !blind.length && !placed.length ? [] : tabs.filter((t) => t.index >= 0 && !privacy.has(t.id));
-          const asked = unsure.length ? ask(unsure) : null;
-          if (!blind.length && !placed.length) return asked;
-          return Promise.all([asked, frames().then((known) => Promise.all([
-            blind.length && native("tabs.describe", [blind.map((t) => placeOf(t, known))]).then((info) => {
-              blind.forEach((t, i) => {
-                const d = info && info[i];
-                if (!d) return;
-                try {
-                  if (d.url) t.url = d.url;
-                  if (d.title && !t.title) t.title = d.title;
-                  if (d.favIconUrl && !t.favIconUrl) t.favIconUrl = d.favIconUrl;
-                } catch (e) {}
-              });
-            }, () => {}),
-            placed.length && native("tabs.groups", [placed.map((t) => placeOf(t, known))]).then((ids) => {
-              placed.forEach((t, i) => {
-                if (ids && typeof ids[i] === "number") try { t.groupId = ids[i]; } catch (e) {}
-              });
-            }, () => {}),
-          ]))]);
+          if (!blind.length && !placed.length && !unsure.length) return null;
+          if (!blind.length && !placed.length) return ask(unsure);
+          const targets = [];
+          const idxOf = new Map();
+          for (const group of [blind, placed, unsure]) {
+            for (const t of group) {
+              if (!idxOf.has(t)) { idxOf.set(t, targets.length); targets.push(t); }
+            }
+          }
+          return frames().then((known) =>
+            native("tabs.mend", [{
+              places: targets.map((t) => placeOf(t, known)),
+              describe: blind.length > 0,
+              groups: placed.length > 0,
+              private: unsure.length > 0,
+            }]).then((res) => {
+              if (!res || typeof res !== "object") return;
+              if (blind.length && Array.isArray(res.described)) {
+                for (const t of blind) {
+                  const d = res.described[idxOf.get(t)];
+                  if (!d) continue;
+                  try {
+                    if (d.url) t.url = d.url;
+                    if (d.title && !t.title) t.title = d.title;
+                    if (d.favIconUrl && !t.favIconUrl) t.favIconUrl = d.favIconUrl;
+                  } catch (e) {}
+                }
+              }
+              if (placed.length && Array.isArray(res.groups)) {
+                for (const t of placed) {
+                  const g = res.groups[idxOf.get(t)];
+                  if (typeof g === "number") try { t.groupId = g; } catch (e) {}
+                }
+              }
+              if (unsure.length) {
+                if (privacy.size > 1000) privacy.clear();
+                if (!res.anyPrivate) {
+                  for (const t of unsure) privacy.set(t.id, false);
+                } else if (Array.isArray(res.privates)) {
+                  for (const t of unsure) {
+                    if (res.privates[idxOf.get(t)] !== true) continue;
+                    privacy.set(t.id, true);
+                    try { t.incognito = true; } catch (e) {}
+                  }
+                }
+              }
+            }, () => {})
+          );
         };
         // A window's tabs, when it came with them; never the window, which
         // has a numeric id too but no place in a row.
@@ -6443,6 +6505,73 @@ enum ExtensionShims {
     /// A tab's icon for favIconUrl: the picture the tab wears, as a small
     /// PNG. Search keeps icons as pictures, not addresses, and Chrome's
     /// favIconUrl may be a data: URL. Made once per site and kept.
+    @MainActor
+    struct WindowTabLookup {
+        private let entries: [(browser: Browser, frame: CGRect, tabs: [Tab])]
+        private let singleBrowser: Browser?
+        private let singleTabs: [Tab]
+
+        init(context: WKWebExtensionContext, owner: Extensions) {
+            let browsers = Browsers.all
+            var list: [(browser: Browser, frame: CGRect, tabs: [Tab])] = []
+            list.reserveCapacity(browsers.count)
+            for browser in browsers {
+                guard let nsWindow = browser.window else { continue }
+                let window = nsWindow.frame
+                let height = (nsWindow.screen ?? NSScreen.main)?.frame.height ?? 0
+                let flipped = CGRect(x: window.minX, y: height - window.maxY, width: window.width, height: window.height)
+                list.append((browser, flipped, owner.windowTabs(of: browser, for: context)))
+            }
+            entries = list
+            if browsers.count <= 1 {
+                singleBrowser = browsers.first
+                singleTabs = owner.windowTabs(for: context)
+            } else {
+                singleBrowser = nil
+                singleTabs = []
+            }
+        }
+
+        func locate(_ place: Any?) -> (tab: Tab, browser: Browser?)? {
+            let spec = place as? [String: Any]
+            guard let index = (place as? NSNumber)?.intValue ?? (spec?["i"] as? NSNumber)?.intValue else { return nil }
+            if let w = spec?["w"] as? [String: Any],
+               let left = (w["left"] as? NSNumber)?.doubleValue,
+               let top = (w["top"] as? NSNumber)?.doubleValue,
+               let width = (w["width"] as? NSNumber)?.doubleValue,
+               let height = (w["height"] as? NSNumber)?.doubleValue {
+                var matches: [(tab: Tab, browser: Browser)] = []
+                for entry in entries {
+                    let f = entry.frame
+                    if abs(f.minX - left) <= 2 && abs(f.minY - top) <= 2
+                        && abs(f.width - width) <= 2 && abs(f.height - height) <= 2,
+                       entry.tabs.indices.contains(index) {
+                        matches.append((entry.tabs[index], entry.browser))
+                    }
+                }
+                if matches.count == 1 { return (matches[0].tab, matches[0].browser) }
+                guard matches.count > 1, let address = spec?["u"] as? String else { return nil }
+                let blank = address.isEmpty || address == "about:blank"
+                let same = matches.filter { blank ? $0.tab.isBlank : $0.tab.address?.absoluteString == address }
+                return same.count == 1 ? (same[0].tab, same[0].browser) : nil
+            }
+            guard let singleBrowser else { return nil }
+            return singleTabs.indices.contains(index) ? (singleTabs[index], singleBrowser) : nil
+        }
+    }
+
+    private static let iso8601 = ISO8601DateFormatter()
+
+    private static func describeTab(_ tab: Tab, for id: String) -> [String: Any] {
+        if let url = tab.address, let scheme = url.scheme?.lowercased(),
+           [Extensions.scheme, Extensions.formerScheme].contains(scheme), url.host() != id {
+            return ["url": "", "title": ""]
+        }
+        var described: [String: Any] = ["url": tab.address?.absoluteString ?? "", "title": tab.title]
+        if let icon = favIconURL(tab) { described["favIconUrl"] = icon }
+        return described
+    }
+
     /// A tab as the shim names it: `i`, its place in its window's row as
     /// extensions see it, and `w`, that window's frame from windows.getAll()
     /// (see Extensions.tab(windowFrame:index:)). A bare number, or no frame,
@@ -6572,16 +6701,12 @@ enum ExtensionShims {
             return kids.enumerated().map { node($1, parent: key, index: $0, deep: false) }
         case "bookmarks.get":
             let keys = (first as? [String]) ?? (first as? String).map { [$0] } ?? []
-            // The root and the bar answer too: every top-level bookmark names
-            // "1" as its parent, and sync extensions such as Floccus walk
-            // parentId up with get until a node has none.
-            // An id that names nothing is an error, as in Chrome, not an empty
-            // answer: Floccus asks for Firefox's "root________" and falls back
-            // to getTree only when that fails.
+            let roots = browser.bookmarks.roots
+            let map = keys.count > 1 ? bookmarkIndex(roots) : nil
             return try keys.map { key in
-                if key == "0" { return root(browser.bookmarks.roots, deep: false) }
-                if key == "1" { return bar(browser.bookmarks.roots, deep: false) }
-                guard let hit = find(key, in: browser.bookmarks.roots) else {
+                if key == "0" { return root(roots, deep: false) }
+                if key == "1" { return bar(roots, deep: false) }
+                guard let hit = map?[key] ?? find(key, in: roots) else {
                     throw Unsupported(what: "Can't find bookmark for id.")
                 }
                 return node(hit.node, parent: hit.parent, index: hit.index, deep: false)
@@ -6666,8 +6791,13 @@ enum ExtensionShims {
             let spec = first as? [String: Any] ?? [:]
             let start = Date(timeIntervalSince1970: (spec["startTime"] as? Double ?? 0) / 1000)
             let end = Date(timeIntervalSince1970: (spec["endTime"] as? Double ?? 0) / 1000)
-            for trace in browser.history.everything() where trace.last >= start && trace.last <= end {
-                browser.history.forget(trace.key)
+            let all = browser.history.everything()
+            if !all.contains(where: { $0.last > end }) {
+                browser.history.forget(since: start)
+            } else {
+                for trace in all where trace.last >= start && trace.last <= end {
+                    browser.history.forget(trace.key)
+                }
             }
             return nil
         case "history.deleteAll":
@@ -6697,7 +6827,7 @@ enum ExtensionShims {
             return browser.loot.kept.enumerated().map { index, keep in
                 ["id": index + 1, "url": keep.url.absoluteString, "finalUrl": keep.url.absoluteString,
                  "filename": keep.path, "state": "complete", "exists": keep.stillThere,
-                 "startTime": ISO8601DateFormatter().string(from: keep.date), "mime": ""] as [String: Any]
+                 "startTime": iso8601.string(from: keep.date), "mime": ""] as [String: Any]
             }
         case "downloads.open", "downloads.show":
             guard let index = first as? Int, browser.loot.kept.indices.contains(index - 1) else { return nil }
@@ -7196,6 +7326,7 @@ enum ExtensionShims {
             let detail = missing.isEmpty ? "Until you remove the extension." : missing.map(\.rawValue).sorted().joined(separator: ", ")
             guard await owner.ask(question, detail: detail, context: context) else { return false }
             for permission in missing { context.setPermissionStatus(.grantedExplicitly, for: permission) }
+            owner.refreshContextCapabilities()
             for pattern in unreached { Extensions.grant(pattern, in: context) }
             Extensions.fence(context)
             return true
@@ -7224,31 +7355,47 @@ enum ExtensionShims {
             return true
 
         // MARK: tabs, by where they are in the row
+        case "tabs.mend":
+            let spec = first as? [String: Any] ?? [:]
+            let places = spec["places"] as? [Any] ?? []
+            let wantDescribe = (spec["describe"] as? Bool == true) && context.hasPermission(.tabs)
+            let wantGroups = (spec["groups"] as? Bool == true) && allowed(id, context: context).contains("tabGroups")
+            let wantPrivate = spec["private"] as? Bool == true
+            let anyPrivate = wantPrivate && Browsers.all.contains { $0.tabs.contains { $0.shy && owner.seen($0, for: context) } }
+            var out: [String: Any] = ["anyPrivate": anyPrivate]
+            guard wantDescribe || wantGroups || anyPrivate else { return out }
+            let lookup = WindowTabLookup(context: context, owner: owner)
+            let hits = places.map { lookup.locate($0) }
+            if wantDescribe {
+                out["described"] = hits.map { hit -> Any in
+                    guard let tab = hit?.tab else { return NSNull() }
+                    return describeTab(tab, for: id)
+                }
+            }
+            if wantGroups {
+                out["groups"] = hits.map { hit -> Int in
+                    guard let tab = hit?.tab, let home = hit?.browser ?? owner.browser(of: tab),
+                          let group = home.group(of: tab) else { return -1 }
+                    return TabGroup.number(group)
+                }
+            }
+            if anyPrivate {
+                out["privates"] = hits.map { hit -> Any in hit.map { $0.tab.shy } ?? NSNull() }
+            }
+            return out
         case "tabs.describe":
             let places: [Any] = first as? [Any] ?? []
+            let lookup = WindowTabLookup(context: context, owner: owner)
             return places.map { place -> Any in
-                guard let tab = located(place, context: context, owner: owner) else { return NSNull() }
-                // Another extension's page stays blank, as WebKit keeps it
-                // (see the refusal in Extensions.load); its own are its own.
-                if let url = tab.address, let scheme = url.scheme?.lowercased(),
-                   [Extensions.scheme, Extensions.formerScheme].contains(scheme), url.host() != id {
-                    return ["url": "", "title": ""]
-                }
-                var described: [String: Any] = ["url": tab.address?.absoluteString ?? "", "title": tab.title]
-                if let icon = favIconURL(tab) { described["favIconUrl"] = icon }
-                return described
+                guard let tab = lookup.locate(place)?.tab else { return NSNull() }
+                return describeTab(tab, for: id)
             }
-        // Which of these places hold a private tab, for the shim's incognito
-        // (`privacy` in the script); with no places, whether this extension
-        // sees any. Only tabs it sees are found, so one not let in learns
-        // nothing.
         case "tabs.private":
             guard let places = first as? [Any] else {
                 return Browsers.all.contains { $0.tabs.contains { $0.shy && owner.seen($0, for: context) } }
             }
-            // A place that finds no tab says so (null), for a caller that
-            // has to count "not known" as private (see inPrivateTab).
-            return places.map { place -> Any in located(place, context: context, owner: owner).map { $0.shy } ?? NSNull() }
+            let lookup = WindowTabLookup(context: context, owner: owner)
+            return places.map { place -> Any in lookup.locate(place).map { $0.tab.shy } ?? NSNull() }
         case "tabs.move", "tabs.discard", "tabs.activate":
             guard let tab = located(first, context: context, owner: owner), let browser = owner.browser(of: tab) else { throw Unsupported(what: "No tab there") }
             let visible = owner.visibleTabs(of: browser, for: context)
@@ -7386,9 +7533,11 @@ enum ExtensionShims {
         // tab is never shown.
         case "tabs.groups":
             let places: [Any] = first as? [Any] ?? []
+            let lookup = WindowTabLookup(context: context, owner: owner)
             return places.map { place -> Int in
-                guard let tab = located(place, context: context, owner: owner),
-                      let home = owner.browser(of: tab), let group = home.group(of: tab) else { return -1 }
+                guard let hit = lookup.locate(place),
+                      let home = hit.browser ?? owner.browser(of: hit.tab),
+                      let group = home.group(of: hit.tab) else { return -1 }
                 return TabGroup.number(group)
             }
         // A group's number is the extension's in every window, as in
@@ -7625,7 +7774,7 @@ enum ExtensionShims {
         if what["history"] == true, origins == nil {
             // Tabs Backups kept copies of are history too, whatever the range.
             await MainActor.run { Backups.wipe() }
-            for trace in browser.history.everything() where trace.last >= since { browser.history.forget(trace.key) }
+            browser.history.forget(since: since)
             Shared.forgetDownloadAddresses(of: browser.profileID)
         }
     }
@@ -7686,14 +7835,46 @@ enum ExtensionShims {
 
     private typealias Hit = (node: Bookmark, parent: String, index: Int)
 
-    private static func flat(_ nodes: [Bookmark], parent: String = "1") -> [Hit] {
-        nodes.enumerated().flatMap { index, n -> [Hit] in
-            [(n, parent, index)] + flat(n.children ?? [], parent: n.id.uuidString)
+    private static func appendFlat(_ nodes: [Bookmark], parent: String, into out: inout [Hit]) {
+        for (index, n) in nodes.enumerated() {
+            out.append((n, parent, index))
+            if let children = n.children, !children.isEmpty {
+                appendFlat(children, parent: n.id.uuidString, into: &out)
+            }
         }
     }
 
-    private static func find(_ key: String, in nodes: [Bookmark]) -> Hit? {
-        flat(nodes).first { $0.node.id.uuidString == key }
+    private static func flat(_ nodes: [Bookmark], parent: String = "1") -> [Hit] {
+        var out: [Hit] = []
+        appendFlat(nodes, parent: parent, into: &out)
+        return out
+    }
+
+    private static func appendBookmarkIndex(_ nodes: [Bookmark], parent: String, into out: inout [String: Hit]) {
+        for (index, n) in nodes.enumerated() {
+            let key = n.id.uuidString
+            out[key] = (n, parent, index)
+            if let children = n.children, !children.isEmpty {
+                appendBookmarkIndex(children, parent: key, into: &out)
+            }
+        }
+    }
+
+    private static func bookmarkIndex(_ nodes: [Bookmark]) -> [String: Hit] {
+        var out: [String: Hit] = [:]
+        appendBookmarkIndex(nodes, parent: "1", into: &out)
+        return out
+    }
+
+    private static func find(_ key: String, in nodes: [Bookmark], parent: String = "1") -> Hit? {
+        for (index, n) in nodes.enumerated() {
+            let id = n.id.uuidString
+            if id == key { return (n, parent, index) }
+            if let children = n.children, !children.isEmpty, let hit = find(key, in: children, parent: id) {
+                return hit
+            }
+        }
+        return nil
     }
 
     private static func node(_ n: Bookmark, parent: String, index: Int, deep: Bool) -> [String: Any] {
