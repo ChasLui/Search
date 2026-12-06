@@ -228,9 +228,12 @@ extension Browser {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.httpCookieStorage = nil
             configuration.httpShouldSetCookies = false
+            configuration.httpCookieAcceptPolicy = .never
             configuration.urlCache = nil
             configuration.urlCredentialStorage = nil
             configuration.timeoutIntervalForRequest = 30
+            configuration.timeoutIntervalForResource = 60
+            configuration.httpMaximumConnectionsPerHost = 4
             ProxyNetwork.stamp(configuration)
             return URLSession(configuration: configuration)
         }
@@ -239,8 +242,8 @@ extension Browser {
     /// The most a copied picture may weigh, and the most pixels it may
     /// unpack to: a small file can claim to be enormous, and it is this
     /// process that would decode it.
-    private static let largestImage = 50_000_000
-    private static let mostPixels = 100_000_000
+    private nonisolated static let largestImage = 50_000_000
+    private nonisolated static let mostPixels = 100_000_000
 
     /// The menu itself, popped where the pointer already is — the click that
     /// asked for this one happened a moment ago, in JavaScript, with no
@@ -295,7 +298,12 @@ extension Browser {
     /// promise doesn't always give it back on a paste.
     func copyImage(at url: URL, in tab: Tab) {
         Task {
-            guard let data = await imageData(at: url, in: tab), Browser.reasonable(data), let image = NSImage(data: data) else {
+            guard let data = await imageData(at: url, in: tab) else {
+                announce("Couldn't copy that image")
+                return
+            }
+            let valid = await Task.detached(priority: .userInitiated) { Browser.reasonable(data) }.value
+            guard valid, let image = NSImage(data: data) else {
                 announce("Couldn't copy that image")
                 return
             }
@@ -311,7 +319,13 @@ extension Browser {
     /// no URLSession can reach: it is read there, in Search's own world, in
     /// the frame it was right-clicked in (idea 179).
     func imageData(at url: URL, in tab: Tab) async -> Data? {
-        guard url.scheme?.lowercased() == "blob" else {
+        let scheme = url.scheme?.lowercased()
+        if scheme == "data" {
+            return await Task.detached(priority: .userInitiated) {
+                Browser.decodeDataURL(url, limit: Browser.largestImage)
+            }.value
+        }
+        guard scheme == "blob" else {
             return await ImageFetch(url, limit: Browser.largestImage).data(over: Browser.fetcher)
         }
         guard let web = tab.built else { return nil }
@@ -335,7 +349,30 @@ extension Browser {
                 done.resume(returning: try? result.get())
             }
         }
-        return (answer as? String).flatMap { Data(base64Encoded: $0) }
+        guard let encoded = answer as? String else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            guard let decoded = Data(base64Encoded: encoded), decoded.count <= Browser.largestImage else { return nil }
+            return decoded
+        }.value
+    }
+
+    nonisolated static func decodeDataURL(_ url: URL, limit: Int) -> Data? {
+        let raw = url.absoluteString
+        guard raw.lowercased().hasPrefix("data:"), let comma = raw.firstIndex(of: ",") else { return nil }
+        let meta = raw[raw.index(raw.startIndex, offsetBy: 5)..<comma]
+        let payload = String(raw[raw.index(after: comma)...])
+        let parts = meta.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        let isBase64 = parts.last == "base64"
+        let decoded: Data?
+        if isBase64 {
+            let text = (payload.removingPercentEncoding ?? payload).filter { !$0.isWhitespace }
+            guard (text.utf8.count / 4) * 3 <= limit + 3 else { return nil }
+            decoded = Data(base64Encoded: text)
+        } else {
+            decoded = (payload.removingPercentEncoding ?? payload).data(using: .utf8)
+        }
+        guard let decoded, !decoded.isEmpty, decoded.count <= limit else { return nil }
+        return decoded
     }
 
     /// A picture this process may decode: one of its frames at most
@@ -385,8 +422,14 @@ private final class ImageMenuItem: NSMenuItem {
 private final class ImageFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let url: URL
     private let limit: Int
+    private let lock = NSLock()
     private var received = Data()
+    private var task: URLSessionDataTask?
     private var done: CheckedContinuation<Data?, Never>?
+    private var finished = false
+    private var cancelled = false
+    private var exceeded = false
+    private var retainSelf: ImageFetch?
 
     init(_ url: URL, limit: Int) {
         self.url = url
@@ -394,32 +437,102 @@ private final class ImageFetch: NSObject, URLSessionDataDelegate, @unchecked Sen
     }
 
     func data(over session: URLSession) async -> Data? {
-        await withCheckedContinuation { continuation in
-            done = continuation
-            let task = session.dataTask(with: url)
-            task.delegate = self
-            task.resume()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if cancelled {
+                    finished = true
+                    lock.unlock()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                request.httpShouldHandleCookies = false
+                let dataTask = session.dataTask(with: request)
+                self.task = dataTask
+                self.done = continuation
+                self.retainSelf = self
+                lock.unlock()
+                dataTask.delegate = self
+                dataTask.resume()
+            }
+        } onCancel: {
+            lock.lock()
+            cancelled = true
+            let current = task
+            let cont = takeLocked()
+            lock.unlock()
+            current?.cancel()
+            cont?.resume(returning: nil)
         }
+    }
+
+    private func takeLocked() -> CheckedContinuation<Data?, Never>? {
+        guard !finished else { return nil }
+        finished = true
+        let cont = done
+        done = nil
+        task = nil
+        retainSelf = nil
+        return cont
     }
 
     func urlSession(
         _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
         let fine = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? true
-        completionHandler(fine && response.expectedContentLength <= Int64(limit) ? .allow : .cancel)
+        guard fine, response.expectedContentLength <= Int64(limit) else {
+            exceeded = true
+            let cont = takeLocked()
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(returning: nil)
+            return
+        }
+        if response.expectedContentLength > 0 {
+            received.reserveCapacity(Int(response.expectedContentLength))
+        }
+        lock.unlock()
+        completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        received.append(data)
-        if received.count > limit {
-            received = Data()
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
             dataTask.cancel()
+            return
         }
+        if received.count + data.count > limit {
+            exceeded = true
+            received = Data()
+            let cont = takeLocked()
+            lock.unlock()
+            dataTask.cancel()
+            cont?.resume(returning: nil)
+            return
+        }
+        received.append(data)
+        lock.unlock()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        done?.resume(returning: error == nil && !received.isEmpty ? received : nil)
-        done = nil
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        let result = error == nil && !exceeded && !received.isEmpty ? received : nil
+        received = Data()
+        let cont = takeLocked()
+        lock.unlock()
+        cont?.resume(returning: result)
     }
 }

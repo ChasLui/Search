@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Settings › General › Suggestions from your search engine (idea 347): the
@@ -15,6 +16,7 @@ enum EngineSuggest {
     static let most = 6
     /// Longer than this, it is a paragraph or a paste, not a search.
     static let longest = 80
+    static let maxBytes = 64 * 1024
 
     /// Where each engine answers, OpenSearch's JSON ["words", ["…", …]],
     /// each checked with a real request on 20 Oct 2026. A custom engine has
@@ -180,13 +182,166 @@ enum EngineSuggest {
             }
         }
     }
+
+    static func fetchAndParse(url: URL, words: String, session: URLSession = EngineSuggest.session) async throws -> [String]? {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: patience)
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json, text/javascript;q=0.9", forHTTPHeaderField: "Accept")
+        guard let data = try await SuggestDataReader(limit: maxBytes).run(request: request, over: session) else {
+            return nil
+        }
+        return parse(data, asked: words)
+    }
+
+    private final class SuggestDataReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let limit: Int
+        private let lock = NSLock()
+        private var buffer = Data()
+        private var task: URLSessionDataTask?
+        private var continuation: CheckedContinuation<Data?, Error>?
+        private var finished = false
+        private var cancelled = false
+        private var retainSelf: SuggestDataReader?
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        func run(request: URLRequest, over session: URLSession) async throws -> Data? {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { cont in
+                    lock.lock()
+                    if cancelled {
+                        finished = true
+                        lock.unlock()
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    let dataTask = session.dataTask(with: request)
+                    self.task = dataTask
+                    self.continuation = cont
+                    self.retainSelf = self
+                    lock.unlock()
+                    dataTask.delegate = self
+                    dataTask.resume()
+                }
+            } onCancel: {
+                lock.lock()
+                cancelled = true
+                let current = task
+                let cont = takeLocked()
+                lock.unlock()
+                current?.cancel()
+                cont?.resume(throwing: CancellationError())
+            }
+        }
+
+        private func takeLocked() -> CheckedContinuation<Data?, Error>? {
+            guard !finished else { return nil }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            task = nil
+            retainSelf = nil
+            return cont
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
+                completionHandler(.performDefaultHandling, nil)
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  response.expectedContentLength <= Int64(limit) else {
+                let cont = takeLocked()
+                lock.unlock()
+                completionHandler(.cancel)
+                cont?.resume(returning: nil)
+                return
+            }
+            if response.expectedContentLength > 0 {
+                buffer.reserveCapacity(Int(response.expectedContentLength))
+            }
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            if buffer.count + data.count > limit {
+                buffer = Data()
+                let cont = takeLocked()
+                lock.unlock()
+                dataTask.cancel()
+                cont?.resume(returning: nil)
+                return
+            }
+            buffer.append(data)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            let data = buffer
+            buffer = Data()
+            let cont = takeLocked()
+            lock.unlock()
+            guard let cont else { return }
+            if let error {
+                cont.resume(throwing: error)
+            } else {
+                cont.resume(returning: data)
+            }
+        }
+    }
 }
 
 /// One question at a time: each new one waits out the pause and cancels
 /// the one before, so an answer to "coff" never lands on "coffee".
 @MainActor
 final class EngineSuggester {
+    private struct CacheEntry {
+        let words: [String]
+        let expires: Date
+    }
+
+    private let customSession: URLSession?
     private var task: Task<Void, Never>?
+    private var activeURL: URL?
+    private var activeAnswer: (@MainActor ([String]) -> Void)?
+    private var cache: [String: CacheEntry] = [:]
+    private var cacheOrder: [String] = []
+    private var lastTestEndpoint: String?
+    private var cancellables: Set<AnyCancellable> = []
+    private static let cacheLimit = 64
+    private static let cacheTTL: TimeInterval = 60
+
     /// Which question is the latest, so one that finished late doesn't
     /// forget the one after it.
     private var round = 0
@@ -195,23 +350,88 @@ final class EngineSuggester {
     private(set) var cancelled = 0
     private(set) var tooSlow = 0
 
-    func ask(_ url: URL, words: String, then answer: @escaping @MainActor ([String]) -> Void) {
+    init(session: URLSession? = nil) {
+        self.customSession = session
+        self.lastTestEndpoint = EngineSuggest.testEndpoint
+        Shared.prefs.$engineSuggests.dropFirst().sink { [weak self] _ in self?.clearCache() }.store(in: &cancellables)
+        Shared.prefs.$engine.dropFirst().sink { [weak self] _ in self?.clearCache() }.store(in: &cancellables)
+        Shared.prefs.$customSuggest.dropFirst().sink { [weak self] _ in self?.clearCache() }.store(in: &cancellables)
+        BrowserProxy.shared.$value.dropFirst().sink { [weak self] _ in self?.clearCache() }.store(in: &cancellables)
+    }
+
+    func clearCache() {
+        cache.removeAll(keepingCapacity: false)
+        cacheOrder.removeAll(keepingCapacity: false)
+    }
+
+    private func cached(for key: String, now: Date) -> [String]? {
+        guard let entry = cache[key] else { return nil }
+        guard entry.expires > now else {
+            cache.removeValue(forKey: key)
+            cacheOrder.removeAll { $0 == key }
+            return nil
+        }
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        return entry.words
+    }
+
+    private func store(_ key: String, words: [String], now: Date) {
+        cache[key] = CacheEntry(words: words, expires: now.addingTimeInterval(Self.cacheTTL))
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        while cacheOrder.count > Self.cacheLimit {
+            let evicted = cacheOrder.removeFirst()
+            cache.removeValue(forKey: evicted)
+        }
+    }
+
+    func ask(_ url: URL, words: String, cacheable: Bool = true, then answer: @escaping @MainActor ([String]) -> Void) {
+        let currentEndpoint = EngineSuggest.testEndpoint
+        if currentEndpoint != lastTestEndpoint {
+            lastTestEndpoint = currentEndpoint
+            clearCache()
+        }
+        let key = url.absoluteString
+        let now = Date()
+        if cacheable, let hit = cached(for: key, now: now) {
+            stop()
+            round += 1
+            answer(hit)
+            return
+        }
+        if task != nil, activeURL == url {
+            activeAnswer = answer
+            return
+        }
         stop()
         round += 1
         let mine = round
+        activeURL = url
+        activeAnswer = answer
+        let session = customSession
         task = Task { [weak self] in
-            defer { if let self, self.round == mine { self.task = nil } }
+            defer {
+                if let self, self.round == mine {
+                    self.task = nil
+                    self.activeURL = nil
+                    self.activeAnswer = nil
+                }
+            }
             do { try await Task.sleep(for: EngineSuggest.pause) } catch { return }
+            guard !Task.isCancelled else { return }
             self?.asked += 1
-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: EngineSuggest.patience)
-            request.httpShouldHandleCookies = false
-            request.setValue("application/json, text/javascript;q=0.9", forHTTPHeaderField: "Accept")
             do {
-                let (data, response) = try await EngineSuggest.session.data(for: request)
-                guard !Task.isCancelled, let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
-                let words = EngineSuggest.parse(data, asked: words)
-                guard !Task.isCancelled else { return }
-                answer(words)
+                let parsed = try await EngineSuggest.fetchAndParse(
+                    url: url,
+                    words: words,
+                    session: session ?? EngineSuggest.session
+                )
+                guard !Task.isCancelled, let parsed, let self, self.round == mine else { return }
+                if cacheable {
+                    self.store(key, words: parsed, now: Date())
+                }
+                self.activeAnswer?(parsed)
             } catch let error as URLError where error.code == .timedOut {
                 self?.tooSlow += 1
             } catch {}
@@ -221,6 +441,8 @@ final class EngineSuggester {
     /// Nothing is waiting any more: the field emptied, or went away, or what
     /// is in it isn't to be sent.
     func stop() {
+        activeURL = nil
+        activeAnswer = nil
         guard let task else { return }
         task.cancel()
         cancelled += 1

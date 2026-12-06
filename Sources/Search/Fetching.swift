@@ -1,4 +1,6 @@
 import AppKit
+import Darwin
+import os
 import SwiftUI
 import WebKit
 
@@ -23,9 +25,9 @@ final class FetchEntry: ObservableObject, Identifiable {
     let id = UUID()
     @Published private(set) var state: State = .downloading
     @Published private(set) var name: String
-    @Published private(set) var fraction: Double?
-    @Published private(set) var completedBytes: Int64 = 0
-    @Published private(set) var totalBytes: Int64 = 0
+    private(set) var fraction: Double?
+    private(set) var completedBytes: Int64 = 0
+    private(set) var totalBytes: Int64 = 0
     @Published private(set) var errorDescription: String?
     /// Still downloading, but nothing has come in for `stallAfter`: a
     /// server gone quiet or a connection dropped without an error, which
@@ -33,12 +35,15 @@ final class FetchEntry: ObservableObject, Identifiable {
     @Published private(set) var stalled = false
     var stallAfter: TimeInterval = 10
     private var stallWatch: Task<Void, Never>?
+    private var stallWatchID = UUID()
+    private var lastActivity = ContinuousClock.now
 
     private struct PartialFileVersion: Equatable {
         let volume: UInt64
         let inode: UInt64
-        let size: UInt64
-        let modified: Date
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
     }
 
     /// What the row says while WebKit is stopping it.
@@ -107,32 +112,54 @@ final class FetchEntry: ObservableObject, Identifiable {
         errorDescription = nil
         state = .downloading
         self.operationID = UUID()
+        stallWatch?.cancel()
+        stallWatch = nil
         watchForStall()
     }
 
-    /// Starts the count again from now; each byte that comes in calls it.
     private func watchForStall() {
-        stallWatch?.cancel()
+        lastActivity = .now
         if stalled { stalled = false }
-        let wait = stallAfter
+        guard stallWatch == nil else { return }
+        let token = UUID()
+        stallWatchID = token
         stallWatch = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(wait))
-            guard !Task.isCancelled, let self, self.state == .downloading else { return }
-            self.stalled = true
+            defer {
+                if let self, self.stallWatchID == token {
+                    self.stallWatch = nil
+                }
+            }
+            while !Task.isCancelled {
+                guard let self, self.state == .downloading else { return }
+                let deadline = self.lastActivity + .seconds(self.stallAfter)
+                let now = ContinuousClock.now
+                if now >= deadline {
+                    self.stalled = true
+                    return
+                }
+                do {
+                    try await Task.sleep(for: now.duration(to: deadline))
+                } catch {
+                    return
+                }
+            }
         }
     }
 
     func record(_ progress: Progress, trackFile: Bool = true) {
-        // Set only on a change: each one draws the download's row again.
         let completed = max(0, progress.completedUnitCount)
         let total = max(0, progress.totalUnitCount)
-        if completedBytes != completed {
-            completedBytes = completed
-            if state == .downloading { watchForStall() }
-        }
-        if totalBytes != total { totalBytes = total }
         let now = total > 0 ? min(1, max(0, Double(completed) / Double(total))) : nil
-        if fraction != now { fraction = now }
+        let bytesMoved = completedBytes != completed
+        if bytesMoved || totalBytes != total || fraction != now {
+            objectWillChange.send()
+            completedBytes = completed
+            totalBytes = total
+            fraction = now
+        }
+        if bytesMoved, state == .downloading {
+            watchForStall()
+        }
         if trackFile { trackPartialFile() }
     }
 
@@ -191,6 +218,9 @@ final class FetchEntry: ObservableObject, Identifiable {
     func stopped(_ action: StopAction, data: Data?) {
         download = nil
         pendingStop = nil
+        stallWatch?.cancel()
+        stallWatch = nil
+        if stalled { stalled = false }
         resumeData = action == .pause ? data : nil
         if action == .cancel {
             clear()
@@ -210,6 +240,9 @@ final class FetchEntry: ObservableObject, Identifiable {
     func failed(_ error: Error, resumeData: Data?) {
         download = nil
         pendingStop = nil
+        stallWatch?.cancel()
+        stallWatch = nil
+        if stalled { stalled = false }
         // Resuming picks up the same partial file, so a failure writing that
         // file would only fail again: Retry starts it fresh instead.
         self.resumeData = Self.failedWritingFile(error) ? nil : resumeData
@@ -239,12 +272,16 @@ final class FetchEntry: ObservableObject, Identifiable {
     }
 
     func resetProgress() {
-        fraction = 0
-        completedBytes = 0
-        totalBytes = 0
+        if fraction != 0 || completedBytes != 0 || totalBytes != 0 {
+            objectWillChange.send()
+            fraction = 0
+            completedBytes = 0
+            totalBytes = 0
+        }
     }
 
     func clear() {
+        objectWillChange.send()
         resumeData = nil
         request = nil
         webView = nil
@@ -257,6 +294,7 @@ final class FetchEntry: ObservableObject, Identifiable {
         operationID = UUID()
         errorDescription = nil
         stallWatch?.cancel()
+        stallWatch = nil
         stalled = false
         fraction = nil
         completedBytes = 0
@@ -299,22 +337,21 @@ final class FetchEntry: ObservableObject, Identifiable {
     }
 
     private func trackPartialFile() {
-        guard completedBytes > 0, destinationWasAbsent == true, let destination,
+        guard partialFileVersion == nil, completedBytes > 0, destinationWasAbsent == true, let destination,
               let current = Self.partialFileVersion(at: destination) else { return }
-        if let previous = partialFileVersion,
-           (previous.volume != current.volume || previous.inode != current.inode) {
-            return
-        }
         partialFileVersion = current
     }
 
     private static func partialFileVersion(at url: URL) -> PartialFileVersion? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let volume = (attributes[.systemNumber] as? NSNumber)?.uint64Value,
-              let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
-              let size = (attributes[.size] as? NSNumber)?.uint64Value,
-              let modified = attributes[.modificationDate] as? Date else { return nil }
-        return PartialFileVersion(volume: volume, inode: inode, size: size, modified: modified)
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return nil }
+        return PartialFileVersion(
+            volume: UInt64(st.st_dev),
+            inode: UInt64(st.st_ino),
+            size: Int64(st.st_size),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
     }
 }
 
@@ -459,7 +496,16 @@ final class Fetches: ObservableObject {
         gauge.done = false
         gauge.showing = true
         item.watch = download.progress.observe(\.fractionCompleted) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.measureSoon() }
+            guard let self else { return }
+            let shouldDispatch = self.measureGate.withLock { scheduled -> Bool in
+                if scheduled { return false }
+                scheduled = true
+                return true
+            }
+            guard shouldDispatch else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.measureSoon()
+            }
         }
         measure()
         return true
@@ -717,14 +763,17 @@ final class Fetches: ObservableObject {
     /// times a second at most, each time with the file checked on disk. The
     /// first change at once: it is what claims the file being written, and a
     /// download that fails in its first moments is resumed from that file.
+    private let measureGate = OSAllocatedUnfairLock(initialState: false)
     private var measuring = false
     private func measureSoon() {
         guard !measuring else { return }
         measure()
         measuring = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            self?.measuring = false
-            self?.measure()
+            guard let self else { return }
+            self.measuring = false
+            self.measureGate.withLock { $0 = false }
+            self.measure()
         }
     }
 

@@ -30,8 +30,47 @@ final class Favicons {
         var seen: Double
     }
 
+    private struct Validator: Codable, Sendable {
+        var etag: String?
+        var lastModified: String?
+    }
+
+    private struct Meta: Codable, Sendable {
+        var validators: [String: Validator] = [:]
+        var negative: [String: Double] = [:]
+    }
+
+    private struct FlightKey: Hashable {
+        let url: URL
+        let shy: Bool
+    }
+
+    private struct DecodeKey: Hashable {
+        let url: URL
+        let dark: Bool
+        let shy: Bool
+    }
+
+    private enum FlightResult: Sendable {
+        case response(Data, URLResponse)
+        case unreachable
+    }
+
+    private enum CandidateOutcome {
+        case ready(ident: String, image: NSImage)
+        case failed(status: Int?)
+        case unreachable
+    }
+
     private var pages: [String: [String: Page]] = [:]
     private var shyPages: [String: [String: Page]] = [:]
+    private var validators: [String: Validator] = [:]
+    private var negative: [String: Double] = [:]
+    private var inFlight: [FlightKey: Task<FlightResult, Never>] = [:]
+    private var decodeFlight: [DecodeKey: Task<CandidateOutcome, Never>] = [:]
+    private static let negativeTTL: TimeInterval = 86_400
+    private static let negativeLimit = 2000
+    private static let hedgeDelay: Duration = .milliseconds(350)
     private struct LookupKey: Hashable {
         let dark: Bool
         let shy: Bool
@@ -85,6 +124,7 @@ final class Favicons {
 
     private static var folder: URL { Store.folder.appendingPathComponent("icons", isDirectory: true) }
     private static var index: URL { folder.appendingPathComponent("pages.json") }
+    private static var metaIndex: URL { folder.appendingPathComponent("meta.json") }
     private static let disk = DispatchQueue(label: "Favicons.disk", qos: .utility)
     private nonisolated static let encoder = JSONEncoder()
     private nonisolated static let decoder = JSONDecoder()
@@ -92,7 +132,14 @@ final class Favicons {
     private nonisolated static var session: URLSession {
         ProxyNetwork.kept("favicons") {
             let config = URLSessionConfiguration.ephemeral
+            config.httpCookieStorage = nil
+            config.httpShouldSetCookies = false
+            config.httpCookieAcceptPolicy = .never
+            config.urlCredentialStorage = nil
+            config.urlCache = nil
             config.timeoutIntervalForRequest = 8
+            config.timeoutIntervalForResource = 15
+            config.httpMaximumConnectionsPerHost = 6
             ProxyNetwork.stamp(config)
             return URLSession(configuration: config)
         }
@@ -102,6 +149,12 @@ final class Favicons {
         try? FileManager.default.removeItem(at: Favicons.folder)
         pages.removeAll()
         shyPages.removeAll()
+        validators.removeAll()
+        negative.removeAll()
+        for task in inFlight.values { task.cancel() }
+        inFlight.removeAll()
+        for task in decodeFlight.values { task.cancel() }
+        decodeFlight.removeAll()
         lookups.removeAll()
         memory.removeAllObjects()
         shyImages.removeAll()
@@ -181,6 +234,12 @@ final class Favicons {
         guard !loaded else { return }
         loaded = true
         lookups.removeAll()
+        if let metaData = try? Data(contentsOf: Favicons.metaIndex),
+           let meta = try? Favicons.decoder.decode(Meta.self, from: metaData) {
+            let cutoff = Date().timeIntervalSince1970 - Self.negativeTTL
+            validators = meta.validators
+            negative = meta.negative.filter { $0.value >= cutoff }
+        }
         if let data = try? Data(contentsOf: Favicons.index),
            let kept = try? Favicons.decoder.decode([String: [String: Page]].self, from: data) {
             pages = kept
@@ -232,19 +291,29 @@ final class Favicons {
         saving = false
         let gone = prune().flatMap { [Favicons.file($0), Favicons.svg($0)] }
         let snapshot = pages
-        let folder = Favicons.folder, index = Favicons.index
+        let metaSnapshot = Meta(validators: validators, negative: negative)
+        let folder = Favicons.folder, index = Favicons.index, metaIndex = Favicons.metaIndex
         let put: @Sendable () -> Void = {
             guard let data = try? Favicons.encoder.encode(snapshot) else { return }
             if access(folder.path, F_OK) != 0 {
                 try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             }
             try? data.write(to: index, options: .atomic)
+            if let metaData = try? Favicons.encoder.encode(metaSnapshot) {
+                try? metaData.write(to: metaIndex, options: .atomic)
+            }
             for file in gone { try? FileManager.default.removeItem(at: file) }
         }
         if now { Favicons.disk.sync(execute: put) } else { Favicons.disk.async(execute: put) }
     }
 
     private func prune() -> Set<String> {
+        let cutoff = Date().timeIntervalSince1970 - Self.negativeTTL
+        negative = negative.filter { $0.value >= cutoff }
+        if negative.count > Self.negativeLimit {
+            let sorted = negative.sorted { $0.value > $1.value }
+            negative = Dictionary(uniqueKeysWithValues: sorted.prefix(Self.negativeLimit).map { ($0.key, $0.value) })
+        }
         let count = pages.values.reduce(0) { $0 + $1.count }
         if count > Favicons.most {
             var all: [(site: String, path: String, page: Page)] = []
@@ -268,6 +337,7 @@ final class Favicons {
         for ident in gone {
             memory.removeObject(forKey: ident as NSString)
             shyImages[ident] = nil
+            validators.removeValue(forKey: ident)
             absent.insert(ident)
         }
         return gone
@@ -393,7 +463,11 @@ final class Favicons {
     /// asks again for one where the site may have a variant not yet seen.
     func relook(_ tabs: [Tab]) {
         missing = []
-        failed = []
+        let now = Date().timeIntervalSince1970
+        failed = failed.filter { candidate in
+            guard let stamp = negative[Favicons.ident(candidate)] else { return false }
+            return now - stamp < Self.negativeTTL
+        }
         for tab in tabs {
             guard let url = tab.address else { continue }
             // One not kept for this look yet: the page's own in the other
@@ -472,7 +546,7 @@ final class Favicons {
                 // A failed probe can still fall back to the requested site's favicon.ico.
                 let declared = (result?["icons"] as? [[String: String]]) ?? []
                 let candidates = Favicons.rank(declared, page: url, dark: dark)
-                Task { await self.download(candidates, site: site, page: page, dark: dark, shy: shy) }
+                Task { await self.download(candidates, site: site, page: page, dark: dark, shy: shy, changed: changed) }
             }
         }
     }
@@ -509,35 +583,116 @@ final class Favicons {
         return .any
     }
 
-    func download(_ candidates: [URL], site: String, page: String, dark: Bool, shy: Bool, again: Bool = true) async {
-        let busyKey = site + page
-        defer { busy.remove(busyKey) }
-        let session = Favicons.session
-        var unanswered: [URL] = []
-        var asked = false
-        for candidate in candidates where !failed.contains(candidate) {
-            if let until = unreachable[candidate], until > Date() { continue }
-            let plain = Favicons.ident(candidate)
-            let drawn = Favicons.ident(candidate.absoluteString + (dark ? " dark" : " light"))
-            let other = Favicons.ident(candidate.absoluteString + (dark ? " light" : " dark"))
-            if !shy, let ident = [drawn, plain].first(where: Favicons.fresh), let image = known(ident) {
-                wear(ident, image, site: site, page: page, dark: dark, shy: shy)
-                return
+    private func isNegativeCached(_ url: URL) -> Bool {
+        let key = Favicons.ident(url)
+        guard let stamp = negative[key] else { return false }
+        if Date().timeIntervalSince1970 - stamp < Self.negativeTTL { return true }
+        negative.removeValue(forKey: key)
+        return false
+    }
+
+    private func recordNegative(_ url: URL) {
+        let key = Favicons.ident(url)
+        negative[key] = Date().timeIntervalSince1970
+        save()
+    }
+
+    private func touchFile(_ ident: String, svg: Bool) {
+        let pngURL = Favicons.file(ident)
+        let svgURL = svg ? Favicons.svg(ident) : nil
+        let now = Date()
+        Favicons.disk.async {
+            try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: pngURL.path)
+            if let svgURL, access(svgURL.path, F_OK) == 0 {
+                try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: svgURL.path)
             }
+        }
+    }
+
+    private func coalescedRead(_ candidate: URL, shy: Bool, validator: Validator?, session: URLSession) async -> FlightResult {
+        let key = FlightKey(url: candidate, shy: shy)
+        if let existing = inFlight[key] {
+            return await existing.value
+        }
+        let task = Task<FlightResult, Never> {
+            if let pair = try? await Favicons.readIcon(candidate, session: session, validator: validator) {
+                return .response(pair.0, pair.1)
+            }
+            return .unreachable
+        }
+        inFlight[key] = task
+        let outcome = await task.value
+        if inFlight[key] == task { inFlight[key] = nil }
+        return outcome
+    }
+
+    private func resolveCandidate(
+        _ candidate: URL,
+        dark: Bool,
+        shy: Bool,
+        session: URLSession
+    ) async -> CandidateOutcome {
+        let plain = Favicons.ident(candidate)
+        let drawn = Favicons.ident(candidate.absoluteString + (dark ? " dark" : " light"))
+        let other = Favicons.ident(candidate.absoluteString + (dark ? " light" : " dark"))
+        if !shy, let ident = [drawn, plain].first(where: Favicons.fresh), let image = known(ident) {
+            return .ready(ident: ident, image: image)
+        }
+        let decodeKey = DecodeKey(url: candidate, dark: dark, shy: shy)
+        if let existing = decodeFlight[decodeKey] {
+            return await existing.value
+        }
+        let task = Task<CandidateOutcome, Never> { @MainActor in
             var kept: Data?
-            if !shy, Favicons.fresh(other) { kept = try? Data(contentsOf: Favicons.svg(other)) }
-            var answer = kept.map { ($0, URLResponse(url: candidate, mimeType: "image/svg+xml", expectedContentLength: $0.count, textEncodingName: nil)) }
-            asked = true
-            if answer == nil { answer = try? await Favicons.readIcon(candidate, session: session) }
-            guard let (data, response) = answer else {
-                unanswered.append(candidate)
-                continue
+            if !shy, Favicons.fresh(other) {
+                let svgURL = Favicons.svg(other)
+                kept = await Task.detached(priority: .utility) { try? Data(contentsOf: svgURL) }.value
             }
-            guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+            let staleIdent: String? = !shy ? [drawn, plain].first(where: { access(Favicons.file($0).path, F_OK) == 0 }) : nil
+            let activeValidator: Validator? = (!shy && kept == nil && staleIdent != nil) ? validators[plain] : nil
+            var answer: (Data, URLResponse)?
+            if let kept {
+                answer = (kept, URLResponse(url: candidate, mimeType: "image/svg+xml", expectedContentLength: kept.count, textEncodingName: nil))
+            } else {
+                let result = await coalescedRead(candidate, shy: shy, validator: activeValidator, session: session)
+                switch result {
+                case .unreachable:
+                    return .unreachable
+                case .response(let data, let response):
+                    if let http = response as? HTTPURLResponse, http.statusCode == 304, !shy, let staleIdent {
+                        touchFile(staleIdent, svg: staleIdent == drawn)
+                        let newEtag = http.value(forHTTPHeaderField: "ETag") ?? activeValidator?.etag
+                        let newLM = http.value(forHTTPHeaderField: "Last-Modified") ?? activeValidator?.lastModified
+                        if newEtag != nil || newLM != nil {
+                            validators[plain] = Validator(etag: newEtag, lastModified: newLM)
+                            save()
+                        }
+                        if let image = known(staleIdent) {
+                            return .ready(ident: staleIdent, image: image)
+                        }
+                        let retry = await coalescedRead(candidate, shy: shy, validator: nil, session: session)
+                        if case .response(let retryData, let retryResp) = retry {
+                            answer = (retryData, retryResp)
+                        } else {
+                            return .unreachable
+                        }
+                    } else {
+                        answer = (data, response)
+                    }
+                }
+            }
+            guard let (data, response) = answer else {
+                return .unreachable
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode
+            guard status.map({ (200..<300).contains($0) }) ?? true,
                   data.count > 60, data.count < 2_000_000
             else {
                 failed.insert(candidate)
-                continue
+                if !shy, let status, status == 404 || status == 410 {
+                    recordNegative(candidate)
+                }
+                return .failed(status: status)
             }
             var decoded = await Favicons.square(data)
             var ident = plain
@@ -548,7 +703,7 @@ final class Favicons {
             }
             guard let (image, png) = decoded else {
                 failed.insert(candidate)
-                continue
+                return .failed(status: status)
             }
             remember(image, as: ident)
             absent.remove(ident)
@@ -557,40 +712,214 @@ final class Favicons {
                 shyImages[ident] = png
             } else {
                 keep(png, for: ident, svg: sent ? data : nil)
+                if let http = response as? HTTPURLResponse {
+                    let etag = http.value(forHTTPHeaderField: "ETag")
+                    let lastModified = http.value(forHTTPHeaderField: "Last-Modified")
+                    if etag != nil || lastModified != nil {
+                        validators[plain] = Validator(etag: etag, lastModified: lastModified)
+                    }
+                }
+                negative.removeValue(forKey: plain)
             }
-            wear(ident, image, site: site, page: page, dark: dark, shy: shy)
-            return
+            return .ready(ident: ident, image: image)
         }
-        // Unreachable once more, a moment later: the first requests an app
-        // makes to a machine on the local network fail while macOS is still
-        // deciding whether it may. Still nothing, and the address is left
-        // alone for a while rather than asked by every page of the site.
+        decodeFlight[decodeKey] = task
+        let outcome = await task.value
+        if decodeFlight[decodeKey] == task { decodeFlight[decodeKey] = nil }
+        return outcome
+    }
+
+    private func resolvePairHedged(
+        _ first: URL,
+        _ second: URL,
+        dark: Bool,
+        shy: Bool,
+        session: URLSession
+    ) async -> (winner: (String, NSImage)?, unanswered: [URL]) {
+        let firstTask = Task { @MainActor in
+            await self.resolveCandidate(first, dark: dark, shy: shy, session: session)
+        }
+        let earlyOutcome: CandidateOutcome? = await withCheckedContinuation { continuation in
+            var settled = false
+            let timerTask = Task { @MainActor in
+                try? await Task.sleep(for: Favicons.hedgeDelay)
+                guard !Task.isCancelled, !settled else { return }
+                settled = true
+                continuation.resume(returning: nil)
+            }
+            Task { @MainActor in
+                let outcome = await firstTask.value
+                guard !settled else { return }
+                settled = true
+                timerTask.cancel()
+                continuation.resume(returning: outcome)
+            }
+        }
+        if let firstOutcome = earlyOutcome {
+            if case .ready(let ident, let image) = firstOutcome {
+                return ((ident, image), [])
+            }
+            var unanswered: [URL] = []
+            if case .unreachable = firstOutcome { unanswered.append(first) }
+            let secondOutcome = await resolveCandidate(second, dark: dark, shy: shy, session: session)
+            if case .ready(let ident, let image) = secondOutcome {
+                return ((ident, image), [])
+            }
+            if case .unreachable = secondOutcome { unanswered.append(second) }
+            return (nil, unanswered)
+        }
+        let secondTask = Task { @MainActor in
+            await self.resolveCandidate(second, dark: dark, shy: shy, session: session)
+        }
+        return await withCheckedContinuation { continuation in
+            var settled = false
+            var completed = 0
+            var unanswered: [URL] = []
+            func handle(_ url: URL, _ outcome: CandidateOutcome) {
+                guard !settled else { return }
+                if case .ready(let ident, let image) = outcome {
+                    settled = true
+                    continuation.resume(returning: ((ident, image), []))
+                    return
+                }
+                if case .unreachable = outcome {
+                    unanswered.append(url)
+                }
+                completed += 1
+                if completed == 2 {
+                    settled = true
+                    continuation.resume(returning: (nil, unanswered))
+                }
+            }
+            Task { @MainActor in handle(first, await firstTask.value) }
+            Task { @MainActor in handle(second, await secondTask.value) }
+        }
+    }
+
+    func download(
+        _ candidates: [URL],
+        site: String,
+        page: String,
+        dark: Bool,
+        shy: Bool,
+        again: Bool = true,
+        changed: Bool = false
+    ) async {
+        await download(candidates, site: site, page: page, dark: dark, shy: shy, again: again, changed: changed, session: Favicons.session)
+    }
+
+    func download(
+        _ candidates: [URL],
+        site: String,
+        page: String,
+        dark: Bool,
+        shy: Bool,
+        again: Bool,
+        changed: Bool,
+        session: URLSession
+    ) async {
+        let busyKey = site + page
+        defer { busy.remove(busyKey) }
+        var eligible: [URL] = []
+        let now = Date()
+        for candidate in candidates {
+            if !changed, failed.contains(candidate) { continue }
+            if !shy, !changed, isNegativeCached(candidate) { continue }
+            if let until = unreachable[candidate], until > now { continue }
+            eligible.append(candidate)
+        }
+        var unanswered: [URL] = []
+        var asked = false
+        var startIndex = 0
+        if let first = eligible.first, !shy {
+            let plain = Favicons.ident(first)
+            let drawn = Favicons.ident(first.absoluteString + (dark ? " dark" : " light"))
+            if let ident = [drawn, plain].first(where: Favicons.fresh), let image = known(ident) {
+                wear(ident, image, site: site, page: page, dark: dark, shy: shy)
+                return
+            }
+        }
+        if eligible.count >= 2 {
+            asked = true
+            let hedged = await resolvePairHedged(eligible[0], eligible[1], dark: dark, shy: shy, session: session)
+            if let winner = hedged.winner {
+                wear(winner.0, winner.1, site: site, page: page, dark: dark, shy: shy)
+                return
+            }
+            unanswered.append(contentsOf: hedged.unanswered)
+            startIndex = 2
+        }
+        for candidate in eligible.dropFirst(startIndex) {
+            asked = true
+            switch await resolveCandidate(candidate, dark: dark, shy: shy, session: session) {
+            case .ready(let ident, let image):
+                wear(ident, image, site: site, page: page, dark: dark, shy: shy)
+                return
+            case .unreachable:
+                unanswered.append(candidate)
+            case .failed:
+                continue
+            }
+        }
         if !unanswered.isEmpty {
             if again {
                 try? await Task.sleep(for: .seconds(3))
-                await download(candidates, site: site, page: page, dark: dark, shy: shy, again: false)
+                await download(candidates, site: site, page: page, dark: dark, shy: shy, again: false, changed: changed, session: session)
             } else {
                 for candidate in unanswered { unreachable[candidate] = Date() + Favicons.backoff }
             }
             return
         }
-        // Every candidate skipped: nothing new is known about the site.
         guard asked else { return }
-        // Not asked again this session: hammering a site for an icon it
-        // doesn't have is exactly the kind of thing a quiet browser doesn't do.
         missing.insert(busyKey)
     }
 
     nonisolated static func readIcon(_ url: URL, session: URLSession) async throws -> (Data, URLResponse) {
+        try await readIcon(url, session: session, validator: nil)
+    }
+
+    private nonisolated static func readIcon(_ url: URL, session: URLSession, validator: Validator?) async throws -> (Data, URLResponse) {
+        if url.scheme?.lowercased() == "data" {
+            let (data, mime) = try decodeDataURI(url)
+            let response = URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: nil)
+            if data.count >= 2_000_000 { return (Data(), response) }
+            return (data, response)
+        }
         let reader = FaviconDataReader(limit: 2_000_000)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: url)
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                request.httpShouldHandleCookies = false
+                if let etag = validator?.etag, !etag.isEmpty {
+                    request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+                }
+                if let lastModified = validator?.lastModified, !lastModified.isEmpty {
+                    request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+                }
+                let task = session.dataTask(with: request)
                 reader.start(task: task, continuation: continuation)
             }
         } onCancel: {
             reader.cancel()
         }
+    }
+
+    private nonisolated static func decodeDataURI(_ url: URL) throws -> (Data, String) {
+        let raw = url.absoluteString
+        guard raw.lowercased().hasPrefix("data:"), let comma = raw.firstIndex(of: ",") else {
+            throw URLError(.badURL)
+        }
+        let meta = raw[raw.index(raw.startIndex, offsetBy: 5)..<comma]
+        let body = String(raw[raw.index(after: comma)...])
+        var parts = meta.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+        let isBase64 = parts.last?.lowercased() == "base64"
+        if isBase64 { parts.removeLast() }
+        let mime = parts.first.flatMap { $0.contains("/") && !$0.contains("=") ? $0 : nil } ?? "text/plain"
+        let bytes: Data? = isBase64
+            ? Data(base64Encoded: (body.removingPercentEncoding ?? body).filter { !$0.isWhitespace })
+            : (body.removingPercentEncoding ?? body).data(using: .utf8)
+        guard let bytes else { throw URLError(.badURL) }
+        return (bytes, mime)
     }
 
     private func wear(_ ident: String, _ image: NSImage, site: String, page: String, dark: Bool, shy: Bool) {
@@ -832,6 +1161,13 @@ private final class FaviconDataReader: NSObject, URLSessionDataDelegate, @unchec
             return
         }
         self.response = response
+        if let http = response as? HTTPURLResponse, http.statusCode == 304 {
+            let cont = takeContinuationLocked()
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(returning: (Data(), response))
+            return
+        }
         if response.expectedContentLength >= limit {
             let cont = takeContinuationLocked()
             lock.unlock()

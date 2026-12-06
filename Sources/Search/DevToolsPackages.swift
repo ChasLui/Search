@@ -523,14 +523,34 @@ final class DevToolsPackages: ObservableObject {
         }
     }
 
+    private nonisolated static var downloadSession: URLSession {
+        ProxyNetwork.kept("devtools-download") {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+            configuration.httpCookieAcceptPolicy = .never
+            configuration.urlCredentialStorage = nil
+            configuration.urlCache = nil
+            configuration.timeoutIntervalForRequest = 60
+            configuration.timeoutIntervalForResource = 300
+            ProxyNetwork.stamp(configuration)
+            return URLSession(configuration: configuration)
+        }
+    }
+
     /// The ZIP, its size and SHA-256 the feed's. https only; a debug
     /// build's tests may use a file of their own.
     private static func download(_ offer: DevToolsOffer, into folder: URL,
                                  progress: @escaping @MainActor (Double) -> Void) async throws -> URL {
         let file = folder.appendingPathComponent("package.zip")
         let scheme = offer.url.scheme?.lowercased()
+        let size: Int64
+        let hash: String
         if scheme == "file", testing {
             try FileManager.default.copyItem(at: offer.url, to: file)
+            progress(0.9)
+            size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
+            hash = try await Task.detached(priority: .utility) { try digest(file) }.value
         } else {
             // Plain http only for a test run pointed at a feed of its own
             // (Updater.overridden), as the feed itself; the package is still
@@ -538,22 +558,20 @@ final class DevToolsPackages: ObservableObject {
             guard scheme == "https" || (scheme == "http" && Updater.overridden) else {
                 throw AIDownload.Failure("Not a secure address.")
             }
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.httpCookieStorage = nil
-            configuration.urlCredentialStorage = nil
-            configuration.urlCache = nil
-            configuration.timeoutIntervalForRequest = 60
-            ProxyNetwork.stamp(configuration)
-            let session = URLSession(configuration: configuration)
-            defer { session.finishTasksAndInvalidate() }
-            let url = offer.url, limit = offer.size
-            try await Task.detached(priority: .utility) {
-                try await stream(url, session: session, into: file, limit: limit)
-            }.value
+            let session = downloadSession
+            let result = try await streamHashed(
+                offer.url,
+                session: session,
+                into: file,
+                limit: offer.size,
+                progress: { fraction in
+                    Task { @MainActor in progress(fraction) }
+                }
+            )
+            progress(0.9)
+            size = result.written
+            hash = result.sha256
         }
-        progress(0.9)
-        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
-        let hash = try await Task.detached(priority: .utility) { try digest(file) }.value
         guard size == offer.size, hash == offer.sha256 else {
             throw AIDownload.Failure("What arrived isn't what the feed lists, so it was deleted.")
         }
@@ -564,30 +582,32 @@ final class DevToolsPackages: ObservableObject {
     /// passes `limit` bytes (the feed's size for it, itself under 64 MB):
     /// a server that sends more never gets it onto the disk.
     nonisolated static func stream(_ url: URL, session: URLSession, into file: URL, limit: Int64) async throws {
-        let (bytes, response) = try await session.bytes(from: url)
-        guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else {
-            bytes.task.cancel()
-            throw AIDownload.Failure("The download was refused.")
+        _ = try await streamHashed(url, session: session, into: file, limit: limit, progress: nil)
+    }
+
+    nonisolated static func streamHashed(
+        _ url: URL,
+        session: URLSession,
+        into file: URL,
+        limit: Int64,
+        progress: (@Sendable (Double) -> Void)?
+    ) async throws -> (written: Int64, sha256: String) {
+        let reader = DevToolsStreamReader(
+            file: file,
+            limit: limit,
+            allowHTTP: url.scheme?.lowercased() == "http",
+            onProgress: progress
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                request.httpShouldHandleCookies = false
+                let task = session.dataTask(with: request)
+                reader.start(task: task, continuation: continuation)
+            }
+        } onCancel: {
+            reader.cancel()
         }
-        let tooBig = AIDownload.Failure("What arrived isn't what the feed lists, so it was deleted.")
-        if response.expectedContentLength > limit { bytes.task.cancel(); throw tooBig }
-        guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw AIDownload.Failure("The package couldn't be saved.") }
-        let handle = try FileHandle(forWritingTo: file)
-        defer { try? handle.close() }
-        var written: Int64 = 0
-        var chunk = [UInt8]()
-        chunk.reserveCapacity(1 << 16)
-        func flush() throws {
-            written += Int64(chunk.count)
-            guard written <= limit else { bytes.task.cancel(); throw tooBig }
-            try handle.write(contentsOf: chunk)
-            chunk.removeAll(keepingCapacity: true)
-        }
-        for try await byte in bytes {
-            chunk.append(byte)
-            if chunk.count == 1 << 16 { try flush() }
-        }
-        try flush()
     }
 
     /// ditto, as the updater unpacks: links come out as links, and are
@@ -794,6 +814,201 @@ final class DevToolsRedirects: NSObject, URLSessionTaskDelegate, @unchecked Send
         request.setValue(nil, forHTTPHeaderField: "Authorization")
         request.setValue(nil, forHTTPHeaderField: "Cookie")
         return request
+    }
+}
+
+private final class DevToolsStreamReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let file: URL
+    private let limit: Int64
+    private let allowHTTP: Bool
+    private let onProgress: (@Sendable (Double) -> Void)?
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var handle: FileHandle?
+    private var buffer = Data()
+    private var sha = SHA256()
+    private var written: Int64 = 0
+    private var expected: Int64 = -1
+    private var lastProgressAt: CFAbsoluteTime = 0
+    private var continuation: CheckedContinuation<(written: Int64, sha256: String), Error>?
+    private var finished = false
+    private var cancelled = false
+    private var retainSelf: DevToolsStreamReader?
+    private static let flushThreshold = 256 * 1024
+
+    init(file: URL, limit: Int64, allowHTTP: Bool, onProgress: (@Sendable (Double) -> Void)?) {
+        self.file = file
+        self.limit = limit
+        self.allowHTTP = allowHTTP
+        self.onProgress = onProgress
+    }
+
+    func start(task: URLSessionDataTask, continuation: CheckedContinuation<(written: Int64, sha256: String), Error>) {
+        lock.lock()
+        if cancelled {
+            finished = true
+            lock.unlock()
+            task.cancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.task = task
+        self.continuation = continuation
+        self.retainSelf = self
+        lock.unlock()
+        task.delegate = self
+        task.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let currentTask = task
+        let cont = finishLocked()
+        lock.unlock()
+        currentTask?.cancel()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    private func finishLocked() -> CheckedContinuation<(written: Int64, sha256: String), Error>? {
+        guard !finished else { return nil }
+        finished = true
+        try? handle?.close()
+        handle = nil
+        buffer = Data()
+        let cont = continuation
+        continuation = nil
+        task = nil
+        retainSelf = nil
+        return cont
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let scheme = request.url?.scheme?.lowercased(),
+              scheme == "https" || (allowHTTP && scheme == "http") else {
+            completionHandler(nil)
+            return
+        }
+        var next = request
+        next.setValue(nil, forHTTPHeaderField: "Authorization")
+        next.setValue(nil, forHTTPHeaderField: "Cookie")
+        completionHandler(next)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else {
+            let cont = finishLocked()
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(throwing: AIDownload.Failure("The download was refused."))
+            return
+        }
+        if response.expectedContentLength > limit {
+            let cont = finishLocked()
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(throwing: AIDownload.Failure("What arrived isn't what the feed lists, so it was deleted."))
+            return
+        }
+        guard FileManager.default.createFile(atPath: file.path, contents: nil),
+              let opened = try? FileHandle(forWritingTo: file) else {
+            let cont = finishLocked()
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(throwing: AIDownload.Failure("The package couldn't be saved."))
+            return
+        }
+        handle = opened
+        expected = response.expectedContentLength
+        buffer.reserveCapacity(Self.flushThreshold)
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var progressFraction: Double?
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        let nextTotal = written + Int64(buffer.count) + Int64(data.count)
+        if nextTotal > limit {
+            let cont = finishLocked()
+            lock.unlock()
+            dataTask.cancel()
+            cont?.resume(throwing: AIDownload.Failure("What arrived isn't what the feed lists, so it was deleted."))
+            return
+        }
+        sha.update(data: data)
+        if buffer.count + data.count >= Self.flushThreshold {
+            do {
+                if !buffer.isEmpty {
+                    try handle?.write(contentsOf: buffer)
+                    written += Int64(buffer.count)
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                try handle?.write(contentsOf: data)
+                written += Int64(data.count)
+            } catch {
+                let cont = finishLocked()
+                lock.unlock()
+                dataTask.cancel()
+                cont?.resume(throwing: error)
+                return
+            }
+        } else {
+            buffer.append(data)
+        }
+        if onProgress != nil, expected > 0 {
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastProgressAt >= 0.1 {
+                lastProgressAt = now
+                progressFraction = min(0.9, max(0, 0.9 * Double(nextTotal) / Double(expected)))
+            }
+        }
+        lock.unlock()
+        if let progressFraction { onProgress?(progressFraction) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        if let error {
+            let cont = finishLocked()
+            lock.unlock()
+            cont?.resume(throwing: error)
+            return
+        }
+        if !buffer.isEmpty {
+            do {
+                try handle?.write(contentsOf: buffer)
+                written += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: false)
+            } catch {
+                let cont = finishLocked()
+                lock.unlock()
+                cont?.resume(throwing: error)
+                return
+            }
+        }
+        let total = written
+        let digest = sha.finalize().map { String(format: "%02x", $0) }.joined()
+        let cont = finishLocked()
+        lock.unlock()
+        cont?.resume(returning: (total, digest))
     }
 }
 

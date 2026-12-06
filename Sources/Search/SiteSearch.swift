@@ -363,27 +363,37 @@ enum SiteSearch {
     })();
     """
 
+    private static var attempted: Set<String> = []
+    private static let attemptedLimit = 512
+
+    private nonisolated static var session: URLSession {
+        ProxyNetwork.kept("site-search") {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+            configuration.httpCookieAcceptPolicy = .never
+            configuration.urlCredentialStorage = nil
+            configuration.urlCache = nil
+            configuration.timeoutIntervalForRequest = 10
+            configuration.timeoutIntervalForResource = 15
+            configuration.httpMaximumConnectionsPerHost = 2
+            ProxyNetwork.stamp(configuration)
+            return URLSession(configuration: configuration)
+        }
+    }
+
     static func learn(from page: URL, description: URL) {
         guard page.scheme == "https", description.scheme == "https",
               let host = siteHost(page.absoluteString), sameSite(description.absoluteString, host),
               !builtInRegistrable.contains(Registrable.systemDomain(of: host)),
               !learned.contains(where: { $0.host == host }) else { return }
+        if attempted.count >= attemptedLimit { attempted.removeAll(keepingCapacity: true) }
+        guard attempted.insert(host).inserted else { return }
         var request = URLRequest(url: description, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpShouldHandleCookies = false
-        let configuration = URLSessionConfiguration.ephemeral
-        ProxyNetwork.stamp(configuration)
-        let session = URLSession(configuration: configuration, delegate: SameSiteRedirects(host: host), delegateQueue: .main)
-        session.dataTask(with: request) { data, response, _ in
-            defer { session.finishTasksAndInvalidate() }
-            guard let data, data.count <= 64 * 1024, (response as? HTTPURLResponse)?.statusCode == 200,
-                  let found = OpenSearch.parse(data) else { return }
-            let template = found.template
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    adopt(host: host, template: template)
-                }
-            }
-        }.resume()
+        let task = session.dataTask(with: request)
+        let delegate = OpenSearchTaskDelegate(host: host, limit: 64 * 1024)
+        delegate.start(task: task)
     }
 
     static func adopt(host: String, template: String) {
@@ -400,22 +410,23 @@ enum SiteSearch {
     static func forget() {
         loaded = []
         cachedLearnedEntries = []
+        attempted.removeAll()
         try? FileManager.default.removeItem(at: file)
     }
 
-    private static func bare(_ host: String) -> String {
+    private nonisolated static func bare(_ host: String) -> String {
         let first = host.split(separator: "/").first.map(String.init) ?? host
         return first.hasPrefix("www.") ? String(first.dropFirst(4)) : first
     }
 
-    private static func siteHost(_ address: String) -> String? {
+    private nonisolated static func siteHost(_ address: String) -> String? {
         guard let url = URL(string: address.replacingOccurrences(of: "%s", with: "x")),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host()?.lowercased(), !host.isEmpty else { return nil }
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
-    static func sameSite(_ address: String, _ host: String) -> Bool {
+    nonisolated static func sameSite(_ address: String, _ host: String) -> Bool {
         guard let other = siteHost(address) else { return false }
         let mine = bare(host)
         return other == mine || Registrable.systemDomain(of: other) == Registrable.systemDomain(of: mine)
@@ -434,9 +445,7 @@ enum OpenSearch {
         parser.shouldResolveExternalEntities = false
         guard parser.parse(), var template = reader.template else { return nil }
         template = template.replacingOccurrences(of: "{searchTerms}", with: "%s")
-        // Optional parameters, {name?}, go; any other left means a value
-        // this can't supply.
-        template = template.replacingOccurrences(of: #"\{[^{}]*\?\}"#, with: "", options: .regularExpression)
+        template = template.replacing(#/\{[^{}]*\?\}/#, with: "")
         guard !template.contains("{"), template.components(separatedBy: "%s").count == 2 else { return nil }
         return (reader.name, template)
     }
@@ -469,17 +478,82 @@ enum OpenSearch {
     }
 }
 
-/// A description's fetch, redirected only within the site it was asked of.
-private final class SameSiteRedirects: NSObject, URLSessionTaskDelegate {
-    let host: String
-    init(host: String) { self.host = host }
+private final class OpenSearchTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let host: String
+    private let limit: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var aborted = false
+    private var retainSelf: OpenSearchTaskDelegate?
+
+    init(host: String, limit: Int) {
+        self.host = host
+        self.limit = limit
+    }
+
+    func start(task: URLSessionDataTask) {
+        lock.lock()
+        retainSelf = self
+        lock.unlock()
+        task.delegate = self
+        task.resume()
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         let next = request.url
-        let allowed = next?.scheme == "https" && next.map { url in
-            MainActor.assumeIsolated { SiteSearch.sameSite(url.absoluteString, host) }
-        } == true
+        let allowed = next?.scheme == "https" && next.map { SiteSearch.sameSite($0.absoluteString, host) } == true
         completionHandler(allowed ? request : nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              response.expectedContentLength <= Int64(limit) else {
+            lock.lock()
+            aborted = true
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        if response.expectedContentLength > 0 {
+            lock.lock()
+            buffer.reserveCapacity(Int(response.expectedContentLength))
+            lock.unlock()
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if aborted {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        if buffer.count + data.count > limit {
+            aborted = true
+            buffer = Data()
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let ok = error == nil && !aborted && !buffer.isEmpty
+        let data = ok ? buffer : Data()
+        buffer = Data()
+        retainSelf = nil
+        lock.unlock()
+        guard ok, let found = OpenSearch.parse(data) else { return }
+        let host = self.host
+        let template = found.template
+        Task { @MainActor in
+            SiteSearch.adopt(host: host, template: template)
+        }
     }
 }
