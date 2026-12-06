@@ -118,13 +118,13 @@ final class Assistant: ObservableObject, Identifiable {
             ? AIEngine.shared.stream(system: AIPage.system(fence: fence), messages: messages)
             : AIClient.shared.stream(provider, model: model, system: AIPage.system(fence: fence), messages: messages, key: key)
         task = Task { @MainActor [weak self] in
+            var answerChars = 0
             do {
                 for try await piece in stream {
                     guard let self, !self.turns.isEmpty else { return }
                     self.turns[self.turns.count - 1].answer += piece
-                    // Longer than any answer about a page needs: a model
-                    // talked into writing on and on is stopped.
-                    if self.turns[self.turns.count - 1].answer.count > Assistant.longest { break }
+                    answerChars += piece.count
+                    if answerChars > Assistant.longest { break }
                 }
                 self?.finish(nil)
             } catch {
@@ -250,6 +250,7 @@ struct AssistantPanel: View {
     /// renderer can't draw — a scroll view, a field — stood in for.
     var drawn = false
     @FocusState private var typing: Bool
+    @State private var lastScrollUptime: TimeInterval = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -339,8 +340,19 @@ struct AssistantPanel: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 12)
                 }
-                .onChange(of: assistant.turns.last?.answer) { _, _ in
-                    if let last = assistant.turns.last { scroller.scrollTo(last.id, anchor: .bottom) }
+                .onChange(of: assistant.turns.last?.answer.utf8.count) { _, _ in
+                    guard let last = assistant.turns.last else { return }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - lastScrollUptime >= 0.05 || last.done {
+                        lastScrollUptime = now
+                        scroller.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+                .onChange(of: assistant.turns.last?.done) { _, done in
+                    if done == true, let last = assistant.turns.last {
+                        lastScrollUptime = ProcessInfo.processInfo.systemUptime
+                        scroller.scrollTo(last.id, anchor: .bottom)
+                    }
                 }
             }
             .frame(maxHeight: 420)

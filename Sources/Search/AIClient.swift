@@ -41,14 +41,21 @@ enum AIError: LocalizedError, Equatable {
     }
 }
 
-final class AIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class AIClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let shared = AIClient()
 
     private static let log = Logger(subsystem: "com.officecommun.search", category: "AI")
+    private let delegateQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.officecommun.search.ai.sse"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private let flushQueue = DispatchQueue(label: "com.officecommun.search.ai.flush", qos: .userInitiated)
+    private let streamsLock = NSLock()
+    private var streams: [Int: StreamState] = [:]
 
-    /// Kept between asks, and made again when the proxy changes: a session
-    /// holds the configuration it was born with, so a lazy one would go on
-    /// reaching the provider directly for the rest of the run (Proxy.swift).
     private var session: URLSession {
         ProxyNetwork.kept("ai") {
             let configuration = URLSessionConfiguration.ephemeral
@@ -61,7 +68,7 @@ final class AIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             configuration.timeoutIntervalForRequest = 60
             configuration.timeoutIntervalForResource = 300
             ProxyNetwork.stamp(configuration)
-            return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+            return URLSession(configuration: configuration, delegate: self, delegateQueue: delegateQueue)
         }
     }
 
@@ -78,62 +85,449 @@ final class AIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         return scheme == "https" && host == provider.host
     }
 
-    /// A key is sent only by these, and only to the provider's own host.
-    /// A redirect — to the same host or not — is refused rather than
-    /// followed with the key still on the request.
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
     }
 
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let state = streamState(for: dataTask.taskIdentifier) else {
+            completionHandler(.allow)
+            return
+        }
+        guard let http = response as? HTTPURLResponse else {
+            finishStream(id: dataTask.taskIdentifier, state: state, error: AIError.unreadable)
+            completionHandler(.cancel)
+            return
+        }
+        state.setStatusCode(http.statusCode)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let state = streamState(for: dataTask.taskIdentifier) else { return }
+        if state.handleData(data) {
+            removeStreamState(for: dataTask.taskIdentifier)
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let state = removeStreamState(for: task.taskIdentifier) else { return }
+        state.handleComplete(error: error)
+    }
+
+    private func streamState(for id: Int) -> StreamState? {
+        streamsLock.lock()
+        defer { streamsLock.unlock() }
+        return streams[id]
+    }
+
+    @discardableResult
+    private func removeStreamState(for id: Int) -> StreamState? {
+        streamsLock.lock()
+        defer { streamsLock.unlock() }
+        return streams.removeValue(forKey: id)
+    }
+
+    private func finishStream(id: Int, state: StreamState, error: Error?) {
+        removeStreamState(for: id)
+        state.terminate(error: error)
+    }
+
+    struct SSEParser: Sendable {
+        private struct OpenAIChunk: Decodable {
+            struct Choice: Decodable {
+                struct Delta: Decodable { let content: String? }
+                let delta: Delta?
+            }
+            let choices: [Choice]?
+        }
+
+        private struct AnthropicChunk: Decodable {
+            struct Delta: Decodable {
+                let type: String?
+                let text: String?
+            }
+            let type: String?
+            let delta: Delta?
+        }
+
+        private struct GeminiChunk: Decodable {
+            struct Candidate: Decodable {
+                struct Content: Decodable {
+                    struct Part: Decodable {
+                        let text: String?
+                        let thought: Bool?
+                    }
+                    let parts: [Part]?
+                }
+                let content: Content?
+            }
+            let candidates: [Candidate]?
+        }
+
+        let wire: AIProvider.Wire
+        let key: String?
+        private let decoder = JSONDecoder()
+        private var buffer = Data()
+        private var cursor = 0
+        private var event = ""
+        private(set) var finished = false
+
+        init(wire: AIProvider.Wire, key: String?) {
+            self.wire = wire
+            self.key = key
+        }
+
+        mutating func feed(_ chunk: Data, emit: (String) -> Void) throws {
+            guard !finished, !chunk.isEmpty else { return }
+            buffer.append(chunk)
+            let count = buffer.count
+            while cursor < count {
+                let nl: Int? = buffer.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                    for i in cursor..<count where base[i] == 0x0A {
+                        return i
+                    }
+                    return nil
+                }
+                guard let nl else { break }
+                let lineStart = cursor
+                cursor = nl + 1
+                try processLine(from: lineStart, to: nl, emit: emit)
+                if finished { break }
+            }
+            if cursor == buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+                cursor = 0
+            } else if cursor >= 4096 {
+                buffer.removeSubrange(0..<cursor)
+                cursor = 0
+            }
+        }
+
+        mutating func finish(emit: (String) -> Void) throws {
+            if !finished, cursor < buffer.count {
+                try processLine(from: cursor, to: buffer.count, emit: emit)
+            }
+            buffer.removeAll(keepingCapacity: false)
+            cursor = 0
+            finished = true
+        }
+
+        private mutating func processLine(from rawStart: Int, to rawEnd: Int, emit: (String) -> Void) throws {
+            var start = rawStart
+            var end = rawEnd
+            if end > start, buffer[end - 1] == 0x0D {
+                end -= 1
+            }
+            if start == end {
+                event = ""
+                return
+            }
+            let length = end - start
+            if length >= 6,
+               buffer[start] == 0x65, buffer[start + 1] == 0x76, buffer[start + 2] == 0x65,
+               buffer[start + 3] == 0x6E, buffer[start + 4] == 0x74, buffer[start + 5] == 0x3A {
+                start += 6
+                while start < end, buffer[start] == 0x20 || buffer[start] == 0x09 { start += 1 }
+                while end > start, buffer[end - 1] == 0x20 || buffer[end - 1] == 0x09 { end -= 1 }
+                event = String(decoding: buffer[start..<end], as: UTF8.self)
+                return
+            }
+            guard length >= 5,
+                  buffer[start] == 0x64, buffer[start + 1] == 0x61, buffer[start + 2] == 0x74,
+                  buffer[start + 3] == 0x61, buffer[start + 4] == 0x3A
+            else { return }
+            start += 5
+            while start < end, buffer[start] == 0x20 || buffer[start] == 0x09 { start += 1 }
+            while end > start, buffer[end - 1] == 0x20 || buffer[end - 1] == 0x09 { end -= 1 }
+            let payloadLength = end - start
+            guard payloadLength > 0 else { return }
+            if payloadLength == 6,
+               buffer[start] == 0x5B, buffer[start + 1] == 0x44, buffer[start + 2] == 0x4F,
+               buffer[start + 3] == 0x4E, buffer[start + 4] == 0x45, buffer[start + 5] == 0x5D {
+                finished = true
+                return
+            }
+            let maybeError: Bool = event == "error" || buffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+                let needle: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0x22, 0x65, 0x72, 0x72, 0x6F, 0x72, 0x22)
+                if payloadLength < 7 { return false }
+                let last = end - 7
+                var i = start
+                while i <= last {
+                    if base[i] == needle.0, base[i + 1] == needle.1, base[i + 2] == needle.2,
+                       base[i + 3] == needle.3, base[i + 4] == needle.4, base[i + 5] == needle.5,
+                       base[i + 6] == needle.6 {
+                        return true
+                    }
+                    i += 1
+                }
+                return false
+            }
+            if maybeError {
+                let json: [String: Any]? = buffer.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return nil }
+                    let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: start)),
+                                     count: payloadLength, deallocator: .none)
+                    return try? JSONSerialization.jsonObject(with: slice) as? [String: Any]
+                }
+                if let json {
+                    if let failure = AIClient.failure(json, event: event, hiding: key) {
+                        throw failure
+                    }
+                    if let piece = AIClient.piece(wire, json), !piece.isEmpty {
+                        emit(piece)
+                    }
+                }
+                return
+            }
+            let decodedPiece: String? = buffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return nil }
+                let slice = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: start)),
+                                 count: payloadLength, deallocator: .none)
+                switch wire {
+                case .openAI:
+                    return (try? decoder.decode(OpenAIChunk.self, from: slice))?.choices?.first?.delta?.content
+                case .anthropic:
+                    guard let chunk = try? decoder.decode(AnthropicChunk.self, from: slice),
+                          chunk.type == "content_block_delta",
+                          chunk.delta?.type == "text_delta"
+                    else { return nil }
+                    return chunk.delta?.text
+                case .gemini:
+                    guard let parts = (try? decoder.decode(GeminiChunk.self, from: slice))?.candidates?.first?.content?.parts else { return nil }
+                    var piece = ""
+                    for part in parts where part.thought != true {
+                        if let text = part.text { piece += text }
+                    }
+                    return piece
+                }
+            }
+            if let decodedPiece, !decodedPiece.isEmpty {
+                emit(decodedPiece)
+            }
+        }
+    }
+
+    private final class StreamState: @unchecked Sendable {
+        private enum Completion {
+            case none
+            case finish
+            case fail(Error)
+        }
+
+        private let lock = NSLock()
+        private let provider: AIProvider
+        private let key: String?
+        private let continuation: AsyncThrowingStream<String, Error>.Continuation
+        private let flushQueue: DispatchQueue
+        private let coalesceInterval: TimeInterval
+        private var parser: SSEParser
+        private var statusCode = 0
+        private var errorBody = Data()
+        private var pending = ""
+        private var sentFirst = false
+        private var flushWork: DispatchWorkItem?
+        private var done = false
+
+        init(provider: AIProvider, key: String?, continuation: AsyncThrowingStream<String, Error>.Continuation,
+             flushQueue: DispatchQueue, coalesceInterval: TimeInterval = 0.016) {
+            self.provider = provider
+            self.key = key
+            self.continuation = continuation
+            self.flushQueue = flushQueue
+            self.coalesceInterval = coalesceInterval
+            self.parser = SSEParser(wire: provider.wire, key: key)
+        }
+
+        func setStatusCode(_ code: Int) {
+            lock.lock()
+            statusCode = code
+            lock.unlock()
+        }
+
+        private func deliver(yields: [String], completion: Completion) {
+            for piece in yields where !piece.isEmpty {
+                continuation.yield(piece)
+            }
+            switch completion {
+            case .none:
+                break
+            case .finish:
+                continuation.finish()
+            case .fail(let error):
+                continuation.finish(throwing: error)
+            }
+        }
+
+        func handleData(_ data: Data) -> Bool {
+            var yields: [String] = []
+            var completion: Completion = .none
+            var shouldCancel = false
+            lock.lock()
+            if done {
+                lock.unlock()
+                return true
+            }
+            if !(200..<300).contains(statusCode) {
+                let remaining = 4096 - errorBody.count
+                if remaining > 0 {
+                    errorBody.append(data.prefix(remaining))
+                }
+                if errorBody.count >= 4096 {
+                    let message = AIClient.said(errorBody, hiding: key)
+                    completion = markFinishedLocked(error: AIError.http(statusCode, message), yields: &yields)
+                    shouldCancel = true
+                }
+            } else {
+                do {
+                    try parser.feed(data) { piece in
+                        enqueuePieceLocked(piece, yields: &yields)
+                    }
+                    if parser.finished {
+                        completion = markFinishedLocked(error: nil, yields: &yields)
+                        shouldCancel = true
+                    }
+                } catch let error as AIError {
+                    completion = markFinishedLocked(error: error, yields: &yields)
+                    shouldCancel = true
+                } catch {
+                    completion = markFinishedLocked(error: AIError.unreadable, yields: &yields)
+                    shouldCancel = true
+                }
+            }
+            lock.unlock()
+            deliver(yields: yields, completion: completion)
+            return shouldCancel
+        }
+
+        func handleComplete(error: Error?) {
+            var yields: [String] = []
+            var completion: Completion = .none
+            lock.lock()
+            if done {
+                lock.unlock()
+                return
+            }
+            if let error {
+                if let urlError = error as? URLError {
+                    if urlError.code == .cancelled {
+                        completion = markFinishedLocked(error: nil, yields: &yields)
+                    } else {
+                        completion = markFinishedLocked(error: AIError.unreachable(AIClient.reason(urlError, provider)), yields: &yields)
+                    }
+                } else {
+                    completion = markFinishedLocked(error: AIError.unreadable, yields: &yields)
+                }
+            } else if statusCode == 0 {
+                completion = markFinishedLocked(error: AIError.unreadable, yields: &yields)
+            } else if !(200..<300).contains(statusCode) {
+                let message = AIClient.said(errorBody, hiding: key)
+                completion = markFinishedLocked(error: AIError.http(statusCode, message), yields: &yields)
+            } else {
+                do {
+                    try parser.finish { piece in
+                        enqueuePieceLocked(piece, yields: &yields)
+                    }
+                    completion = markFinishedLocked(error: nil, yields: &yields)
+                } catch let error as AIError {
+                    completion = markFinishedLocked(error: error, yields: &yields)
+                } catch {
+                    completion = markFinishedLocked(error: AIError.unreadable, yields: &yields)
+                }
+            }
+            lock.unlock()
+            deliver(yields: yields, completion: completion)
+        }
+
+        func terminate(error: Error?) {
+            var yields: [String] = []
+            var completion: Completion = .none
+            lock.lock()
+            if !done {
+                completion = markFinishedLocked(error: error, yields: &yields)
+            }
+            lock.unlock()
+            deliver(yields: yields, completion: completion)
+        }
+
+        private func enqueuePieceLocked(_ piece: String, yields: inout [String]) {
+            if !sentFirst {
+                sentFirst = true
+                yields.append(piece)
+                return
+            }
+            pending += piece
+            if pending.utf8.count >= 512 {
+                drainPendingLocked(into: &yields)
+            } else if flushWork == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    self?.flushFromTimer()
+                }
+                flushWork = work
+                flushQueue.asyncAfter(deadline: .now() + coalesceInterval, execute: work)
+            }
+        }
+
+        private func flushFromTimer() {
+            var yields: [String] = []
+            lock.lock()
+            flushWork = nil
+            if !done {
+                drainPendingLocked(into: &yields)
+            }
+            lock.unlock()
+            deliver(yields: yields, completion: .none)
+        }
+
+        private func drainPendingLocked(into yields: inout [String]) {
+            flushWork?.cancel()
+            flushWork = nil
+            guard !pending.isEmpty else { return }
+            yields.append(pending)
+            pending.removeAll(keepingCapacity: true)
+        }
+
+        private func markFinishedLocked(error: Error?, yields: inout [String]) -> Completion {
+            guard !done else { return .none }
+            drainPendingLocked(into: &yields)
+            done = true
+            return error.map { .fail($0) } ?? .finish
+        }
+    }
+
     // MARK: - asking
 
-    /// The answer to `messages`, a piece at a time. `system` says what the
-    /// model is for and how to treat the page (see AIPage.system).
     func stream(_ provider: AIProvider, model: String, system: String, messages: [AIMessage],
                 key: String?) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    let request = try Self.request(provider, model: model, system: system, messages: messages, key: key)
-                    let (bytes, response) = try await session.bytes(for: request, delegate: self)
-                    guard let http = response as? HTTPURLResponse else { throw AIError.unreadable }
-                    guard (200..<300).contains(http.statusCode) else {
-                        var body = Data()
-                        for try await byte in bytes {
-                            body.append(byte)
-                            if body.count > 4096 { break }
-                        }
-                        throw AIError.http(http.statusCode, Self.said(body, hiding: key))
-                    }
-                    var event = ""
-                    for try await line in bytes.lines {
-                        if line.hasPrefix("event:") {
-                            event = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                            continue
-                        }
-                        guard line.hasPrefix("data:") else { continue }
-                        let data = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if data == "[DONE]" { break }
-                        guard let json = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any] else { continue }
-                        if let failure = Self.failure(json, event: event, hiding: key) { throw failure }
-                        if let piece = Self.piece(provider.wire, json), !piece.isEmpty { continuation.yield(piece) }
-                    }
-                    continuation.finish()
-                } catch let error as AIError {
-                    continuation.finish(throwing: error)
-                } catch is CancellationError {
-                    continuation.finish()
-                } catch let error as URLError where error.code == .cancelled {
-                    continuation.finish()
-                } catch let error as URLError {
-                    // The address stays out of it: only what went wrong.
-                    continuation.finish(throwing: AIError.unreachable(Self.reason(error, provider)))
-                } catch {
-                    continuation.finish(throwing: AIError.unreadable)
-                }
+            let request: URLRequest
+            do {
+                request = try Self.request(provider, model: model, system: system, messages: messages, key: key)
+            } catch let error as AIError {
+                continuation.finish(throwing: error)
+                return
+            } catch {
+                continuation.finish(throwing: AIError.unreadable)
+                return
             }
-            continuation.onTermination = { _ in task.cancel() }
+            let dataTask = session.dataTask(with: request)
+            let id = dataTask.taskIdentifier
+            let state = StreamState(provider: provider, key: key, continuation: continuation, flushQueue: flushQueue)
+            streamsLock.lock()
+            streams[id] = state
+            streamsLock.unlock()
+            continuation.onTermination = { [weak self] _ in
+                if let removed = self?.removeStreamState(for: id) {
+                    removed.terminate(error: nil)
+                }
+                dataTask.cancel()
+            }
+            dataTask.resume()
         }
     }
 
@@ -288,18 +682,23 @@ final class AIClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         return scrub(String(message.prefix(300)), hiding: key)
     }
 
-    /// Any key out of a text: the one sent, and anything shaped like one.
+    private static let scrubShapes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"sk-[A-Za-z0-9_\-*.]{6,}"#),
+        try! NSRegularExpression(pattern: #"AIza[A-Za-z0-9_\-]{10,}"#),
+        try! NSRegularExpression(pattern: #"AQ\.[A-Za-z0-9_\-]{10,}"#),
+        try! NSRegularExpression(pattern: #"gsk_[A-Za-z0-9]{10,}"#),
+    ]
+
     static func scrub(_ text: String, hiding key: String?) -> String {
         var text = text
         if let key, key.count >= 8 {
             text = text.replacingOccurrences(of: key, with: "••••")
-            // A quoted part of it, as "sk-abc…wxyz" is.
             text = text.replacingOccurrences(of: String(key.prefix(8)), with: "••••")
             text = text.replacingOccurrences(of: String(key.suffix(4)), with: "••••")
         }
-        let shapes = [#"sk-[A-Za-z0-9_\-*.]{6,}"#, #"AIza[A-Za-z0-9_\-]{10,}"#, #"AQ\.[A-Za-z0-9_\-]{10,}"#, #"gsk_[A-Za-z0-9]{10,}"#]
-        for shape in shapes {
-            text = text.replacingOccurrences(of: shape, with: "••••", options: .regularExpression)
+        for shape in scrubShapes {
+            let range = NSRange(text.startIndex..., in: text)
+            text = shape.stringByReplacingMatches(in: text, range: range, withTemplate: "••••")
         }
         return text
     }

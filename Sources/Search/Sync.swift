@@ -188,9 +188,24 @@ final class Sync: ObservableObject {
     private var pending: DispatchWorkItem?
     private var watchers: [String: DispatchSourceFileSystemObject] = [:]
     private var running = false
-    /// Turned on, off or to another folder: a pass still under way when it
-    /// changes writes nothing and changes nothing here.
     private var generation = 0
+    private var appLocalVersion = 1
+    private var profileLocalVersion = 1
+    private var cleanScopes: [String: CleanState] = [:]
+    private var suppressWatcherUntil: [String: TimeInterval] = [:]
+    private(set) var fullPassesCount = 0
+    private(set) var skippedPassesCount = 0
+    private(set) var watcherSuppressedCount = 0
+
+    private struct CleanState: Sendable {
+        let localVersion: Int
+        let macName: String
+        let stateStamp: FileStamp?
+        let ownStamp: FileStamp?
+        let remoteStamps: [String: FileStamp]
+        let names: [String]
+        let lastFullPassAt: TimeInterval
+    }
 
     private init() {}
 
@@ -247,10 +262,21 @@ final class Sync: ObservableObject {
     }
 
     private func begin() {
-        let poke: (Notification) -> Void = { [weak self] _ in self?.schedule() }
-        for name in [Spaces.changed, Pins.changed, Bookmarks.saved, NSApplication.didBecomeActiveNotification] {
-            NotificationCenter.default.publisher(for: name).sink(receiveValue: poke).store(in: &bag)
+        cleanScopes.removeAll()
+        suppressWatcherUntil.removeAll()
+        appLocalVersion += 1
+        profileLocalVersion += 1
+        let pokeProfile: (Notification) -> Void = { [weak self] _ in
+            guard let self else { return }
+            self.profileLocalVersion += 1
+            self.schedule()
         }
+        for name in [Spaces.changed, Pins.changed, Bookmarks.saved] {
+            NotificationCenter.default.publisher(for: name).sink(receiveValue: pokeProfile).store(in: &bag)
+        }
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in self?.schedule() }
+            .store(in: &bag)
         let prefs = Shared.prefs
         let prefChanged: [AnyPublisher<Void, Never>] = [
             prefs.$look.dropFirst().map { _ in () }.eraseToAnyPublisher(),
@@ -273,11 +299,15 @@ final class Sync: ObservableObject {
             prefs.$bookmarksInSidebar.dropFirst().map { _ in () }.eraseToAnyPublisher(),
             prefs.$confirmsQuit.dropFirst().map { _ in () }.eraseToAnyPublisher(),
         ]
-        Publishers.MergeMany(prefChanged).sink { [weak self] in self?.schedule() }.store(in: &bag)
+        Publishers.MergeMany(prefChanged).sink { [weak self] in
+            guard let self else { return }
+            self.appLocalVersion += 1
+            self.schedule()
+        }.store(in: &bag)
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pass() }
         }
-        timer?.tolerance = 5 // Lets macOS batch this wakeup with others.
+        timer?.tolerance = 5
         schedule(after: 1)
     }
 
@@ -290,6 +320,8 @@ final class Sync: ObservableObject {
         pending = nil
         for watcher in watchers.values { watcher.cancel() }
         watchers = [:]
+        cleanScopes.removeAll()
+        suppressWatcherUntil.removeAll()
     }
 
     /// A pass a moment from now; anything else that changes meanwhile joins it.
@@ -321,39 +353,73 @@ final class Sync: ObservableObject {
     /// fifth of a second every time a pass followed a click (a space
     /// switched, a tab moved).
     func pass() {
+        guard !running else { return }
+        Task { @MainActor [weak self] in
+            await self?.runPass()
+        }
+    }
+
+    func runPass() async {
         guard let folder, let root, !running else { return }
         pending?.cancel()
         pending = nil
-        // A folder not there — a disk not plugged in, Dropbox not running —
-        // is no reason to think everything was deleted: nothing happens.
         var isFolder: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder), isFolder.boolValue else {
             problem = "The folder isn\u{2019}t there"
             return
         }
         running = true
+        defer { running = false }
         let prefs = Shared.prefs
         let profiles = Profiles.shared.list.map(\.id)
         let started = generation
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.running = false }
-            var seen = Set<String>()
-            seen.formUnion(await self.run(scope: "app", in: root, current: { SyncSettings.items(prefs, agreed: $0) }, apply: { live in
-                SyncSettings.apply(live, to: prefs)
-            }, always: true, live: { [weak self] in
-                Sync.carriesOn(started: started, now: self?.generation, profile: nil, profiles: [])
-            }))
-            for id in profiles where self.generation == started {
+        var seen = Set<String>()
+        seen.formUnion(await run(scope: "app", in: root, current: { SyncSettings.items(prefs, agreed: $0) }, apply: { live in
+            SyncSettings.apply(live, to: prefs)
+        }, always: true, live: { [weak self] in
+            Sync.carriesOn(started: started, now: self?.generation, profile: nil, profiles: [])
+        }))
+        if profiles.count <= 1 {
+            for id in profiles where generation == started {
                 guard let profile = Profiles.shared.list.first(where: { $0.id == id }) else { continue }
-                seen.formUnion(await self.runProfile(profile, in: root, live: { [weak self] in
+                seen.formUnion(await runProfile(profile, in: root, prefetched: nil, live: { [weak self] in
                     Sync.carriesOn(started: started, now: self?.generation, profile: id, profiles: Profiles.shared.list.map(\.id))
                 }))
             }
-            guard self.generation == started else { return }
-            self.others = seen.sorted()
-            if self.problem == nil { self.lastSynced = Date() }
+        } else {
+            let device = self.device
+            let localVer = self.profileLocalVersion
+            let macName = Sync.macName
+            let now = Date().timeIntervalSince1970
+            let cleanMap = self.cleanScopes
+            let prefetched: [UUID: ReadOutcome] = await withTaskGroup(of: (UUID, ReadOutcome).self) { group in
+                for id in profiles {
+                    let scope = Sync.scope(id)
+                    let scopeFolder = root.appendingPathComponent(scope, isDirectory: true)
+                    let stateURL = Sync.stateFile(scope)
+                    let own = scopeFolder.appendingPathComponent(device + ".json")
+                    let clean = cleanMap[scope]
+                    group.addTask(priority: .utility) {
+                        let outcome = Sync.readOrSkip(folder: scopeFolder, state: stateURL, own: own, scope: scope,
+                                                      device: device, clean: clean, localVersion: localVer,
+                                                      macName: macName, now: now)
+                        return (id, outcome)
+                    }
+                }
+                var out: [UUID: ReadOutcome] = [:]
+                for await (id, outcome) in group { out[id] = outcome }
+                return out
+            }
+            for id in profiles where generation == started {
+                guard let profile = Profiles.shared.list.first(where: { $0.id == id }) else { continue }
+                seen.formUnion(await runProfile(profile, in: root, prefetched: prefetched[id], live: { [weak self] in
+                    Sync.carriesOn(started: started, now: self?.generation, profile: id, profiles: Profiles.shared.list.map(\.id))
+                }))
+            }
         }
+        guard generation == started else { return }
+        others = seen.sorted()
+        if problem == nil { lastSynced = Date() }
     }
 
     /// Whether a pass carries on after waiting on the disk: not once sync was
@@ -372,15 +438,44 @@ final class Sync: ObservableObject {
         var theirs: [[String: SyncEntry]] = []
         var names: [String] = []
         var written: SyncFile?
+        var stateStamp: FileStamp?
+        var ownStamp: FileStamp?
+        var remoteStamps: [String: FileStamp] = [:]
+    }
+
+    private enum ReadOutcome: Sendable {
+        case skipped(names: [String])
+        case loaded(Read)
     }
 
     private nonisolated static let readCacheLock = NSLock()
     nonisolated(unsafe) private static var stateCache: [String: (stamp: FileStamp, value: [String: SyncEntry])] = [:]
     nonisolated(unsafe) private static var fileCache: [String: (stamp: FileStamp, scope: String, value: SyncFile)] = [:]
 
-    nonisolated private static func readCachedState(_ url: URL) -> [String: SyncEntry]? {
+    nonisolated private static func storeCachedState(_ url: URL, stamp: FileStamp, value: [String: SyncEntry]) {
+        readCacheLock.lock()
+        stateCache[url.path] = (stamp, value)
+        readCacheLock.unlock()
+    }
+
+    nonisolated private static func storeCachedFile(_ url: URL, stamp: FileStamp, scope: String, value: SyncFile) {
+        readCacheLock.lock()
+        fileCache[url.path] = (stamp, scope, value)
+        readCacheLock.unlock()
+    }
+
+    nonisolated private static func cachedFileIfMatching(_ url: URL, stamp: FileStamp, scope: String) -> SyncFile? {
+        readCacheLock.lock()
+        defer { readCacheLock.unlock() }
+        if let cached = fileCache[url.path], cached.stamp == stamp, cached.scope == scope {
+            return cached.value
+        }
+        return nil
+    }
+
+    nonisolated private static func readCachedState(_ url: URL, knownStamp: FileStamp? = nil) -> [String: SyncEntry]? {
         let path = url.path
-        guard let stamp = FileStamp.of(path) else {
+        guard let stamp = knownStamp ?? FileStamp.of(path) else {
             readCacheLock.lock()
             stateCache.removeValue(forKey: path)
             readCacheLock.unlock()
@@ -400,9 +495,9 @@ final class Sync: ObservableObject {
         return decoded
     }
 
-    nonisolated private static func readCachedFile(_ url: URL, scope: String, maxSize: Int? = nil) -> SyncFile? {
+    nonisolated private static func readCachedFile(_ url: URL, scope: String, maxSize: Int? = nil, knownStamp: FileStamp? = nil) -> SyncFile? {
         let path = url.path
-        guard let stamp = FileStamp.of(path) else {
+        guard let stamp = knownStamp ?? FileStamp.of(path) else {
             readCacheLock.lock()
             fileCache.removeValue(forKey: path)
             readCacheLock.unlock()
@@ -425,37 +520,72 @@ final class Sync: ObservableObject {
         return decoded
     }
 
-    nonisolated private static func read(folder: URL, state stateURL: URL, own: URL, scope: String, device: String) -> Read {
+    nonisolated private static func readOrSkip(folder: URL, state stateURL: URL, own: URL, scope: String, device: String,
+                                               clean: CleanState?, localVersion: Int, macName: String, now: TimeInterval) -> ReadOutcome {
         let files = FileManager.default
-        var out = Read()
         if access(folder.path, F_OK) != 0 {
             do {
                 try files.createDirectory(at: folder, withIntermediateDirectories: true)
             } catch {
-                out.made = false
-                return out
+                var failed = Read()
+                failed.made = false
+                return .loaded(failed)
             }
         }
-        out.state = readCachedState(stateURL)
-        for url in (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+        let stateStamp = FileStamp.of(stateURL.path)
+        let ownStamp = FileStamp.of(own.path)
+        let ownName = own.lastPathComponent
+        let entries = (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        var remoteURLs: [(name: String, url: URL, stamp: FileStamp)] = []
+        var remoteStamps: [String: FileStamp] = [:]
+        var hasPlaceholders = false
+        for url in entries {
             let name = url.lastPathComponent
             if name.hasPrefix("."), name.hasSuffix(".json.icloud") {
                 try? files.startDownloadingUbiquitousItem(at: url)
+                hasPlaceholders = true
                 continue
             }
-            guard name.hasSuffix(".json"), url != own else { continue }
-            if let status = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus,
+            guard name.hasSuffix(".json"), name != ownName else { continue }
+            if let stamp = FileStamp.of(url.path) {
+                remoteStamps[name] = stamp
+                remoteURLs.append((name, url, stamp))
+            }
+        }
+        if let clean, !hasPlaceholders,
+           clean.localVersion == localVersion,
+           clean.macName == macName,
+           clean.stateStamp == stateStamp,
+           clean.ownStamp == ownStamp,
+           clean.remoteStamps == remoteStamps,
+           now - clean.lastFullPassAt < 300 {
+            return .skipped(names: clean.names)
+        }
+        var out = Read()
+        out.stateStamp = stateStamp
+        out.ownStamp = ownStamp
+        out.remoteStamps = remoteStamps
+        out.state = readCachedState(stateURL, knownStamp: stateStamp)
+        for item in remoteURLs {
+            if let cached = cachedFileIfMatching(item.url, stamp: item.stamp, scope: scope) {
+                guard cached.device != device else { continue }
+                out.theirs.append(cached.items)
+                out.names.append(cached.name ?? "Another Mac")
+                continue
+            }
+            if let status = try? item.url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus,
                status != .current {
-                try? files.startDownloadingUbiquitousItem(at: url)
+                try? files.startDownloadingUbiquitousItem(at: item.url)
                 continue
             }
-            guard let file = readCachedFile(url, scope: scope, maxSize: 32 << 20), file.device != device
+            guard let file = readCachedFile(item.url, scope: scope, maxSize: 32 << 20, knownStamp: item.stamp),
+                  file.device != device
             else { continue }
             out.theirs.append(file.items)
             out.names.append(file.name ?? "Another Mac")
         }
-        out.written = readCachedFile(own, scope: scope)
-        return out
+        out.written = readCachedFile(own, scope: scope, knownStamp: ownStamp)
+        return .loaded(out)
     }
 
     private static func snapshotProfile(_ profile: UUID) -> SyncProfileSnapshot {
@@ -485,61 +615,105 @@ final class Sync: ObservableObject {
         return out
     }
 
-    private func runProfile(_ profile: Profile, in root: URL, live: () -> Bool) async -> [String] {
+    private func runProfile(_ profile: Profile, in root: URL, prefetched: ReadOutcome?, live: () -> Bool) async -> [String] {
         let scope = Sync.scope(profile.id)
         let folder = root.appendingPathComponent(scope, isDirectory: true)
         let stateURL = Sync.stateFile(scope)
         let device = self.device
         let own = folder.appendingPathComponent(device + ".json")
-        let got = await Task.detached(priority: .utility) {
-            Sync.read(folder: folder, state: stateURL, own: own, scope: scope, device: device)
-        }.value
-        guard live() else { return [] }
-        guard got.made else {
-            problem = "Search can\u{2019}t write in that folder"
-            return []
-        }
-        problem = nil
-        watch(folder, scope: scope)
-        let snapshot = Sync.snapshotProfile(profile.id)
+        let localVer = self.profileLocalVersion
+        let macName = Sync.macName
         let now = Date().timeIntervalSince1970
-        let computed = await Task.detached(priority: .utility) { () -> (here: [String: String], merged: [String: SyncEntry], liveMap: [String: String], name: String) in
-            let base = got.state ?? [:]
-            let here = Sync.buildProfileItems(snapshot, base: SyncMerge.live(base))
-            let merged = SyncMerge.pass(current: here, base: got.state, theirs: got.theirs, device: device, now: now,
-                                        understood: SyncItems.understood)
-            return (here, merged, SyncMerge.live(merged), Sync.macName)
-        }.value
-        guard live() else { return [] }
-        let base = got.state ?? [:]
-        if computed.liveMap != computed.here { Sync.apply(computed.liveMap, to: profile) }
-        let newFile = got.written?.items != computed.merged || got.written?.name != computed.name
-        let changed = computed.merged != base
-        guard changed || newFile else { return got.names }
-        let started = generation
-        await Task.detached(priority: .utility) {
-            if changed, let data = SyncMerge.encodeState(computed.merged) {
-                try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: stateURL, options: .atomic)
-            }
-            if newFile {
-                let file = SyncFile(format: SyncMerge.format, device: device, name: computed.name, scope: scope, written: now, items: computed.merged)
-                if let data = SyncMerge.encode(file) { try? data.write(to: own, options: .atomic) }
-            }
-        }.value
-        if generation != started {
-            if changed { try? FileManager.default.removeItem(at: stateURL) }
-            if newFile { try? FileManager.default.removeItem(at: own) }
-            return []
+        let clean = self.cleanScopes[scope]
+        let outcome: ReadOutcome
+        if let prefetched {
+            outcome = prefetched
+        } else {
+            outcome = await Task.detached(priority: .utility) {
+                Sync.readOrSkip(folder: folder, state: stateURL, own: own, scope: scope, device: device,
+                                clean: clean, localVersion: localVer, macName: macName, now: now)
+            }.value
         }
-        return got.names
+        guard live() else { return [] }
+        switch outcome {
+        case .skipped(let names):
+            problem = nil
+            watch(folder, scope: scope)
+            skippedPassesCount += 1
+            return names
+        case .loaded(let got):
+            guard got.made else {
+                problem = "Search can\u{2019}t write in that folder"
+                return []
+            }
+            problem = nil
+            watch(folder, scope: scope)
+            fullPassesCount += 1
+            let snapshotVer = self.profileLocalVersion
+            let snapshot = Sync.snapshotProfile(profile.id)
+            let computed = await Task.detached(priority: .utility) { () -> (here: [String: String], merged: [String: SyncEntry], liveMap: [String: String], name: String) in
+                let base = got.state ?? [:]
+                let here = Sync.buildProfileItems(snapshot, base: SyncMerge.live(base))
+                let merged = SyncMerge.pass(current: here, base: got.state, theirs: got.theirs, device: device, now: now,
+                                            understood: SyncItems.understood)
+                return (here, merged, SyncMerge.live(merged), macName)
+            }.value
+            guard live() else { return [] }
+            let base = got.state ?? [:]
+            let appliedChanges = computed.liveMap != computed.here
+            if appliedChanges { Sync.apply(computed.liveMap, to: profile) }
+            let newFile = got.written?.items != computed.merged || got.written?.name != computed.name
+            let changed = computed.merged != base
+            if !changed && !newFile {
+                if !appliedChanges && self.profileLocalVersion == snapshotVer {
+                    cleanScopes[scope] = CleanState(
+                        localVersion: snapshotVer, macName: computed.name, stateStamp: got.stateStamp,
+                        ownStamp: got.ownStamp, remoteStamps: got.remoteStamps, names: got.names, lastFullPassAt: now
+                    )
+                }
+                return got.names
+            }
+            let started = generation
+            if newFile {
+                suppressWatcherUntil[scope] = ProcessInfo.processInfo.systemUptime + 1.0
+            }
+            let writtenStamps: (state: FileStamp?, own: FileStamp?) = await Task.detached(priority: .utility) {
+                var newStateStamp = got.stateStamp
+                var newOwnStamp = got.ownStamp
+                if changed, let data = SyncMerge.encodeState(computed.merged) {
+                    try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if (try? data.write(to: stateURL, options: .atomic)) != nil,
+                       let stamp = FileStamp.of(stateURL.path) {
+                        Sync.storeCachedState(stateURL, stamp: stamp, value: computed.merged)
+                        newStateStamp = stamp
+                    }
+                }
+                if newFile {
+                    let file = SyncFile(format: SyncMerge.format, device: device, name: computed.name, scope: scope, written: now, items: computed.merged)
+                    if let data = SyncMerge.encode(file),
+                       (try? data.write(to: own, options: .atomic)) != nil,
+                       let stamp = FileStamp.of(own.path) {
+                        Sync.storeCachedFile(own, stamp: stamp, scope: scope, value: file)
+                        newOwnStamp = stamp
+                    }
+                }
+                return (newStateStamp, newOwnStamp)
+            }.value
+            if generation != started {
+                if changed { try? FileManager.default.removeItem(at: stateURL) }
+                if newFile { try? FileManager.default.removeItem(at: own) }
+                return []
+            }
+            if !appliedChanges && self.profileLocalVersion == snapshotVer {
+                cleanScopes[scope] = CleanState(
+                    localVersion: snapshotVer, macName: computed.name, stateStamp: writtenStamps.state,
+                    ownStamp: writtenStamps.own, remoteStamps: got.remoteStamps, names: got.names, lastFullPassAt: now
+                )
+            }
+            return got.names
+        }
     }
 
-    /// One scope: stamped, merged with the other Macs' files, applied, and
-    /// written. The names of the other Macs read.
-    /// `always`: apply the merged items even when they match `current` —
-    /// settings, whose `current` may stand in what was agreed for what this
-    /// Mac shows (SyncSettings.defaultChanged); applying writes only what differs.
     private func run(scope: String, in root: URL, current: ([String: String]) -> [String: String],
                      apply: ([String: String]) -> Void, always: Bool = false,
                      live: () -> Bool) async -> [String] {
@@ -547,59 +721,130 @@ final class Sync: ObservableObject {
         let stateURL = Sync.stateFile(scope)
         let device = self.device
         let own = folder.appendingPathComponent(device + ".json")
-        let got = await Task.detached(priority: .utility) {
-            Sync.read(folder: folder, state: stateURL, own: own, scope: scope, device: device)
+        let localVer = self.appLocalVersion
+        let macName = Sync.macName
+        let now = Date().timeIntervalSince1970
+        let clean = self.cleanScopes[scope]
+        let outcome = await Task.detached(priority: .utility) {
+            Sync.readOrSkip(folder: folder, state: stateURL, own: own, scope: scope, device: device,
+                            clean: clean, localVersion: localVer, macName: macName, now: now)
         }.value
         guard live() else { return [] }
-        guard got.made else {
-            problem = "Search can\u{2019}t write in that folder"
-            return []
-        }
-        problem = nil
-        watch(folder, scope: scope)
-        let base = got.state ?? [:]
-        let now = Date().timeIntervalSince1970
-
-        // A Mac joining a folder other Macs already use takes what they
-        // agreed where both have something; the first Mac there sets it.
-        let here = current(SyncMerge.live(base))
-        let merged = SyncMerge.pass(current: here, base: got.state, theirs: got.theirs, device: device, now: now,
-                                    understood: SyncItems.understood)
-        let live = SyncMerge.live(merged)
-        if live != here || always { apply(live) }
-        // This Mac's file, only when it says something new.
-        let name = Sync.macName
-        let newFile = got.written?.items != merged || got.written?.name != name
-        let changed = merged != base
-        guard changed || newFile else { return got.names }
-        let started = generation
-        await Task.detached(priority: .utility) {
-            if changed, let data = SyncMerge.encodeState(merged) {
-                try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: stateURL, options: .atomic)
+        switch outcome {
+        case .skipped(let names):
+            problem = nil
+            watch(folder, scope: scope)
+            skippedPassesCount += 1
+            return names
+        case .loaded(let got):
+            guard got.made else {
+                problem = "Search can\u{2019}t write in that folder"
+                return []
             }
+            problem = nil
+            watch(folder, scope: scope)
+            fullPassesCount += 1
+            let snapshotVer = self.appLocalVersion
+            let base = got.state ?? [:]
+            let here = current(SyncMerge.live(base))
+            let merged = SyncMerge.pass(current: here, base: got.state, theirs: got.theirs, device: device, now: now,
+                                        understood: SyncItems.understood)
+            let liveMap = SyncMerge.live(merged)
+            if liveMap != here || always { apply(liveMap) }
+            let newFile = got.written?.items != merged || got.written?.name != macName
+            let changed = merged != base
+            if !changed && !newFile {
+                if self.appLocalVersion == snapshotVer {
+                    cleanScopes[scope] = CleanState(
+                        localVersion: snapshotVer, macName: macName, stateStamp: got.stateStamp,
+                        ownStamp: got.ownStamp, remoteStamps: got.remoteStamps, names: got.names, lastFullPassAt: now
+                    )
+                }
+                return got.names
+            }
+            let started = generation
             if newFile {
-                let file = SyncFile(format: SyncMerge.format, device: device, name: name, scope: scope, written: now, items: merged)
-                if let data = SyncMerge.encode(file) { try? data.write(to: own, options: .atomic) }
+                suppressWatcherUntil[scope] = ProcessInfo.processInfo.systemUptime + 1.0
             }
-        }.value
-        // Turned off or moved while writing: what was just written goes, as
-        // Turn Off took it away (a new pass waits for `running`).
-        if generation != started {
-            if changed { try? FileManager.default.removeItem(at: stateURL) }
-            if newFile { try? FileManager.default.removeItem(at: own) }
-            return []
+            let writtenStamps: (state: FileStamp?, own: FileStamp?) = await Task.detached(priority: .utility) {
+                var newStateStamp = got.stateStamp
+                var newOwnStamp = got.ownStamp
+                if changed, let data = SyncMerge.encodeState(merged) {
+                    try? FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if (try? data.write(to: stateURL, options: .atomic)) != nil,
+                       let stamp = FileStamp.of(stateURL.path) {
+                        Sync.storeCachedState(stateURL, stamp: stamp, value: merged)
+                        newStateStamp = stamp
+                    }
+                }
+                if newFile {
+                    let file = SyncFile(format: SyncMerge.format, device: device, name: macName, scope: scope, written: now, items: merged)
+                    if let data = SyncMerge.encode(file),
+                       (try? data.write(to: own, options: .atomic)) != nil,
+                       let stamp = FileStamp.of(own.path) {
+                        Sync.storeCachedFile(own, stamp: stamp, scope: scope, value: file)
+                        newOwnStamp = stamp
+                    }
+                }
+                return (newStateStamp, newOwnStamp)
+            }.value
+            if generation != started {
+                if changed { try? FileManager.default.removeItem(at: stateURL) }
+                if newFile { try? FileManager.default.removeItem(at: own) }
+                return []
+            }
+            if self.appLocalVersion == snapshotVer {
+                cleanScopes[scope] = CleanState(
+                    localVersion: snapshotVer, macName: macName, stateStamp: writtenStamps.state,
+                    ownStamp: writtenStamps.own, remoteStamps: got.remoteStamps, names: got.names, lastFullPassAt: now
+                )
+            }
+            return got.names
         }
-        return got.names
     }
 
-    /// A file of another Mac arriving or changing: a pass soon.
     private func watch(_ folder: URL, scope: String) {
         guard watchers[scope] == nil else { return }
         let descriptor = open(folder.path, O_EVTONLY)
         guard descriptor >= 0 else { return }
+        let ownName = device + ".json"
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: [.write, .rename, .delete], queue: .main)
-        source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.schedule() } }
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let until = self.suppressWatcherUntil[scope],
+                   ProcessInfo.processInfo.systemUptime < until,
+                   let clean = self.cleanScopes[scope] {
+                    let expected = clean.remoteStamps
+                    let started = self.generation
+                    Task.detached(priority: .utility) { [weak self] in
+                        let entries = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+                        var current: [String: FileStamp] = [:]
+                        var hasPlaceholder = false
+                        for url in entries {
+                            let name = url.lastPathComponent
+                            if name.hasPrefix("."), name.hasSuffix(".json.icloud") {
+                                hasPlaceholder = true
+                                break
+                            }
+                            guard name.hasSuffix(".json"), name != ownName else { continue }
+                            if let stamp = FileStamp.of(url.path) { current[name] = stamp }
+                        }
+                        let unchanged = !hasPlaceholder && current == expected
+                        await MainActor.run { [weak self] in
+                            guard let self, self.generation == started else { return }
+                            if unchanged {
+                                self.watcherSuppressedCount += 1
+                            } else {
+                                self.schedule()
+                            }
+                        }
+                    }
+                    return
+                }
+                self.schedule()
+            }
+        }
         source.setCancelHandler { close(descriptor) }
         source.resume()
         watchers[scope] = source
