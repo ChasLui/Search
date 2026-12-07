@@ -11132,6 +11132,18 @@ final class Browser: NSObject, ObservableObject {
         }
     }
 
+    func toggleTranslate() {
+        active?.toggleTranslation()
+    }
+
+    func toggleTranslateDisplayMode() {
+        active?.toggleTranslationDisplayMode()
+    }
+
+    func translateSelection() {
+        active?.translateSelection()
+    }
+
     // A peek has the page in front; the tab underneath stays where it was.
     func reload(fromOrigin: Bool = false) { ((peekInFront ? peekTab : nil) ?? active)?.reload(fromOrigin: fromOrigin) }
     func back() { active?.back() }

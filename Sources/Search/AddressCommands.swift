@@ -259,12 +259,16 @@ enum AddressCommand: Equatable {
     /// Those the menu greys out without a web page in front.
     private static let needsPage: Set<String> = [
         "file.share", "file.savePage", "file.exportPDF", "file.print", "edit.copyCleanLink", "view.reader",
+        "view.translate", "view.translateMode", "view.translateSelection",
         "view.summarize", "view.ask", "tabs.duplicate", "tabs.copyAddress", "tabs.copyMarkdown", "bookmarks.add",
         "view.style", "view.developerMode", "tabs.sleep",
     ]
     /// More words for a few, the ones other browsers use.
     private static let alsoCalled: [String: String] = [
         "view.reader": "reader view", "tabs.mute": "mute", "view.float": "picture in picture pip",
+        "view.translate": "immersive bilingual translate page",
+        "view.translateMode": "bilingual replace translation mode",
+        "view.translateSelection": "translate selected text popup",
         "view.inspector": "devtools developer tools", "bookmarks.add": "bookmark", "view.hide": "zapper",
         "view.style": "boost css", "view.developerMode": "dev localhost cache inspector",
         "tabs.sleep": "discard suspend hibernate",
@@ -272,6 +276,9 @@ enum AddressCommand: Equatable {
     /// Chinese aliases for menu commands whose phrasing varies across browsers.
     private static let alsoCalledChinese: [String: String] = [
         "view.reader": "阅读器 阅读视图",
+        "view.translate": "沉浸式翻译 双语对照 翻译网页",
+        "view.translateMode": "双语 仅译文 切换翻译模式",
+        "view.translateSelection": "划词翻译 翻译选中文本",
         "tabs.mute": "静音 停止声音",
         "view.float": "画中画 悬浮视频",
         "view.inspector": "开发者工具 网页检查器 调试",

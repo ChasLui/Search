@@ -52,7 +52,9 @@ final class SelectionRelay: NSObject, WKScriptMessageHandler {
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         let text = (message.body as? [String: Any])?["text"] as? String ?? ""
+        let frame = message.frameInfo
         MainActor.assumeIsolated { [weak self] in
+            self?.tab?.lastSelectionFrame = frame.isMainFrame ? nil : frame
             self?.tab?.built?.keepSelection(text)
         }
     }

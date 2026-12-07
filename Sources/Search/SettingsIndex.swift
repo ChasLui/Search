@@ -673,7 +673,31 @@ enum SettingsIndex {
               keys: ["fullscreen.keepsWindow"], words: ["full screen", "desktop", "space", "video"], advanced: true, within: "fullscreen.extras"),
         .init(id: "translate.target", group: "pages", icon: "translate",
               title: "Translation language", detail: "Pages are translated on this Mac",
-              keys: ["translate.target"], words: ["translate", "language"]),
+              keys: ["translate.target"], words: ["translate", "language", "immersive", "bilingual"]),
+        .init(id: "translate.displayMode", group: "pages", icon: "text.alignleft",
+              title: "Display mode", detail: "Show bilingual paragraphs side by side or replace text in place",
+              keys: ["translate.displayMode"], words: ["bilingual", "immersive", "replace", "dual", "translate"], within: "translate.target"),
+        .init(id: "translate.bilingualStyle", group: "pages", icon: "paintbrush",
+              title: "Bilingual style", detail: "Visual style for translated paragraphs below the original",
+              keys: ["translate.bilingualStyle"], words: ["bilingual", "border", "dashed", "blur", "highlight", "italic", "style", "translate"], within: "translate.target"),
+        .init(id: "translate.scope", group: "pages", icon: "doc.plaintext",
+              title: "Translation area", detail: "Focus on main reading content or translate every part of the page",
+              keys: ["translate.scope"], words: ["main content", "full page", "smart", "area", "scope", "translate"], within: "translate.target"),
+        .init(id: "translate.hoverTrigger", group: "pages", icon: "cursorarrow.rays",
+              title: "Hover translate", detail: "Hold a modifier key over a paragraph to translate just that block",
+              keys: ["translate.hoverTrigger"], words: ["hover", "mouse", "option", "paragraph", "immersive", "translate"], within: "translate.target"),
+        .init(id: "translate.inputEnabled", group: "pages", icon: "keyboard",
+              title: "Input box translation", detail: "Press Space three times in a text field to translate what you typed",
+              keys: ["translate.inputEnabled"], words: ["input", "triple space", "textarea", "write", "translate"], within: "translate.target"),
+        .init(id: "translate.selectionButton", group: "pages", icon: "character.cursor.ibeam",
+              title: "Quick selection button", detail: "Show a small translate button beside selected text",
+              keys: ["translate.selectionButton"], words: ["selection", "popup", "word", "highlight", "translate"], within: "translate.target"),
+        .init(id: "translate.subtitles", group: "pages", icon: "captions.bubble",
+              title: "Bilingual video subtitles", detail: "Show translated captions beneath YouTube and HTML5 video subtitles",
+              keys: ["translate.subtitles"], words: ["subtitle", "captions", "youtube", "video", "bilingual", "translate"], within: "translate.target"),
+        .init(id: "translate.engine", group: "pages", icon: "cpu",
+              title: "Translation engine", detail: "Use Apple on this Mac by default, or an optional local or cloud service",
+              keys: ["translate.engine"], words: ["engine", "apple", "ollama", "lm studio", "openai", "claude", "gemini", "deepl", "ai", "translate"], within: "translate.target"),
         .init(id: "pageZoom", group: "pages", icon: "plus.magnifyingglass",
               title: "Page zoom", detail: "Where every site starts. ⌘+ and ⌘− are kept for each site",
               keys: ["pageZoom"], words: ["zoom", "size", "scale"]),
@@ -1796,6 +1820,14 @@ extension SettingsIndex {
             "tabs.newPrivate": prefs.newTabsArePrivate,
             "tabs.mirror": prefs.mirrorsTabs,
             "sidebar.slides": prefs.slidesColumn,
+            "translate.displayMode": prefs.translateDisplayMode.rawValue,
+            "translate.bilingualStyle": prefs.translateBilingualStyle.rawValue,
+            "translate.scope": prefs.translateScope.rawValue,
+            "translate.hoverTrigger": prefs.translateHoverTrigger.rawValue,
+            "translate.inputEnabled": prefs.translateInputEnabled,
+            "translate.selectionButton": prefs.translateSelectionButton,
+            "translate.subtitles": prefs.translateSubtitles,
+            "translate.engine": prefs.translateEngine.rawValue,
             "always": [
                 "splitView": prefs.splitView, "tabs.groups": prefs.usesTabGroups,
                 "panel.sites": prefs.sitesInPanel, "translate": PageTranslator.enabled,
@@ -1889,6 +1921,30 @@ extension SettingsIndex {
             LikeArc.shared.setUp(prefs)
         case "arc.undo":
             LikeArc.shared.undo(prefs)
+        case "translate.displayMode":
+            guard let mode = (value as? String).flatMap(TranslateDisplayMode.init(rawValue:)) else { return false }
+            prefs.translateDisplayMode = mode
+        case "translate.bilingualStyle":
+            guard let style = (value as? String).flatMap(TranslateBilingualStyle.init(rawValue:)) else { return false }
+            prefs.translateBilingualStyle = style
+        case "translate.scope":
+            guard let scope = (value as? String).flatMap(TranslateScope.init(rawValue:)) else { return false }
+            prefs.translateScope = scope
+        case "translate.hoverTrigger":
+            guard let trigger = (value as? String).flatMap(TranslateHoverTrigger.init(rawValue:)) else { return false }
+            prefs.translateHoverTrigger = trigger
+        case "translate.inputEnabled":
+            guard let on = value as? Bool else { return false }
+            prefs.translateInputEnabled = on
+        case "translate.selectionButton":
+            guard let on = value as? Bool else { return false }
+            prefs.translateSelectionButton = on
+        case "translate.subtitles":
+            guard let on = value as? Bool else { return false }
+            prefs.translateSubtitles = on
+        case "translate.engine":
+            guard let engine = (value as? String).flatMap(TranslateEngine.init(rawValue:)) else { return false }
+            prefs.translateEngine = engine
         default:
             return false
         }

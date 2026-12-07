@@ -1015,10 +1015,17 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
     /// there, a private tab's own Always Translate, and the page a tab put
     /// to sleep translated was on. All in memory, gone with the tab.
     @Published var translation: TranslationMark?
+    @Published var translationProgress: (done: Int, total: Int) = (0, 0)
+    var translateMenuOpen = false
     var translator: PageTranslator?
     var translateFrames: [WKFrameInfo] = []
     var translateLanguages: Set<String> = []
+    var translateAlwaysSites: Set<String> = []
+    var translateNeverSites: Set<String> = []
     var translateOnWake: (url: URL, to: String)?
+    var translateEpoch: Int = 0
+    var translateInteractiveTasks: [Task<Void, Never>] = []
+    var lastSelectionFrame: WKFrameInfo?
     private let translateRelay = TranslateRelay()
     private let passkeyRelay = PasskeyRelay()
     private let hovered = HoveredLink()
@@ -1480,6 +1487,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         web.onBookmark = { [weak self] in if let self { self.onBookmark?(self) } }
         web.translating = { [weak self] in self.map { $0.translator != nil && $0.translation?.failed != true } ?? false }
         web.onTranslate = { [weak self] in self?.toggleTranslation() }
+        web.onTranslateSelection = { [weak self] in self?.translateSelection() }
         web.onImage = { [weak self] url, copy in
             guard let self else { return }
             self.onImageItem?(self, url, copy)
@@ -1785,7 +1793,9 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         let meetPiPOn = MeetPiP.on
         let passkeysOffered = FormRelay.passkeysOffered
         let securityKeys = !passkeysOffered && Passkeys.securityKeysPossible
-        let translatorEnabled = PageTranslator.enabled
+        // Always arm translatorAnnounce so switching to an opt-in engine on macOS 14
+        // works immediately on already-open tabs without reload.
+        let translatorEnabled = true
         let showsReading = Shared.prefs.showsReading
         let keepMenu: Bool
         let hasUnmask: Bool
@@ -1962,6 +1972,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         scripts.append(StaticArmScripts.passkeyBridge)
         if translatorEnabled {
             scripts.append(StaticArmScripts.translatorAnnounce)
+            scripts.append(Armed.script(PageTranslator.interactiveConfigScript(), .atDocumentEnd, mainFrameOnly: false, in: Web.world))
         }
         if let duskState {
             scripts.append(Dusk.shared.userScript(for: duskState))
@@ -3439,6 +3450,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         web.onBookmark = nil
         web.translating = nil
         web.onTranslate = nil
+        web.onTranslateSelection = nil
         web.onImage = nil
         web.pictureItems = nil
         web.onSearch = nil
@@ -3896,9 +3908,12 @@ final class PageView: WKWebView {
                 menu.cancelTracking()
             }
         }
-        // Translate Page, off unless switched on in Settings (Translate.swift).
+        // Translate Page & Translate Selection (Translate.swift).
         if let item = translateItem() {
             menu.addItem(.separator())
+            if let selItem = translateSelectionItem() {
+                menu.addItem(selItem)
+            }
             menu.addItem(item)
         }
         if let item = menu.items.first(where: { $0.identifier?.rawValue == "WKMenuItemIdentifierSearchWeb" }),
@@ -3936,10 +3951,23 @@ final class PageView: WKWebView {
         return item
     }
 
+    func translateSelectionItem() -> NSMenuItem? {
+        guard PageTranslator.enabled, onTranslateSelection != nil,
+              let sel = selected, Date().timeIntervalSince(sel.at) <= SelectedAddress.fresh,
+              !sel.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        let title = Language.shared.text("context.translate_selection", fallback: "Translate Selection")
+        let item = NSMenuItem(title: title, action: #selector(translateSelectionAction(_:)), keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
     @objc private func translatePage(_ item: NSMenuItem) { onTranslate?() }
-    /// Whether the page is translated, and Translate Page / Show Original.
+    @objc private func translateSelectionAction(_ item: NSMenuItem) { onTranslateSelection?() }
+    /// Whether the page is translated, and Translate Page / Show Original / Translate Selection.
     var translating: (() -> Bool)?
     var onTranslate: (() -> Void)?
+    var onTranslateSelection: (() -> Void)?
 
     /// The item the bench's linkmenu will choose in the next menu.
     static var picking: String?

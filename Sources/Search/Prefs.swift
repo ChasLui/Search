@@ -1629,6 +1629,137 @@ final class Preferences: ObservableObject {
     @Published var translateAlways: Set<String> {
         didSet { store.set(Array(translateAlways).sorted(), forKey: PageTranslator.alwaysKey) }
     }
+    /// How translated pages render: bilingual side-by-side/stacked (default,
+    /// like Immersive Translate) or in-place replacement.
+    @Published var translateDisplayMode: TranslateDisplayMode {
+        didSet {
+            guard translateDisplayMode != oldValue else { return }
+            store.set(translateDisplayMode.rawValue, forKey: "translate.displayMode")
+            PageTranslator.syncOpenTabs()
+        }
+    }
+    /// Visual theme applied to bilingual translation blocks.
+    @Published var translateBilingualStyle: TranslateBilingualStyle {
+        didSet {
+            guard translateBilingualStyle != oldValue else { return }
+            store.set(translateBilingualStyle.rawValue, forKey: "translate.bilingualStyle")
+            PageTranslator.syncOpenTabs()
+        }
+    }
+    /// Smart main-content focus vs full-page translation.
+    @Published var translateScope: TranslateScope {
+        didSet {
+            guard translateScope != oldValue else { return }
+            store.set(translateScope.rawValue, forKey: "translate.scope")
+            PageTranslator.syncOpenTabs()
+        }
+    }
+    /// Modifier key held while hovering a paragraph to toggle single-block
+    /// bilingual translation. Defaults to Option (⌥).
+    @Published var translateHoverTrigger: TranslateHoverTrigger {
+        didSet {
+            guard translateHoverTrigger != oldValue else { return }
+            store.set(translateHoverTrigger.rawValue, forKey: "translate.hoverTrigger")
+            PageTranslator.syncInteractiveConfig()
+        }
+    }
+    /// Triple-space inside text fields translates what you typed in place.
+    @Published var translateInputEnabled: Bool {
+        didSet {
+            persist(translateInputEnabled, old: oldValue, forKey: "translate.inputEnabled")
+            if translateInputEnabled != oldValue { PageTranslator.syncInteractiveConfig() }
+        }
+    }
+    /// Target language for input box translation (empty = auto: English or page language).
+    @Published var translateInputTarget: String {
+        didSet { persist(translateInputTarget, old: oldValue, forKey: "translate.inputTarget") }
+    }
+    /// Show a subtle quick-translate button beside selected text (off by default;
+    /// right-click › Translate Selection is always available).
+    @Published var translateSelectionButton: Bool {
+        didSet {
+            persist(translateSelectionButton, old: oldValue, forKey: "translate.selectionButton")
+            if translateSelectionButton != oldValue { PageTranslator.syncInteractiveConfig() }
+        }
+    }
+    /// Bilingual subtitles on YouTube and HTML5 videos.
+    @Published var translateSubtitles: Bool {
+        didSet {
+            persist(translateSubtitles, old: oldValue, forKey: "translate.subtitles")
+            if translateSubtitles != oldValue { PageTranslator.syncInteractiveConfig() }
+        }
+    }
+    /// Translation engine: Apple on-device (default, offline) or opt-in AI/DeepL.
+    @Published var translateEngine: TranslateEngine {
+        didSet {
+            guard translateEngine != oldValue else { return }
+            store.set(translateEngine.rawValue, forKey: "translate.engine")
+        }
+    }
+    /// Optional model name override for LLM engines (legacy single value;
+    /// per-engine overrides live in `translateModels`).
+    @Published var translateModel: String {
+        didSet { persist(translateModel, old: oldValue, forKey: "translate.model") }
+    }
+    /// Per-engine model overrides so switching Ollama <-> OpenAI never leaks models.
+    @Published var translateModels: [String: String] {
+        didSet { store.set(translateModels, forKey: "translate.models") }
+    }
+    /// Optional API base URL (legacy single value; per-engine overrides live in `translateEndpoints`).
+    @Published var translateCustomEndpoint: String {
+        didSet { persist(translateCustomEndpoint, old: oldValue, forKey: "translate.customEndpoint") }
+    }
+    /// Per-engine endpoint overrides so Ollama / LM Studio / Custom stay isolated.
+    @Published var translateEndpoints: [String: String] {
+        didSet { store.set(translateEndpoints, forKey: "translate.endpoints") }
+    }
+
+    func translateModel(for engine: TranslateEngine) -> String {
+        if let specific = translateModels[engine.rawValue] { return specific }
+        return translateModels.isEmpty && engine == translateEngine ? translateModel : ""
+    }
+
+    func setTranslateModel(_ value: String, for engine: TranslateEngine) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            translateModels.removeValue(forKey: engine.rawValue)
+        } else {
+            translateModels[engine.rawValue] = trimmed
+        }
+    }
+
+    func translateEndpoint(for engine: TranslateEngine) -> String {
+        if let specific = translateEndpoints[engine.rawValue] { return specific }
+        return translateEndpoints.isEmpty && engine == translateEngine ? translateCustomEndpoint : ""
+    }
+
+    func setTranslateEndpoint(_ value: String, for engine: TranslateEngine) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            translateEndpoints.removeValue(forKey: engine.rawValue)
+        } else {
+            translateEndpoints[engine.rawValue] = trimmed
+        }
+    }
+    /// Translation tone/style instruction for LLM engines.
+    @Published var translateTone: TranslateTone {
+        didSet {
+            guard translateTone != oldValue else { return }
+            store.set(translateTone.rawValue, forKey: "translate.tone")
+        }
+    }
+    /// Custom terminology/glossary rules (`term=translation`, one per line).
+    @Published var translateGlossary: String {
+        didSet { persist(translateGlossary, old: oldValue, forKey: "translate.glossary") }
+    }
+    /// Normalized hostnames always translated as their pages open.
+    @Published var translateAlwaysSites: Set<String> {
+        didSet { store.set(Array(translateAlwaysSites).sorted(), forKey: "translate.alwaysSites") }
+    }
+    /// Normalized hostnames never auto-translated (overrides always-translate languages).
+    @Published var translateNeverSites: Set<String> {
+        didSet { store.set(Array(translateNeverSites).sorted(), forKey: "translate.neverSites") }
+    }
     /// A video playing on a video site comes out into the floating window
     /// when you go to another tab (Browser.leaving). On, as it always was;
     /// the switch is for turning it off.
@@ -2251,6 +2382,23 @@ final class Preferences: ObservableObject {
         waitsForPlay = store.bool(forKey: Preferences.waitsKey)
         translateTarget = store.string(forKey: "translate.target") ?? ""
         translateAlways = Set(store.stringArray(forKey: PageTranslator.alwaysKey) ?? [])
+        translateDisplayMode = store.string(forKey: "translate.displayMode").flatMap(TranslateDisplayMode.init(rawValue:)) ?? .bilingual
+        translateBilingualStyle = store.string(forKey: "translate.bilingualStyle").flatMap(TranslateBilingualStyle.init(rawValue:)) ?? .border
+        translateScope = store.string(forKey: "translate.scope").flatMap(TranslateScope.init(rawValue:)) ?? .smart
+        translateHoverTrigger = store.string(forKey: "translate.hoverTrigger").flatMap(TranslateHoverTrigger.init(rawValue:)) ?? .option
+        translateInputEnabled = store.object(forKey: "translate.inputEnabled") as? Bool ?? true
+        translateInputTarget = store.string(forKey: "translate.inputTarget") ?? ""
+        translateSelectionButton = store.bool(forKey: "translate.selectionButton")
+        translateSubtitles = store.object(forKey: "translate.subtitles") as? Bool ?? true
+        translateEngine = store.string(forKey: "translate.engine").flatMap(TranslateEngine.init(rawValue:)) ?? .apple
+        translateModel = store.string(forKey: "translate.model") ?? ""
+        translateModels = store.dictionary(forKey: "translate.models") as? [String: String] ?? [:]
+        translateCustomEndpoint = store.string(forKey: "translate.customEndpoint") ?? ""
+        translateEndpoints = store.dictionary(forKey: "translate.endpoints") as? [String: String] ?? [:]
+        translateTone = store.string(forKey: "translate.tone").flatMap(TranslateTone.init(rawValue:)) ?? .accurate
+        translateGlossary = store.string(forKey: "translate.glossary") ?? ""
+        translateAlwaysSites = Set(store.stringArray(forKey: "translate.alwaysSites") ?? [])
+        translateNeverSites = Set(store.stringArray(forKey: "translate.neverSites") ?? [])
         installsUpdates = store.object(forKey: Updater.installKey) as? Bool ?? true
         showsUpdateReady = Retired.on(UpdateNotice.key, store)
         updateHiddenBuild = store.integer(forKey: UpdateNotice.hiddenKey)

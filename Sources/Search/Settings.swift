@@ -1271,8 +1271,24 @@ struct SettingsPanel: View {
         case "fullscreen.escapeTwice": Switch(on: $prefs.escapeTwice)
         case "fullscreen.keepsWindow": Switch(on: $prefs.keepsWindow)
         case "translate.target":
-            if PageTranslator.available { TranslateTargetPicker(prefs: prefs) }
+            if PageTranslator.enabled { TranslateTargetPicker(prefs: prefs) }
             else { Text("ui.requires_macos_15", bundle: Language.resources).foregroundStyle(Palette.muted) }
+        case "translate.displayMode":
+            Segmented(options: TranslateDisplayMode.allCases.map { ($0, $0.titleKey) }, selection: $prefs.translateDisplayMode, localized: true)
+        case "translate.bilingualStyle":
+            TranslateStylePicker(prefs: prefs)
+        case "translate.scope":
+            Segmented(options: TranslateScope.allCases.map { ($0, $0.titleKey) }, selection: $prefs.translateScope, localized: true)
+        case "translate.hoverTrigger":
+            TranslateHoverPicker(prefs: prefs)
+        case "translate.inputEnabled":
+            Switch(on: $prefs.translateInputEnabled)
+        case "translate.selectionButton":
+            Switch(on: $prefs.translateSelectionButton)
+        case "translate.subtitles":
+            Switch(on: $prefs.translateSubtitles)
+        case "translate.engine":
+            TranslateEnginePicker(prefs: prefs)
         case "pageZoom":
             // The number itself takes it back to 100%.
             Steps(stops: Preferences.zooms, value: $prefs.pageZoom, home: 1) { "\(Int(($0 * 100).rounded()))%" }
@@ -1538,11 +1554,19 @@ struct SettingsPanel: View {
                 SpaceRouteList(prefs: prefs)
                     .under()
             }
-        case "pages.120":
-            if !searched, PageTranslator.available, !prefs.translateAlways.isEmpty {
-                TranslateLanguageList(prefs: prefs)
-                    .under()
+        case "translate.target":
+            if !searched, PageTranslator.enabled {
+                if prefs.translateEngine != .apple {
+                    TranslateEngineConfigCard(prefs: prefs)
+                        .under()
+                }
+                if !prefs.translateAlways.isEmpty || !prefs.translateAlwaysSites.isEmpty || !prefs.translateNeverSites.isEmpty {
+                    TranslateLanguageList(prefs: prefs)
+                        .under()
+                }
             }
+        case "pages.120":
+            EmptyView()
         default:
             EmptyView()
         }

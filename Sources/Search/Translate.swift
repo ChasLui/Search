@@ -5,32 +5,21 @@ import SwiftUI
 import Translation
 import WebKit
 
-// Translate Page, on this Mac only (idea 131).
+// Immersive Page Translation (Translate.swift).
 //
-// A script in Search's own world — never the page's — reads the page's
-// words: text, and the title, alt, placeholder and aria-label attributes,
-// in the page, its open shadow roots and every frame, other sites' frames
-// included (each frame gets the script of its own, see TranslateRelay).
-// Code, fields, editable areas and whatever the page marks translate="no"
-// or .notranslate are left alone. The words go to Apple's Translation
-// framework, which runs its models on this Mac once a language is
-// downloaded; nothing in this path touches the network. What comes back
-// is put in the same text nodes and attributes: no element is added or
-// removed, so pages that hold on to their nodes (React and the like) keep
-// working, and Show Original puts back exactly what was there.
-//
-// Order: what is on screen first, in slices, each put back as it comes.
-// A paragraph's inline text goes as one sentence, its links and bold
-// marked with [1], [2]… so each piece goes back to its own node; when the
-// translation loses a mark, the pieces go one by one instead. A string
-// seen twice is translated once. Each block long enough to tell is
-// checked for its own language: an English quote on a French page stays
-// as it is, a German one is translated from German. What the page adds
-// later (a MutationObserver) follows, until Show Original, the next page,
-// or the tab going to sleep.
-//
-// Off unless switched on in Settings › General, and not there before
-// macOS 15. A private tab can translate; nothing it does is remembered.
+// Builds on Search's isolated Web.world architecture:
+// - Default engine is Apple's on-device Translation framework (nothing leaves
+//   this Mac). Users may optionally switch to local AI (Ollama, LM Studio) or
+//   cloud AI / DeepL with their own Keychain-stored API key.
+// - Default display mode is Immersive Bilingual: original text stays untouched
+//   and styled translations appear cleanly beneath each readable block, with 7
+//   adaptive light/dark themes, smart main-content filtering, inline code &
+//   link preservation, layout protection, viewport-first lazy streaming, and
+//   instant zero-cost switching between Bilingual and Translation Only.
+// - Interactive features (Hover-to-Translate, Input Box Triple-Space
+//   Translation, Selection Translation Popup, Video Bilingual Subtitles) run
+//   passively in Web.world via TranslateRelay with zero DOM changes until used.
+// - Private tabs never read or write shared caches or persistent site/language rules.
 
 /// What a tab's translation is doing, for the sign beside its title.
 struct TranslationMark: Equatable {
@@ -42,6 +31,7 @@ struct TranslationMark: Equatable {
     enum Issue: Equatable {
         case unidentified, needsMac15, needsWindow
         case already(String), unsupported(String?, String), download(String?)
+        case missingKey(String), invalidEndpoint, engineFailed(String)
     }
     /// The page's language, once known (a minimal identifier: "fr").
     var from: String?
@@ -57,12 +47,12 @@ final class PageTranslator {
     /// The languages translated as their pages open (Settings lists them).
     static let alwaysKey = "translate.always"
 
-    /// macOS 15 has the framework's sessions; before, the feature isn't there.
+    /// macOS 15 has Apple's on-device framework sessions; external/local AI engines work on macOS 14+.
     static var available: Bool {
         if #available(macOS 15, *) { return true }
         return false
     }
-    static var enabled: Bool { available }
+    static var enabled: Bool { available || Shared.prefs.translateEngine != .apple }
 
     /// Test runs only: a stand-in that marks each string instead of
     /// translating it, to test the page side without a language downloaded.
@@ -106,7 +96,7 @@ final class PageTranslator {
         return x == y
     }
 
-    // MARK: - starting and stopping
+    // MARK: - shared cache & open-tab live sync
 
     @MainActor
     private final class SharedLRUCache {
@@ -130,7 +120,7 @@ final class PageTranslator {
         private var tail: Node?
         private var totalBytes = 0
 
-        init(maxEntries: Int = 4096, maxBytes: Int = 2 << 20) {
+        init(maxEntries: Int = 8192, maxBytes: Int = 4 << 20) {
             self.maxEntries = maxEntries
             self.maxBytes = maxBytes
         }
@@ -205,6 +195,7 @@ final class PageTranslator {
     private static var memoryPressureSource: DispatchSourceMemoryPressure?
     private static var historyWatchers: [ObjectIdentifier: AnyCancellable] = [:]
     private static var historySnapshots: [ObjectIdentifier: [String]] = [:]
+    private static let active = NSHashTable<PageTranslator>.weakObjects()
 
     static var sharedCacheCount: Int { sharedCache.count }
 
@@ -212,6 +203,63 @@ final class PageTranslator {
         sharedCache.clear()
         availabilityCache.removeAll()
         sharedSessions.removeAll()
+    }
+
+    /// Live-updates display mode, bilingual style, and scope on all open
+    /// translated tabs without re-translating already translated text.
+    static func syncOpenTabs() {
+        let prefs = Shared.prefs
+        for translator in active.allObjects {
+            translator.applyLivePreferences(
+                mode: prefs.translateDisplayMode,
+                style: prefs.translateBilingualStyle,
+                scope: prefs.translateScope
+            )
+        }
+        syncInteractiveConfig()
+    }
+
+    /// Pushes updated hover/input/selection/subtitle settings into all frames of active web views.
+    static func syncInteractiveConfig() {
+        let opts = interactiveConfigDictionary()
+        for browser in Browsers.all {
+            for tab in browser.tabs {
+                guard let web = tab.built else { continue }
+                applyInteractiveConfig(opts, to: web, frames: [nil] + tab.translateFrames.map(Optional.some))
+            }
+        }
+    }
+
+    static func interactiveConfigDictionary(prefs: Preferences? = nil) -> [String: Any] {
+        let prefs = prefs ?? Shared.prefs
+        return [
+            "hoverTrigger": prefs.translateHoverTrigger.rawValue,
+            "style": prefs.translateBilingualStyle.rawValue,
+            "inputEnabled": prefs.translateInputEnabled,
+            "selectionButton": prefs.translateSelectionButton,
+            "subtitlesEnabled": prefs.translateSubtitles,
+        ]
+    }
+
+    /// Tiny per-frame bootstrap script injected right after `announce` so even
+    /// newly loaded frames and pre-didFinish documents honour disabled switches.
+    static func interactiveConfigScript(prefs: Preferences? = nil) -> String {
+        let dict = interactiveConfigDictionary(prefs: prefs)
+        let json = (try? JSONSerialization.data(withJSONObject: dict))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        return "if (window.__searchTrInteractive) __searchTrInteractive.configure(\(json));"
+    }
+
+    static func applyInteractiveConfig(_ dict: [String: Any]? = nil, to web: WKWebView, frames: [WKFrameInfo?] = [nil]) {
+        let opts = dict ?? interactiveConfigDictionary()
+        for frame in frames {
+            web.callAsyncJavaScript(
+                "if (window.__searchTrInteractive) __searchTrInteractive.configure(opts);",
+                arguments: ["opts": opts],
+                in: frame,
+                in: Web.world
+            ) { _ in }
+        }
     }
 
     private static func installCacheInvalidators() {
@@ -250,12 +298,16 @@ final class PageTranslator {
         }
     }
 
+    // MARK: - instance state
+
     private weak var tab: Tab?
     private weak var web: WKWebView?
     let target: Locale.Language
+    private(set) var options: TranslateOptions
     private let predetected: Locale.Language?
     private let useSharedCache: Bool
     private(set) var source: Locale.Language?
+    private var pageTitle: String?
     private var task: Task<Void, Never>?
     private var activeApplies: [Task<Int, Error>] = []
     private var jobs: AsyncStream<WKFrameInfo?>.Continuation?
@@ -266,40 +318,60 @@ final class PageTranslator {
     private(set) var report: [String: Any] = [:]
     private var done: (([String: Any]) -> Void)?
 
-    private init(tab: Tab, target: Locale.Language, from predetected: Locale.Language? = nil) {
+    private init(tab: Tab, target: Locale.Language, from predetected: Locale.Language? = nil, options: TranslateOptions) {
         self.tab = tab
         self.web = tab.built
         self.target = target
         self.predetected = predetected
+        self.options = options
         let isPrivate = tab.shy || tab.built.map { !$0.configuration.websiteDataStore.isPersistent } == true
         self.useSharedCache = !isPrivate
         if !isPrivate {
             PageTranslator.installCacheInvalidators()
         }
+        PageTranslator.active.add(self)
     }
 
     @discardableResult
-    static func start(_ tab: Tab, to requested: Locale.Language? = nil, from predetected: Locale.Language? = nil,
-                      done: (([String: Any]) -> Void)? = nil) -> PageTranslator? {
+    static func start(
+        _ tab: Tab,
+        to requested: Locale.Language? = nil,
+        from predetected: Locale.Language? = nil,
+        mode: TranslateDisplayMode? = nil,
+        style: TranslateBilingualStyle? = nil,
+        scope: TranslateScope? = nil,
+        done: (([String: Any]) -> Void)? = nil
+    ) -> PageTranslator? {
         let target = requested ?? preferredTarget
-        tab.translator?.end(restore: true)
-        guard enabled, tab.built != nil else {
+        var opts = TranslateOptions.current()
+        if let mode { opts.mode = mode }
+        if let style { opts.style = style }
+        if let scope { opts.scope = scope }
+        // Chain onto any prior restore task so the old instance's
+        // `delete window.__searchTr` NEVER races with the new run's inject.
+        let priorRestore = tab.translator?.end(restore: true)
+        guard enabled || opts.engine != .apple, tab.built != nil else {
             done?(["error": enabled ? "no page" : "off"])
             return nil
         }
-        let translator = PageTranslator(tab: tab, target: target, from: predetected)
+        let translator = PageTranslator(tab: tab, target: target, from: predetected, options: opts)
         translator.done = done
         tab.translator = translator
+        tab.translationProgress = (0, 0)
         tab.translation = TranslationMark(from: predetected.map(code), to: code(target), phase: .working)
         let (stream, continuation) = AsyncStream<WKFrameInfo?>.makeStream()
         translator.jobs = continuation
         translator.task = Task { @MainActor in
+            if let priorRestore { await priorRestore.value }
+            guard !Task.isCancelled else { return }
             await translator.run(stream)
         }
         return translator
     }
 
-    func end(restore: Bool) {
+    @discardableResult
+    func end(restore: Bool) -> Task<Void, Never>? {
+        PageTranslator.active.remove(self)
         task?.cancel()
         let pendingApplies = activeApplies
         activeApplies.removeAll()
@@ -310,11 +382,13 @@ final class PageTranslator {
         leases = []
         if let tab, tab.translator === self {
             tab.translator = nil
+            tab.translationProgress = (0, 0)
             if tab.translation?.failed != true { tab.translation = nil }
         }
+        var restoreTask: Task<Void, Never>?
         if restore, let web {
             let frames = self.frames
-            Task { @MainActor in
+            restoreTask = Task { @MainActor in
                 for applyTask in pendingApplies { _ = try? await applyTask.value }
                 for frame in [nil] + frames.map(Optional.some) {
                     _ = try? await web.callAsyncJavaScript(PageTranslator.restoreCall, in: frame, contentWorld: Web.world)
@@ -322,6 +396,62 @@ final class PageTranslator {
             }
         }
         finish()
+        return restoreTask
+    }
+
+    /// Instantly updates display mode / visual theme / scope across the main
+    /// document and all translated frames without re-translating cached text.
+    func applyLivePreferences(mode: TranslateDisplayMode? = nil, style: TranslateBilingualStyle? = nil, scope: TranslateScope? = nil) {
+        let oldMode = options.mode
+        let oldStyle = options.style
+        let oldScope = options.scope
+        if let mode { options.mode = mode }
+        if let style { options.style = style }
+        if let scope { options.scope = scope }
+        guard let web else { return }
+        let allFrames: [WKFrameInfo?] = [nil] + frames.map(Optional.some)
+
+        if options.style != oldStyle {
+            let newStyle = options.style.rawValue
+            for frame in allFrames {
+                web.callAsyncJavaScript(
+                    "if (window.__searchTr) __searchTr.setStyle(style);",
+                    arguments: ["style": newStyle],
+                    in: frame, in: Web.world
+                ) { _ in }
+            }
+            report["style"] = newStyle
+        }
+        if options.mode != oldMode {
+            let newMode = options.mode.rawValue
+            for frame in allFrames {
+                web.callAsyncJavaScript(
+                    "if (window.__searchTr) __searchTr.setMode(mode);",
+                    arguments: ["mode": newMode],
+                    in: frame, in: Web.world
+                ) { _ in }
+            }
+            report["mode"] = newMode
+        }
+        if options.scope != oldScope {
+            let newScope = options.scope.rawValue
+            report["scope"] = newScope
+            if options.scope == .fullPage {
+                // Switching smart -> fullPage collects previously skipped chrome.
+                for frame in allFrames {
+                    web.callAsyncJavaScript(
+                        "if (window.__searchTr) __searchTr.setScope(scope);",
+                        arguments: ["scope": newScope],
+                        in: frame, in: Web.world
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.changed(in: frame) }
+                    }
+                }
+            } else if let tab {
+                // Switching fullPage -> smart restarts cleanly so chrome is restored.
+                PageTranslator.start(tab, to: target, from: source, mode: options.mode, style: options.style, scope: options.scope)
+            }
+        }
     }
 
     /// The page, or one of its frames, changed its words.
@@ -339,12 +469,31 @@ final class PageTranslator {
 
     // MARK: - the run
 
+    private func jsConfig() -> [String: Any] {
+        [
+            "mode": options.mode.rawValue,
+            "style": options.style.rawValue,
+            "scope": options.scope.rawValue,
+            "targetLang": PageTranslator.code(target),
+            "lazy": options.engine != .apple || !Store.testing,
+        ]
+    }
+
     private func run(_ stream: AsyncStream<WKFrameInfo?>) async {
         guard let web, let tab else { return }
         let start = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(start) * 1000) }
-        report = ["target": PageTranslator.code(target), "units": 0, "parts": 0, "requests": 0, "sent": 0,
-                  "cached": 0, "applied": 0, "kept": 0, "chars": 0, "frames": 0, "rounds": 0, "languages": [String: Int]()]
+        pageTitle = web.title
+        report = [
+            "target": PageTranslator.code(target),
+            "mode": options.mode.rawValue,
+            "style": options.style.rawValue,
+            "scope": options.scope.rawValue,
+            "engine": options.engine.rawValue,
+            "units": 0, "parts": 0, "requests": 0, "sent": 0,
+            "cached": 0, "applied": 0, "kept": 0, "chars": 0, "frames": 0, "rounds": 0,
+            "languages": [String: Int](),
+        ]
         do {
             let first: [Unit]
             let from: Locale.Language
@@ -412,7 +561,7 @@ final class PageTranslator {
         } catch is CancellationError {
         } catch {
             guard tab.translator === self, !Task.isCancelled else { return }
-            let failure = (error as? Failure) ?? PageTranslator.describe(error, from: source, to: target)
+            let failure = (error as? Failure) ?? PageTranslator.describe(error, from: source, to: target, engine: options.engine)
             report["error"] = failure.message
             report["errorDetail"] = "\(error)"
             tab.failTranslation(TranslationMark(from: source.map(PageTranslator.code), to: PageTranslator.code(target), phase: .failed(failure.message), issue: failure.issue))
@@ -446,10 +595,6 @@ final class PageTranslator {
 
     // MARK: - the page's words
 
-    /// A run of a block's inline text, or one attribute: what the page
-    /// script hands over. `parts` go back each to its own node; `fixed`
-    /// ones (code, a number, a notranslate name) are only there so the
-    /// sentence reads whole, and are never written.
     struct Unit {
         let id: Int
         let parts: [String]
@@ -492,8 +637,10 @@ final class PageTranslator {
 
     private func collect(_ frame: WKFrameInfo?, injecting: Bool = false) async throws -> [Unit] {
         guard let web else { return [] }
-        let call = (injecting ? PageTranslator.script + ";\n" : "") + "return window.__searchTr ? __searchTr.collect() : []"
-        let raw = try await web.callAsyncJavaScript(call, in: frame, contentWorld: Web.world) as? [Any] ?? []
+        let call = (injecting ? PageTranslator.script + ";\nif (window.__searchTr) __searchTr.configure(opts);\n" : "")
+            + "return window.__searchTr ? __searchTr.collect() : []"
+        let args: [String: Any] = injecting ? ["opts": jsConfig()] : [:]
+        let raw = try await web.callAsyncJavaScript(call, arguments: args, in: frame, contentWorld: Web.world) as? [Any] ?? []
         return Self.parseUnits(raw)
     }
 
@@ -507,8 +654,10 @@ final class PageTranslator {
 
     private func collectWithLang(_ frame: WKFrameInfo?, injecting: Bool) async throws -> (String?, [Unit]) {
         guard let web else { return (nil, []) }
-        let call = (injecting ? PageTranslator.script + ";\n" : "") + "return [document.documentElement.lang || '', window.__searchTr ? __searchTr.collect() : []]"
-        let raw = try await web.callAsyncJavaScript(call, in: frame, contentWorld: Web.world) as? [Any]
+        let call = (injecting ? PageTranslator.script + ";\nif (window.__searchTr) __searchTr.configure(opts);\n" : "")
+            + "return [document.documentElement.lang || '', window.__searchTr ? __searchTr.collect() : []]"
+        let args: [String: Any] = injecting ? ["opts": jsConfig()] : [:]
+        let raw = try await web.callAsyncJavaScript(call, arguments: args, in: frame, contentWorld: Web.world) as? [Any]
         let hint = raw?.first as? String
         let list = (raw?.count ?? 0) >= 2 ? (raw?[1] as? [Any] ?? []) : []
         return (hint, Self.parseUnits(list))
@@ -519,8 +668,11 @@ final class PageTranslator {
         report["units"] = (report["units"] as? Int ?? 0) + units.count
         report["parts"] = (report["parts"] as? Int ?? 0) + units.reduce(0) { $0 + $1.parts.count }
         report["chars"] = (report["chars"] as? Int ?? 0) + units.reduce(0) { $0 + $1.plain.count }
+        if let tab {
+            tab.translationProgress = (tab.translationProgress.done, tab.translationProgress.total + units.count)
+        }
         var index = 0
-        var size = 24
+        var size = options.engine == .apple ? 24 : 14
         var isFirstSlice = true
         var pendingApply: Task<Int, Error>?
         defer { pendingApply?.cancel() }
@@ -528,10 +680,18 @@ final class PageTranslator {
             try Task.checkCancellation()
             var slice: [Unit] = []
             var chars = 0
-            while index < units.count, slice.count < size, chars < (size > 24 ? 12000 : 3000) {
+            let maxChars = options.engine == .apple ? (size > 24 ? 12000 : 3000) : 4500
+            while index < units.count, slice.count < size, chars < maxChars {
                 slice.append(units[index]); chars += units[index].plain.count; index += 1
             }
-            size = 160
+            size = options.engine == .apple ? 160 : 28
+            if options.mode == .bilingual, !PageTranslator.fake, options.engine != .apple {
+                let ids = slice.map { NSNumber(value: $0.id) }
+                _ = try? await web.callAsyncJavaScript(
+                    "if (window.__searchTr) __searchTr.markLoading(ids);",
+                    arguments: ["ids": ids], in: frame, contentWorld: Web.world
+                )
+            }
             let page = source.map(PageTranslator.code) ?? PageTranslator.code(target)
             let texts = slice.map(\.plain)
             let languages = await Task.detached(priority: .userInitiated) {
@@ -608,6 +768,9 @@ final class PageTranslator {
                 pendingApply = applyTask
                 activeApplies.append(applyTask)
             }
+            if let tab {
+                tab.translationProgress = (tab.translationProgress.done + slice.count, tab.translationProgress.total)
+            }
         }
         if let prior = pendingApply {
             pendingApply = nil
@@ -616,9 +779,6 @@ final class PageTranslator {
         }
     }
 
-    /// The session for a source language: nil for the reader's own and for
-    /// one this Mac can't do. A language other than the page's own is only
-    /// used when it is already on the Mac: no download sheet for a quote.
     private func translator(for code: String) async throws -> Translate? {
         let language = Locale.Language(identifier: code)
         if PageTranslator.same(language, target) { return nil }
@@ -628,9 +788,6 @@ final class PageTranslator {
         return made
     }
 
-    /// Translates each unit: a run of several parts as one sentence with
-    /// marks between its parts, put back in pieces; one whose marks don't
-    /// come back intact, part by part.
     private func translateUnits(_ units: [Unit], language: String, with translate: Translate) async throws -> [[String]] {
         var wanted: [String] = []
         var joined: [Int: String] = [:]
@@ -655,7 +812,6 @@ final class PageTranslator {
                 }
             }
         }
-        // Marks lost: the pieces one by one, still once each.
         if !again.isEmpty {
             report["unjoined"] = (report["unjoined"] as? Int ?? 0) + again.count
             let pieces = again.flatMap { index in zip(units[index].parts, units[index].fixed).filter { !$0.1 }.map(\.0) }
@@ -672,8 +828,9 @@ final class PageTranslator {
         var missing: [String] = []
         var seen = Set<String>()
         let targetCode = PageTranslator.code(target)
+        let enginePrefix = options.cacheKeyPrefix
         let localPrefix = language + "\u{1}"
-        let sharedPrefix = language + "\u{1}" + targetCode + "\u{1}"
+        let sharedPrefix = enginePrefix + "\u{1}" + language + "\u{1}" + targetCode + "\u{1}"
         for text in texts {
             let localKey = localPrefix + text
             if let known = cache[localKey] {
@@ -712,8 +869,6 @@ final class PageTranslator {
         text.unicodeScalars.contains { CharacterSet.letters.contains($0) }
     }
 
-    /// The parts as one sentence, a mark before each but the first; nil when
-    /// the text has something that looks like a mark already.
     nonisolated static func joined(_ parts: [String], gaps: [Bool]) -> String? {
         var out = ""
         for (index, part) in parts.enumerated() {
@@ -744,10 +899,14 @@ final class PageTranslator {
 
     // MARK: - which language
 
-    /// The page's language, from its words; the page's own lang attribute
-    /// when the words don't say clearly.
     nonisolated static func detect(_ text: String, hint: String?) -> Locale.Language? {
         let recognizer = NLLanguageRecognizer()
+        // Short CJK/Japanese/Korean/Cyrillic/Arabic/Thai text (e.g. "你好世界" typed
+        // on an English page) should not fall back to the page's `lang="en"` hint.
+        if let scriptCode = TranslateLanguageDetector.distinctScriptLanguage(text, recognizer: recognizer) {
+            return Locale.Language(identifier: scriptCode)
+        }
+        recognizer.reset()
         recognizer.processString(text)
         let best = recognizer.languageHypotheses(withMaximum: 1).first
         if let best, best.key != .undetermined, best.value >= 0.5 || hint?.isEmpty != false {
@@ -757,21 +916,14 @@ final class PageTranslator {
         return nil
     }
 
-    /// Each block's own language where it is long enough to tell and says
-    /// so clearly; the page's otherwise.
     nonisolated static func languages(of texts: [String], page: String) -> [String] {
         let recognizer = NLLanguageRecognizer()
         return texts.map { text in
-            guard text.count >= 40 else { return page }
-            recognizer.reset()
-            recognizer.processString(text)
-            guard let best = recognizer.languageHypotheses(withMaximum: 1).first,
-                  best.key != .undetermined, best.value >= 0.8 else { return page }
-            return code(Locale.Language(identifier: best.key.rawValue))
+            TranslateLanguageDetector.detectBlock(text, page: page, recognizer: recognizer)
         }
     }
 
-    // MARK: - the translator
+    // MARK: - the translator backends
 
     typealias Translate = ([String]) async throws -> [String]
 
@@ -780,6 +932,49 @@ final class PageTranslator {
             let tag = "[\(PageTranslator.code(from))→\(PageTranslator.code(target))] "
             return { strings in strings.map { tag + $0 } }
         }
+        if options.engine != .apple {
+            let engine = options.engine
+            let apiKey = TranslateKeys.key(for: engine)
+            if engine.needsKey, (apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if main {
+                    throw Failure(TranslateEngineError.missingKey(engine).localizedDescription, issue: .missingKey(engine.fallbackTitle))
+                }
+                return nil
+            }
+            guard TranslateClient.resolvedBaseURL(for: engine, customEndpoint: options.customEndpoint, apiKey: apiKey) != nil else {
+                if main {
+                    throw Failure(TranslateEngineError.invalidEndpoint.localizedDescription, issue: .invalidEndpoint)
+                }
+                return nil
+            }
+            let sourceCode = PageTranslator.code(from)
+            let targetCode = PageTranslator.code(target)
+            let opts = options
+            let context = pageTitle
+            return { strings in
+                try await TranslateClient.shared.translate(
+                    strings,
+                    from: sourceCode,
+                    to: targetCode,
+                    options: opts,
+                    apiKey: apiKey,
+                    pageContext: context
+                )
+            }
+        }
+        return try await appleSession(from: from, to: target, main: main, useSharedCache: useSharedCache, web: web) { lease in
+            self.leases.append(lease)
+        }
+    }
+
+    private func appleSession(
+        from: Locale.Language,
+        to target: Locale.Language,
+        main: Bool,
+        useSharedCache: Bool,
+        web: WKWebView?,
+        keepLease: @escaping (AnyObject) -> Void
+    ) async throws -> Translate? {
         guard #available(macOS 15, *) else { throw Failure("Translate Page needs macOS 15 or later", issue: .needsMac15) }
         let pairKey = PageTranslator.code(from) + "\u{1}" + PageTranslator.code(target)
         let now = ProcessInfo.processInfo.systemUptime
@@ -872,7 +1067,7 @@ final class PageTranslator {
             lease.close()
             throw CancellationError()
         }
-        leases.append(lease)
+        keepLease(lease)
         let session: TranslationSession = lease.session
         return { strings in try await PageTranslator.translate(strings, with: session) }
     }
@@ -887,8 +1082,164 @@ final class PageTranslator {
         return out
     }
 
+    // MARK: - Snippet translation (Hover, Input Box, Selection, Subtitles)
+
+    /// Translates a single snippet cleanly using the shared cache and active
+    /// engine (Apple on-device or configured AI/DeepL), returning `(translated, sourceCode, targetCode)`.
+    static func translateSnippet(
+        _ text: String,
+        in tab: Tab,
+        target requestedTarget: Locale.Language? = nil,
+        hint: String? = nil,
+        isInputBox: Bool = false,
+        allowDownloadPrompt: Bool = true
+    ) async throws -> (translated: String, from: String, to: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", "", "") }
+        let options = TranslateOptions.current()
+        let detected = detect(trimmed, hint: hint) ?? Locale.Language(identifier: "en")
+        let targetLang: Locale.Language
+        if let requestedTarget {
+            targetLang = requestedTarget
+        } else if isInputBox {
+            targetLang = resolveInputTarget(detected: detected, pageHint: hint, configured: options.inputTarget)
+        } else {
+            targetLang = preferredTarget
+        }
+        let fromCode = code(detected)
+        let toCode = code(targetLang)
+        if same(detected, targetLang) {
+            return (trimmed, fromCode, toCode)
+        }
+        let isPrivate = tab.shy || tab.built.map { !$0.configuration.websiteDataStore.isPersistent } == true
+        let cacheKey = options.cacheKeyPrefix + "\u{1}" + fromCode + "\u{1}" + toCode + "\u{1}" + trimmed
+        if !isPrivate, let cached = sharedCache.get(cacheKey) {
+            return (cached, fromCode, toCode)
+        }
+        let translated: String
+        if fake {
+            translated = "[\(fromCode)→\(toCode)] " + trimmed
+        } else if options.engine != .apple {
+            let apiKey = TranslateKeys.key(for: options.engine)
+            let out = try await TranslateClient.shared.translate(
+                [trimmed],
+                from: fromCode,
+                to: toCode,
+                options: options,
+                apiKey: apiKey,
+                pageContext: tab.built?.title
+            )
+            translated = out.first ?? trimmed
+        } else {
+            guard #available(macOS 15, *) else {
+                throw Failure("Translate Page needs macOS 15 or later", issue: .needsMac15)
+            }
+            var ephemeralLease: Closable?
+            defer { ephemeralLease?.close() }
+            let pairKey = fromCode + "\u{1}" + toCode
+            let now = ProcessInfo.processInfo.systemUptime
+            var fast = false
+            let status: LanguageAvailability.Status
+            if !isPrivate, let cached = availabilityCache[pairKey], now < cached.expires {
+                fast = cached.fast
+                switch cached.status {
+                case 0: status = .unsupported
+                case 1: status = .installed
+                default: status = .supported
+                }
+            } else {
+                #if compiler(>=6.3)
+                if #available(macOS 26.4, *) {
+                    let quick = await LanguageAvailability(preferredStrategy: .lowLatency).status(from: detected, to: targetLang)
+                    fast = quick != .unsupported
+                    status = fast ? quick : await LanguageAvailability(preferredStrategy: .highFidelity).status(from: detected, to: targetLang)
+                } else {
+                    status = await LanguageAvailability().status(from: detected, to: targetLang)
+                }
+                #else
+                status = await LanguageAvailability().status(from: detected, to: targetLang)
+                #endif
+                if !isPrivate {
+                    let rawStatus = status == .unsupported ? 0 : status == .installed ? 1 : 2
+                    availabilityCache[pairKey] = (rawStatus, fast, now + 60)
+                }
+            }
+            guard status != .unsupported else {
+                throw Failure("\(name(fromCode)) to \(name(toCode)) can't be translated on this Mac", issue: .unsupported(fromCode, toCode))
+            }
+            if status == .installed, #available(macOS 26, *) {
+                let sessionKey = pairKey + (fast ? ":fast" : ":std")
+                let session: TranslationSession
+                if !isPrivate, let cached = sharedSessions[sessionKey] as? TranslationSession {
+                    session = cached
+                } else {
+                    #if compiler(>=6.3)
+                    if #available(macOS 26.4, *) {
+                        session = TranslationSession(installedSource: detected, target: targetLang,
+                                                     preferredStrategy: fast ? .lowLatency : .highFidelity)
+                    } else {
+                        session = TranslationSession(installedSource: detected, target: targetLang)
+                    }
+                    #else
+                    session = TranslationSession(installedSource: detected, target: targetLang)
+                    #endif
+                    if !isPrivate { sharedSessions[sessionKey] = session }
+                }
+                do {
+                    translated = try await translate([trimmed], with: session).first ?? trimmed
+                } catch {
+                    if error is TranslationError {
+                        availabilityCache.removeValue(forKey: pairKey)
+                        sharedSessions.removeValue(forKey: sessionKey)
+                    }
+                    throw error
+                }
+            } else {
+                guard allowDownloadPrompt else {
+                    return (trimmed, fromCode, toCode)
+                }
+                availabilityCache.removeValue(forKey: pairKey)
+                guard let content = tab.built?.window?.contentView else {
+                    throw Failure("Translate Page needs the tab in a window", issue: .needsWindow)
+                }
+                let lease = try await SessionLease.open(from: detected, to: targetLang, fast: fast, in: content)
+                ephemeralLease = lease
+                translated = try await translate([trimmed], with: lease.session).first ?? trimmed
+            }
+        }
+        if !isPrivate {
+            sharedCache.set(translated, for: cacheKey)
+        }
+        return (translated, fromCode, toCode)
+    }
+
+    /// Picks the natural target language for Input Box Triple-Space translation:
+    /// explicit user choice if set; otherwise English when typing non-English,
+    /// or the page's language when typing English on a foreign-language site.
+    nonisolated static func resolveInputTarget(detected: Locale.Language, pageHint: String?, configured: String) -> Locale.Language {
+        let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return Locale.Language(identifier: trimmed) }
+        let english = Locale.Language(identifier: "en")
+        if !same(detected, english) { return english }
+        if let pageHint, !pageHint.isEmpty {
+            let pageLang = Locale.Language(identifier: pageHint)
+            if !same(pageLang, detected) { return pageLang }
+        }
+        return english
+    }
+
     /// What went wrong, said quietly in the sign's menu.
-    private static func describe(_ error: Error, from: Locale.Language?, to: Locale.Language) -> Failure {
+    private static func describe(_ error: Error, from: Locale.Language?, to: Locale.Language, engine: TranslateEngine = .apple) -> Failure {
+        if let engineError = error as? TranslateEngineError {
+            switch engineError {
+            case .missingKey(let eng):
+                return Failure(engineError.localizedDescription, issue: .missingKey(eng.fallbackTitle))
+            case .invalidEndpoint:
+                return Failure(engineError.localizedDescription, issue: .invalidEndpoint)
+            case .http(_, _), .unreadableResponse, .network(_):
+                return Failure(engineError.localizedDescription, issue: .engineFailed(engineError.localizedDescription))
+            }
+        }
         let language = from.map { name(code($0)) } ?? "this page's language"
         if #available(macOS 15, *), let error = error as? TranslationError {
             switch error {
@@ -900,6 +1251,10 @@ final class PageTranslator {
                 break
             }
         }
+        if engine != .apple {
+            let msg = error.localizedDescription
+            return Failure(msg, issue: .engineFailed(msg))
+        }
         return Failure("\(language) wasn't translated. The language may still need to be downloaded, in System Settings › General › Language & Region › Translation Languages", issue: .download(from.map(code)))
     }
 
@@ -910,266 +1265,7 @@ final class PageTranslator {
         var errorDescription: String? { message }
     }
 
-    // MARK: - the page side
-
     static let restoreCall = "return window.__searchTr ? __searchTr.restore() : 0"
-
-    /// The script each frame gets once, in Search's world. Only text node
-    /// values and four attributes are ever written, and each original is
-    /// kept beside it.
-    static let script = #"""
-    if (!window.__searchTr) (function () {
-      // Left as they are, with everything in them.
-      var SKIP = { script:1, style:1, noscript:1, textarea:1, input:1, select:1, option:1, code:1, pre:1,
-                   kbd:1, samp:1, 'var':1, svg:1, math:1, canvas:1, template:1, iframe:1, frame:1,
-                   object:1, embed:1, video:1, audio:1, head:1 };
-      // Inline: a sentence goes on through them.
-      var INLINE = { a:1, abbr:1, b:1, bdi:1, bdo:1, big:1, cite:1, data:1, del:1, dfn:1, em:1, font:1,
-                     i:1, ins:1, label:1, mark:1, nobr:1, q:1, s:1, small:1, span:1, strike:1, strong:1,
-                     sub:1, sup:1, time:1, tt:1, u:1, img:1, wbr:1, code:1, kbd:1, samp:1, 'var':1 };
-      // Read as part of the sentence around them, never written.
-      var FIXED = { code:1, kbd:1, samp:1, 'var':1 };
-      var ATTRS = ['title', 'alt', 'placeholder', 'aria-label'];
-      var LETTER = /\p{L}/u, SPACE = /\S/;
-      var texts = new Map();      // text node -> { orig, ours, sent, kept }
-      var attrs = new Map();      // element -> { name: the same }
-      var units = [];             // id -> { targets }
-      var watched = [], touched = [], whole = true;
-      var applying = false, timer = 0;
-      var run = null, out = null;
-
-      function post(m) { try { webkit.messageHandlers.officeTranslate.postMessage(m); } catch (e) {} }
-      function pending(rec, v) { return rec.ours !== v && rec.sent !== v && rec.kept !== v; }
-      function closed(el) {
-        if (el.getAttribute('translate') === 'no') return true;
-        if (el.classList && el.classList.contains('notranslate')) return true;
-        var c = el.getAttribute('contenteditable');
-        return c !== null && c !== 'false';
-      }
-      function blockOf(n) {
-        var el = n.parentNode;
-        while (el && el.nodeType === 1 && INLINE[el.localName]) el = el.parentNode;
-        return el;
-      }
-      function close() {
-        if (run && run.targets.some(function (t) { return !t.fixed; })) {
-          var id = units.length;
-          units.push({ targets: run.targets });
-          out.push({ id: id, parts: run.parts, gaps: run.gaps, fixed: run.targets.map(function (t) { return !!t.fixed; }), at: run.at });
-        }
-        run = null;
-      }
-      function part(text, target, at, block, lead) {
-        if (run && (run.block !== block || run.parts.length >= 16 || run.chars + text.length > 1500)) close();
-        if (!run) run = { block: block, parts: [], gaps: [], targets: [], chars: 0, space: false, at: at };
-        run.gaps.push(run.parts.length > 0 && (run.space || lead));
-        run.parts.push(text.trim());
-        run.targets.push(target);
-        run.chars += text.length;
-        run.space = /\s$/.test(text);
-      }
-      function fixedPart(el) {
-        var t = el.textContent;
-        if (!SPACE.test(t)) { if (run) run.space = true; return; }
-        part(t, { fixed: true }, el, blockOf(el), /^\s/.test(t));
-      }
-      function attributes(el) {
-        var name = el.localName;
-        for (var i = 0; i < ATTRS.length; i++) {
-          var a = ATTRS[i];
-          if (a === 'alt' && name !== 'img' && name !== 'area' && name !== 'input') continue;
-          if (a === 'placeholder' && name !== 'input' && name !== 'textarea') continue;
-          var v = el.getAttribute(a);
-          if (!v || !LETTER.test(v)) continue;
-          var map = attrs.get(el);
-          if (!map) { map = {}; attrs.set(el, map); }
-          var rec = map[a];
-          if (rec && !pending(rec, v)) continue;
-          if (!rec) { rec = map[a] = { orig: v }; } else if (rec.ours !== v) { rec.orig = v; rec.ours = null; }
-          rec.kept = null; rec.sent = v;
-          var id = units.length;
-          units.push({ targets: [{ el: el, attr: a, rec: rec }] });
-          out.push({ id: id, parts: [v.trim()], gaps: [false], fixed: [false], at: el });
-        }
-      }
-      // An element as the walk meets it: what it says about the sentence
-      // being read, and whether to go into it.
-      function element(el) {
-        var name = el.localName;
-        if (name === 'br') { close(); return NodeFilter.FILTER_SKIP; }
-        if (closed(el)) {
-          if (INLINE[name]) fixedPart(el); else close();
-          return NodeFilter.FILTER_REJECT;
-        }
-        if (el.hasAttribute('title') || el.hasAttribute('alt') || el.hasAttribute('placeholder') || el.hasAttribute('aria-label')) attributes(el);
-        if (SKIP[name]) {
-          if (FIXED[name]) fixedPart(el); else close();
-          return NodeFilter.FILTER_REJECT;
-        }
-        if (el.shadowRoot) { close(); watch(el.shadowRoot); walk(el.shadowRoot); close(); }
-        if (!INLINE[name]) close();
-        return NodeFilter.FILTER_SKIP;
-      }
-      function text(n) {
-        var v = n.nodeValue;
-        if (!v || !SPACE.test(v)) { if (run) run.space = true; return; }
-        var block = blockOf(n);
-        if (!LETTER.test(v)) { part(v, { fixed: true }, n.parentNode, block, /^\s/.test(v)); return; }
-        var rec = texts.get(n);
-        if (rec && !pending(rec, v)) { close(); return; }
-        if (!rec) { rec = { orig: v }; texts.set(n, rec); }
-        else if (rec.ours !== v) { rec.orig = v; rec.ours = null; }
-        rec.kept = null; rec.sent = v;
-        part(v, { node: n, rec: rec }, n.parentNode, block, /^\s/.test(v));
-      }
-      function walk(root) {
-        var doc = root.ownerDocument || root;
-        var w = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-          acceptNode: function (n) { return n.nodeType === 1 ? element(n) : NodeFilter.FILTER_ACCEPT; }
-        });
-        for (var n = w.nextNode(); n; n = w.nextNode()) if (n.nodeType === 3) text(n);
-        close();
-      }
-      // Whether something changed is somewhere the walk goes.
-      function open(el) {
-        for (var e = el; e; ) {
-          if (e.nodeType === 11) { e = e.host; continue; }
-          if (e.nodeType !== 1) { e = e.parentNode; continue; }
-          if (SKIP[e.localName] || closed(e)) return false;
-          e = e.parentNode;
-        }
-        return true;
-      }
-      function top(el) {
-        if (!el || !el.getBoundingClientRect) return 1e9;
-        var r = el.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) return 1e8;
-        return r.bottom < 0 ? 1e7 - r.bottom : r.top;
-      }
-      function changed(node) {
-        if (!whole) touched.push(node);
-        if (touched.length > 200) { whole = true; touched = []; }
-        if (!timer) timer = setTimeout(function () { timer = 0; post({ dirty: 1 }); }, 300);
-      }
-      var observer = new MutationObserver(function (records) {
-        if (applying) return;
-        for (var i = 0; i < records.length; i++) {
-          var r = records[i], t = r.target;
-          if (r.type === 'characterData') {
-            var k = texts.get(t);
-            if (k && (k.ours === t.nodeValue || k.sent === t.nodeValue)) continue;
-            changed(t.parentNode);
-          } else if (r.type === 'attributes') {
-            var m = attrs.get(t), rec = m && m[r.attributeName];
-            if (rec && (rec.ours === t.getAttribute(r.attributeName) || rec.sent === t.getAttribute(r.attributeName))) continue;
-            changed(t);
-          } else {
-            var real = false;
-            for (var j = 0; j < r.addedNodes.length; j++) {
-              var a = r.addedNodes[j];
-              if (a.nodeType === 1 || (a.nodeType === 3 && LETTER.test(a.nodeValue))) { real = true; break; }
-            }
-            if (real) changed(t);
-          }
-        }
-      });
-      function watch(root) {
-        if (watched.indexOf(root) >= 0) return;
-        watched.push(root);
-        observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS });
-      }
-      window.__searchTr = {
-        // Every unit not yet sent: [id, parts, gaps, fixed], on screen first.
-        collect: function () {
-          if (document.designMode === 'on') return [];
-          out = [];
-          watch(document);
-          var title = window === window.top && document.querySelector('title');
-          if (title && title.firstChild && title.firstChild.nodeType === 3 && LETTER.test(title.textContent)) {
-            text(title.firstChild); close();
-          }
-          var roots = whole ? [document.body || document.documentElement] : touched;
-          whole = false; touched = [];
-          var seen = new Set();
-          for (var i = 0; i < roots.length; i++) {
-            var root = roots[i];
-            if (!root || !root.isConnected) continue;
-            var covered = false;
-            for (var p = root; p; p = p.parentNode) {
-              if (seen.has(p)) { covered = true; break; }
-            }
-            if (covered) continue;
-            if (root.nodeType === 1 && root !== document.body && !open(root)) continue;
-            seen.add(root);
-            if (root.nodeType === 1 && root !== document.body && root !== document.documentElement) {
-              if (element(root) !== NodeFilter.FILTER_SKIP) { close(); continue; }
-            }
-            walk(root);
-          }
-          if (texts.size > 20000) texts.forEach(function (rec, node) { if (!node.isConnected) texts.delete(node); });
-          var list = out; out = null;
-          var topCache = new Map();
-          var tops = list.map(function (u) {
-            var el = u.at && u.at.nodeType === 1 ? u.at : u.at && u.at.parentElement;
-            if (!el) return top(el);
-            var cached = topCache.get(el);
-            if (cached !== undefined) return cached;
-            var val = top(el);
-            topCache.set(el, val);
-            return val;
-          });
-          var order = list.map(function (u, i) { return i; }).sort(function (a, b) { return tops[a] - tops[b] || a - b; });
-          return order.map(function (i) { var u = list[i]; return [u.id, u.parts, u.gaps, u.fixed]; });
-        },
-        // [id, parts or null]: each part back in its own node; null keeps
-        // the unit as it is (already in your language, or can't be done).
-        apply: function (pairs) {
-          applying = true;
-          var n = 0;
-          for (var i = 0; i < pairs.length; i++) {
-            var u = units[pairs[i][0]], parts = pairs[i][1];
-            if (!u) continue;
-            units[pairs[i][0]] = null;
-            for (var j = 0; j < u.targets.length; j++) {
-              var t = u.targets[j];
-              if (t.fixed) continue;
-              var cur = t.node ? t.node.nodeValue : t.el.getAttribute(t.attr);
-              if (cur !== t.rec.sent) continue;          // changed meanwhile: the next round has it
-              t.rec.sent = null;
-              var p = parts && parts[j];
-              if (p == null || !SPACE.test(p)) { t.rec.kept = cur; continue; }
-              var o = t.rec.orig, v = o.match(/^\s*/)[0] + p.trim() + o.match(/\s*$/)[0];
-              t.rec.ours = v;
-              if (t.node) t.node.nodeValue = v; else t.el.setAttribute(t.attr, v);
-              n++;
-            }
-          }
-          observer.takeRecords();
-          applying = false;
-          return n;
-        },
-        // Show Original: each value back exactly as it was, where the page
-        // hasn't put something else there since.
-        restore: function () {
-          observer.disconnect();
-          clearTimeout(timer);
-          var n = 0;
-          texts.forEach(function (rec, node) { if (rec.ours != null && node.nodeValue === rec.ours) { node.nodeValue = rec.orig; n++; } });
-          attrs.forEach(function (map, el) {
-            for (var a in map) { var rec = map[a]; if (rec.ours != null && el.getAttribute(a) === rec.ours) { el.setAttribute(a, rec.orig); n++; } }
-          });
-          delete window.__searchTr;
-          return n;
-        }
-      };
-    })();
-    """#
-
-    /// For every frame but the top, while the switch is on: "I'm here", so
-    /// a frame of another site can be given the script too. Nothing else.
-    static let announce = """
-    if (window !== window.top) try { webkit.messageHandlers.officeTranslate.postMessage({ frame: 1 }); } catch (e) {}
-    """
 }
 
 // MARK: - the session's view, before macOS 26 or for a download
@@ -1177,8 +1273,6 @@ final class PageTranslator {
 @MainActor
 private protocol Closable: AnyObject { func close() }
 
-/// A 1×1 clear view in the tab's window whose translationTask hands out a
-/// session, and holds it open until closed.
 @available(macOS 15, *)
 @MainActor
 private final class SessionLease: Closable {
@@ -1199,27 +1293,50 @@ private final class SessionLease: Closable {
         #else
         configuration = .init(source: from, target: to)
         #endif
-        let session: TranslationSession = await withCheckedContinuation { got in
-            var given = false
-            let view = NSHostingView(rootView: SessionHost(configuration: configuration) { session in
-                guard !given else { return }
-                given = true
-                got.resume(returning: session)
-                await withCheckedContinuation { (hold: CheckedContinuation<Void, Never>) in
-                    if lease.closed { hold.resume() } else { lease.hold = hold }
+        let session: TranslationSession = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { got in
+                var resolved = false
+                let timeout = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(45))
+                    guard !resolved else { return }
+                    resolved = true
+                    lease.close()
+                    got.resume(throwing: CancellationError())
                 }
-            })
-            view.frame = NSRect(x: 0, y: 0, width: 1, height: 1)
-            view.alphaValue = 0.01
-            content.addSubview(view)
-            lease.host = view
+                lease.onCancel = {
+                    guard !resolved else { return }
+                    resolved = true
+                    timeout.cancel()
+                    got.resume(throwing: CancellationError())
+                }
+                let view = NSHostingView(rootView: SessionHost(configuration: configuration) { session in
+                    guard !resolved else { return }
+                    resolved = true
+                    timeout.cancel()
+                    got.resume(returning: session)
+                    await withCheckedContinuation { (hold: CheckedContinuation<Void, Never>) in
+                        if lease.closed { hold.resume() } else { lease.hold = hold }
+                    }
+                })
+                view.frame = NSRect(x: 0, y: 0, width: 1, height: 1)
+                view.alphaValue = 0.01
+                content.addSubview(view)
+                lease.host = view
+            }
+        } onCancel: {
+            Task { @MainActor in lease.close() }
         }
         lease.session = session
         return lease
     }
 
+    private var onCancel: (() -> Void)?
+
     func close() {
         closed = true
+        let cancel = onCancel
+        onCancel = nil
+        cancel?()
         hold?.resume()
         hold = nil
         host?.removeFromSuperview()
@@ -1238,9 +1355,8 @@ private struct SessionHost: View {
     }
 }
 
-// MARK: - the frames and the page's changes
+// MARK: - the frames, page changes, and interactive translation relay
 
-/// Frames saying they're there, and pages saying their words changed.
 final class TranslateRelay: NSObject, WKScriptMessageHandler {
     static let name = "officeTranslate"
     weak var tab: Tab?
@@ -1253,9 +1369,117 @@ final class TranslateRelay: NSObject, WKScriptMessageHandler {
             if said["frame"] != nil, !frame.isMainFrame {
                 tab.translateFrames.append(frame)
                 if tab.translateFrames.count > 64 { tab.translateFrames.removeFirst() }
+                PageTranslator.applyInteractiveConfig(to: web, frames: [frame])
                 tab.translator?.arrived(frame)
             } else if said["dirty"] != nil {
                 tab.translator?.changed(in: frame.isMainFrame ? nil : frame)
+            } else if said["copy"] != nil, let text = said["text"] as? String {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            } else if said["hover"] != nil,
+                      let reqId = (said["reqId"] as? NSNumber)?.intValue,
+                      let text = said["text"] as? String {
+                let hint = said["langHint"] as? String
+                let token = said["token"] as? String ?? ""
+                let targetFrame: WKFrameInfo? = frame.isMainFrame ? nil : frame
+                let epoch = tab.translateEpoch
+                let t = Task { @MainActor [weak tab, weak web] in
+                    guard let tab, let web else { return }
+                    do {
+                        let res = try await PageTranslator.translateSnippet(text, in: tab, hint: hint)
+                        guard !Task.isCancelled, tab.translateEpoch == epoch, tab.built === web else { return }
+                        _ = try? await web.callAsyncJavaScript(
+                            "if (window.__searchTrInteractive) __searchTrInteractive.applyHover(reqId, text, err, token);",
+                            arguments: ["reqId": reqId, "text": res.translated, "err": "", "token": token],
+                            in: targetFrame, contentWorld: Web.world
+                        )
+                    } catch {
+                        guard !Task.isCancelled, tab.translateEpoch == epoch, tab.built === web else { return }
+                        _ = try? await web.callAsyncJavaScript(
+                            "if (window.__searchTrInteractive) __searchTrInteractive.applyHover(reqId, text, err, token);",
+                            arguments: ["reqId": reqId, "text": "", "err": error.localizedDescription, "token": token],
+                            in: targetFrame, contentWorld: Web.world
+                        )
+                    }
+                }
+                tab.trackInteractiveTranslateTask(t)
+            } else if said["input"] != nil,
+                      let reqId = (said["reqId"] as? NSNumber)?.intValue,
+                      let text = said["text"] as? String {
+                let pageLang = said["pageLang"] as? String
+                let token = said["token"] as? String ?? ""
+                let targetFrame: WKFrameInfo? = frame.isMainFrame ? nil : frame
+                let epoch = tab.translateEpoch
+                let t = Task { @MainActor [weak tab, weak web] in
+                    guard let tab, let web else { return }
+                    do {
+                        let res = try await PageTranslator.translateSnippet(text, in: tab, hint: pageLang, isInputBox: true)
+                        guard !Task.isCancelled, tab.translateEpoch == epoch, tab.built === web else { return }
+                        _ = try? await web.callAsyncJavaScript(
+                            "if (window.__searchTrInteractive) __searchTrInteractive.applyInput(reqId, text, err, token);",
+                            arguments: ["reqId": reqId, "text": res.translated, "err": "", "token": token],
+                            in: targetFrame, contentWorld: Web.world
+                        )
+                    } catch {
+                        guard !Task.isCancelled, tab.translateEpoch == epoch, tab.built === web else { return }
+                        _ = try? await web.callAsyncJavaScript(
+                            "if (window.__searchTrInteractive) __searchTrInteractive.applyInput(reqId, text, err, token);",
+                            arguments: ["reqId": reqId, "text": "", "err": error.localizedDescription, "token": token],
+                            in: targetFrame, contentWorld: Web.world
+                        )
+                    }
+                }
+                tab.trackInteractiveTranslateTask(t)
+            } else if said["selection"] != nil,
+                      let reqId = (said["reqId"] as? NSNumber)?.intValue,
+                      let text = said["text"] as? String {
+                let hint = said["langHint"] as? String
+                let token = said["token"] as? String ?? ""
+                let targetFrame: WKFrameInfo? = frame.isMainFrame ? nil : frame
+                let epoch = tab.translateEpoch
+                let t = Task { @MainActor [weak tab, weak web] in
+                    guard let tab, let web else { return }
+                    do {
+                        let res = try await PageTranslator.translateSnippet(text, in: tab, hint: hint)
+                        guard !Task.isCancelled, tab.translateEpoch == epoch, tab.built === web else { return }
+                        let label = "\(PageTranslator.displayName(res.from)) → \(PageTranslator.displayName(res.to))"
+                        _ = try? await web.callAsyncJavaScript(
+                            "if (window.__searchTrInteractive) __searchTrInteractive.applySelection(reqId, text, label, err, token);",
+                            arguments: ["reqId": reqId, "text": res.translated, "label": label, "err": "", "token": token],
+                            in: targetFrame, contentWorld: Web.world
+                        )
+                    } catch {
+                        guard !Task.isCancelled, tab.translateEpoch == epoch, tab.built === web else { return }
+                        let label = Language.shared.text("translate.selection.failed", fallback: "Translation failed")
+                        _ = try? await web.callAsyncJavaScript(
+                            "if (window.__searchTrInteractive) __searchTrInteractive.applySelection(reqId, text, label, err, token);",
+                            arguments: ["reqId": reqId, "text": "", "label": label, "err": error.localizedDescription, "token": token],
+                            in: targetFrame, contentWorld: Web.world
+                        )
+                    }
+                }
+                tab.trackInteractiveTranslateTask(t)
+            } else if said["subtitle"] != nil,
+                      let reqId = (said["reqId"] as? NSNumber)?.intValue,
+                      let text = said["text"] as? String {
+                let hint = said["langHint"] as? String
+                let token = said["token"] as? String ?? ""
+                let targetFrame: WKFrameInfo? = frame.isMainFrame ? nil : frame
+                let epoch = tab.translateEpoch
+                let t = Task { @MainActor [weak tab, weak web] in
+                    guard let tab, let web else { return }
+                    // Subtitles never pop a system language download sheet during playback.
+                    guard let res = try? await PageTranslator.translateSnippet(text, in: tab, hint: hint, allowDownloadPrompt: false),
+                          !Task.isCancelled, tab.translateEpoch == epoch, tab.built === web,
+                          res.translated != text
+                    else { return }
+                    _ = try? await web.callAsyncJavaScript(
+                        "if (window.__searchTrInteractive) __searchTrInteractive.applySubtitle(reqId, text, token);",
+                        arguments: ["reqId": reqId, "text": res.translated, "token": token],
+                        in: targetFrame, contentWorld: Web.world
+                    )
+                }
+                tab.trackInteractiveTranslateTask(t)
             }
         }
     }
@@ -1273,21 +1497,92 @@ extension Tab {
         }
     }
 
-    /// The page went: nothing to put back. A tab going to sleep translated
-    /// is translated again when it wakes on the same page.
+    /// Switches an active translation between Bilingual and Translation Only
+    /// instantly (or starts translating if inactive). Private tabs stay in memory.
+    func toggleTranslationDisplayMode() {
+        let current = translator?.options.mode ?? Shared.prefs.translateDisplayMode
+        let next: TranslateDisplayMode = current == .bilingual ? .replace : .bilingual
+        if shy {
+            if let translator {
+                translator.applyLivePreferences(mode: next)
+            } else {
+                PageTranslator.start(self, mode: next)
+            }
+        } else {
+            Shared.prefs.translateDisplayMode = next
+            if translator == nil {
+                PageTranslator.start(self, mode: next)
+            }
+        }
+    }
+
+    /// Triggers selection translation popup in the frame holding the selection
+    /// (last right-clicked frame first, then main frame and all known iframes).
+    func translateSelection() {
+        guard let web = built else { return }
+        var candidates: [WKFrameInfo?] = []
+        if let preferred = lastSelectionFrame {
+            candidates.append(preferred)
+        }
+        candidates.append(nil)
+        for f in translateFrames where f !== lastSelectionFrame {
+            candidates.append(f)
+        }
+        Task { @MainActor [weak web] in
+            guard let web else { return }
+            for frame in candidates {
+                if (try? await web.callAsyncJavaScript(
+                    "return window.__searchTrInteractive ? __searchTrInteractive.translateSelection() : false;",
+                    in: frame, contentWorld: Web.world
+                )) as? Bool == true {
+                    return
+                }
+            }
+        }
+    }
+
+    func trackInteractiveTranslateTask(_ task: Task<Void, Never>) {
+        translateInteractiveTasks.append(task)
+        if translateInteractiveTasks.count > 24 {
+            translateInteractiveTasks.removeAll { $0.isCancelled }
+            if translateInteractiveTasks.count > 24 {
+                let dropped = translateInteractiveTasks.removeFirst()
+                dropped.cancel()
+            }
+        }
+    }
+
+    /// The page went: nothing to put back. Cancels all in-flight interactive
+    /// translation tasks and bumps the navigation epoch so late replies never
+    /// bleed onto the next page.
     func translationGone(sleeping: Bool) {
+        translateEpoch &+= 1
+        for t in translateInteractiveTasks { t.cancel() }
+        translateInteractiveTasks.removeAll()
+        lastSelectionFrame = nil
         if sleeping, let translator, let url = pageAddress {
             translateOnWake = (url, PageTranslator.code(translator.target))
         }
         translator?.end(restore: false)
         translation = nil
+        translationProgress = (0, 0)
         translateFrames = []
     }
 
     func failTranslation(_ mark: TranslationMark) {
         translation = mark
+        scheduleFailDismiss(mark)
+    }
+
+    func scheduleFailDismiss(_ mark: TranslationMark) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-            if self?.translation == mark { self?.translation = nil }
+            guard let self, self.translation == mark else { return }
+            if self.translateMenuOpen {
+                // Keep the error visible while the user is reading the popover.
+                self.scheduleFailDismiss(mark)
+            } else {
+                self.translation = nil
+            }
         }
     }
 
@@ -1308,11 +1603,64 @@ extension Tab {
         }
     }
 
-    /// A page has come in: translated if it's in a language you always
-    /// translate, or if it's the one this tab had translated as it slept.
+    var translateHost: String? { TranslateSiteRule.host(from: pageAddress) }
+
+    func alwaysTranslatesSite(_ host: String) -> Bool {
+        if neverTranslatesSite(host) { return false }
+        return shy ? translateAlwaysSites.contains(host) || Shared.prefs.translateAlwaysSites.contains(host)
+                   : Shared.prefs.translateAlwaysSites.contains(host)
+    }
+
+    func neverTranslatesSite(_ host: String) -> Bool {
+        shy ? translateNeverSites.contains(host) || Shared.prefs.translateNeverSites.contains(host)
+            : Shared.prefs.translateNeverSites.contains(host)
+    }
+
+    func setAlwaysTranslatesSite(_ host: String, _ on: Bool) {
+        if shy {
+            if on {
+                translateNeverSites.remove(host)
+                translateAlwaysSites.insert(host)
+            } else {
+                translateAlwaysSites.remove(host)
+            }
+        } else {
+            if on {
+                Shared.prefs.translateNeverSites.remove(host)
+                Shared.prefs.translateAlwaysSites.insert(host)
+            } else {
+                Shared.prefs.translateAlwaysSites.remove(host)
+            }
+        }
+    }
+
+    func setNeverTranslatesSite(_ host: String, _ on: Bool) {
+        if shy {
+            if on {
+                translateAlwaysSites.remove(host)
+                translateNeverSites.insert(host)
+            } else {
+                translateNeverSites.remove(host)
+            }
+        } else {
+            if on {
+                Shared.prefs.translateAlwaysSites.remove(host)
+                Shared.prefs.translateNeverSites.insert(host)
+            } else {
+                Shared.prefs.translateNeverSites.remove(host)
+            }
+        }
+    }
+
+    /// A page has come in: pushes interactive config, then auto-translates if
+    /// waking from sleep, on an always-translate site, or in an always-translate
+    /// language (unless the site is in never-translate).
     func translateIfWanted() {
-        guard PageTranslator.enabled, translator == nil, let web = built, let url = pageAddress,
-              ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "") else { return }
+        guard let web = built else { return }
+        PageTranslator.applyInteractiveConfig(to: web, frames: [nil] + translateFrames.map(Optional.some))
+        guard PageTranslator.enabled, translator == nil, let url = pageAddress,
+              ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "")
+        else { return }
         if let wake = translateOnWake {
             translateOnWake = nil
             if wake.url == url {
@@ -1320,8 +1668,11 @@ extension Tab {
                 return
             }
         }
+        let host = TranslateSiteRule.host(from: url)
+        if let host, neverTranslatesSite(host) { return }
+        let siteAlways = host.map(alwaysTranslatesSite) ?? false
         let wanted = shy ? Shared.prefs.translateAlways.union(translateLanguages) : Shared.prefs.translateAlways
-        guard !wanted.isEmpty else { return }
+        guard siteAlways || !wanted.isEmpty else { return }
         web.callAsyncJavaScript(
             """
             return [document.documentElement.lang || '', (function () {
@@ -1355,190 +1706,9 @@ extension Tab {
                       let pair = (try? result.get()) as? [String], pair.count == 2,
                       let language = PageTranslator.detect(pair[1], hint: pair[0]),
                       !PageTranslator.same(language, PageTranslator.preferredTarget),
-                      wanted.contains(PageTranslator.code(language)) else { return }
+                      siteAlways || wanted.contains(PageTranslator.code(language))
+                else { return }
                 PageTranslator.start(self, from: language)
-            }
-        }
-    }
-}
-
-// MARK: - the sign and its menu
-
-/// The sign beside a tab's title while its page is translated: the size
-/// of the other marks there, and gone with the page or Show Original.
-struct TranslateSign: View {
-    @ObservedObject private var language = Language.shared
-    @ObservedObject var tab: Tab
-    var colour: Color = Palette.muted
-    /// Drawn open, for a picture of it (tests).
-    var shown = false
-
-    @State private var showing = false
-    @State private var hovering = false
-
-    var body: some View {
-        if let mark = tab.translation {
-            let lit = hovering || showing || shown
-            Button { showing.toggle() } label: {
-                Image(systemName: mark.failed ? "exclamationmark.bubble" : "translate")
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(lit ? Palette.ink : colour.opacity(mark.phase == .working ? 0.4 : 0.75))
-                    .frame(width: 17, height: 15)
-                    .background(Palette.ink.opacity(lit ? 0.07 : 0),
-                                in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering = $0 }
-            .help(TranslateMenu.heading(mark))
-            .accessibilityLabel(TranslateMenu.heading(mark))
-            .popover(isPresented: $showing, hangingFrom: .bottom) {
-                TranslateMenu(tab: tab) { showing = false }
-            }
-            .animation(Motion.quick, value: hovering)
-            .transition(.scale(scale: 0.5).combined(with: .opacity))
-        }
-    }
-}
-
-/// What the sign offers: Show Original, and Always Translate the page's
-/// language (in a private tab, for that tab only).
-struct TranslateMenu: View {
-    @ObservedObject private var language = Language.shared
-    @ObservedObject var tab: Tab
-    @ObservedObject var prefs = Shared.prefs
-    let done: () -> Void
-
-    static func heading(_ mark: TranslationMark) -> String {
-        let language = Language.shared
-        let from = mark.from.map(PageTranslator.displayName)
-        switch mark.phase {
-        case .working:
-            return from.map { language.format("translate.working_from", fallback: "Translating from %1$@…", $0) }
-                ?? language.text("translate.working", fallback: "Translating…")
-        case .done:
-            return from.map { language.format("translate.done_from", fallback: "Translated from %1$@", $0) }
-                ?? language.text("translate.done", fallback: "Translated")
-        case .failed(let message):
-            switch mark.issue {
-            case .unidentified: return language.text("translate.error.unidentified", fallback: "Search couldn't tell which language this page is in")
-            case .needsMac15: return language.text("translate.error.mac15", fallback: "Translate Page needs macOS 15 or later")
-            case .needsWindow: return language.text("translate.error.window", fallback: "Translate Page needs the tab in a window")
-            case .already(let code):
-                return language.format("translate.error.already", fallback: "This page is already in %1$@", PageTranslator.displayName(code))
-            case .unsupported(let source, let target):
-                let sourceName = source.map(PageTranslator.displayName) ?? language.text("translate.this_language", fallback: "this page's language")
-                return language.format("translate.error.unsupported", fallback: "%1$@ to %2$@ can't be translated on this Mac", sourceName, PageTranslator.displayName(target))
-            case .download(let source):
-                let sourceName = source.map(PageTranslator.displayName) ?? language.text("translate.this_language", fallback: "this page's language")
-                return language.format("translate.error.download", fallback: "%1$@ wasn't translated. The language may still need to be downloaded, in System Settings › General › Language & Region › Translation Languages", sourceName)
-            case nil: return message
-            }
-        }
-    }
-
-    var body: some View {
-        let mark = tab.translation ?? TranslationMark(from: nil, to: "en", phase: .done)
-        VStack(alignment: .leading, spacing: 0) {
-            Text(TranslateMenu.heading(mark))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Palette.muted)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16)
-                .padding(.top, 11)
-                .padding(.bottom, mark.failed ? 11 : 3)
-            if !mark.failed {
-                VStack(spacing: 1) {
-                    Item(symbol: "arrow.uturn.backward", title: language.text("context.show_original", fallback: "Show Original")) {
-                        tab.translator?.end(restore: true)
-                        done()
-                    }
-                    if let from = mark.from {
-                        let on = tab.alwaysTranslates(from)
-                        Item(symbol: on ? "checkmark" : "circle.dashed",
-                             title: tab.shy ? language.format("translate.in_tab", fallback: "Translate %1$@ in This Tab", PageTranslator.displayName(from)) : language.format("translate.always_menu", fallback: "Always Translate %1$@", PageTranslator.displayName(from))) {
-                            tab.setAlwaysTranslates(from, !on)
-                        }
-                        .help(tab.shy ? language.text("translate.private_hint", fallback: "Only until this private tab closes") : language.text("translate.settings_hint", fallback: "Settings › Browsing › Pages lists the languages always translated"))
-                    }
-                }
-                .padding(6)
-                Divider().overlay(Palette.hairline)
-                Text("ui.translated_on_this_mac_nothing_is_sent_anywhere", bundle: Language.resources)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Palette.faint)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-            }
-        }
-        .frame(width: 270, alignment: .leading)
-        .popoverGround()
-    }
-
-    private struct Item: View {
-        let symbol: String
-        let title: String
-        let act: () -> Void
-        @State private var hovering = false
-
-        var body: some View {
-            HStack(spacing: 8) {
-                Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(Palette.muted).frame(width: 14)
-                Text(title).font(.system(size: 12.5)).foregroundStyle(Palette.ink).lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hovering ? Palette.wash : .clear))
-            .contentShape(Rectangle())
-            .onTapGesture(perform: act)
-            .onHover { hovering = $0 }
-        }
-    }
-}
-
-/// Settings › General, under the switch: the languages translated as their
-/// pages open, each with a way to stop.
-struct TranslateLanguageList: View {
-    @ObservedObject private var language = Language.shared
-    @ObservedObject var prefs: Preferences
-
-    var body: some View {
-        ForEach(prefs.translateAlways.sorted(), id: \.self) { code in
-            Rule()
-            Line(language.format("translate.always", fallback: "Always translate %1$@", PageTranslator.displayName(code)),
-                 language.format("translate.always_detail", fallback: "Pages in %1$@ are translated as they open", PageTranslator.displayName(code))) {
-                Pill("ui.remove") { prefs.translateAlways.remove(code) }
-            }
-        }
-    }
-}
-
-/// Load Apple's current language list only when this settings control appears.
-struct TranslateTargetPicker: View {
-    @ObservedObject private var language = Language.shared
-    @ObservedObject var prefs: Preferences
-    @State private var languages: [String] = []
-
-    var body: some View {
-        Picker(selection: $prefs.translateTarget) {
-            Text("ui.system_default", bundle: Language.resources).tag("")
-            if !prefs.translateTarget.isEmpty && !languages.contains(prefs.translateTarget) {
-                Text(PageTranslator.displayName(prefs.translateTarget)).tag(prefs.translateTarget)
-            }
-            ForEach(languages, id: \.self) { code in
-                Text(PageTranslator.displayName(code)).tag(code)
-            }
-        } label: { Text("ui.translation_language", bundle: Language.resources) }
-        .labelsHidden()
-        .pickerStyle(.menu)
-        .fixedSize()
-        .task {
-            if #available(macOS 15, *) {
-                let supported = await LanguageAvailability().supportedLanguages
-                languages = Array(Set(supported.map(PageTranslator.code))).sorted {
-                    PageTranslator.name($0).localizedStandardCompare(PageTranslator.name($1)) == .orderedAscending
-                }
             }
         }
     }

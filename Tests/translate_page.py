@@ -178,12 +178,22 @@ SNAP = """(function(){ var out = [document.title, document.body.innerHTML, docum
 var r = document.getElementById('host'); if (r && r.shadowRoot) out.push(r.shadowRoot.innerHTML); return JSON.stringify(out); })()"""
 
 
+def write_string(key, value):
+    subprocess.run(["defaults", "write", sv.SUITE, key, "-string", value], check=True)
+
+
 def main():
     t = sv.T()
     try:
         # 1: always there since 24 Oct 2026, an old "off" on disk included:
         # the menu offers it, and nothing is translated until it's chosen.
+        # Pin English UI/target and replace + fullPage for the strict zero-element
+        # replacement checks below, then verify Immersive Bilingual mode in #12.
         sv.setup(**{"translate.pages": False})
+        write_string("ui.language", "en")
+        write_string("translate.target", "en")
+        write_string("translate.displayMode", "replace")
+        write_string("translate.scope", "fullPage")
         launch()
         page = visit("/plain")
         st = tr(page, "state")
@@ -354,7 +364,10 @@ def main():
         # 11: a target chosen independently of the system language is used
         # by the menu, manual translation and automatic translation alike.
         sv.setup()
-        subprocess.run(["defaults", "write", sv.SUITE, "translate.target", "-string", "ja"], check=True)
+        write_string("ui.language", "en")
+        write_string("translate.displayMode", "replace")
+        write_string("translate.scope", "fullPage")
+        write_string("translate.target", "ja")
         launch()
         page = visit("/plain")
         t.ok("the menu names the chosen language", menu(page) == "Translate Page to Japanese", menu(page))
@@ -369,6 +382,21 @@ def main():
         page = visit("/plain")
         time.sleep(1)
         t.ok("the choice and automatic translation survive restart", tr(page, "state")["mark"].get("to") == "ja", tr(page, "state"))
+
+        # 12: Immersive Bilingual mode (default), instant style & mode switching, exact restore.
+        sv.setup()
+        write_string("ui.language", "en")
+        write_string("translate.target", "en")
+        launch()
+        page = visit("/skip")
+        before = ev(page, SNAP)
+        st = tr(page)
+        t.ok("default mode is bilingual", st["mode"] == "bilingual" and st["mark"].get("phase") == "done", st)
+        t.ok("bilingual keeps original text node intact", ev(page, "document.getElementById('p1').firstChild.nodeValue") == FR)
+        t.ok("bilingual renders translated wrap below", (ev(page, "document.querySelector('#p1 .search-tr-wrap')?.textContent || ''") or "").startswith(TAG + "Bonjour"))
+        tr(page, "original")
+        time.sleep(0.6)
+        t.ok("bilingual Show Original restores exact DOM", ev(page, SNAP) == before)
     finally:
         t.done()
         sv.finish()
