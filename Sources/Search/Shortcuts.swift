@@ -240,6 +240,12 @@ struct Command: Identifiable {
             return Language.shared.text("menu.window.keep_on_top", fallback: title)
         case "view.developerMode":
             return Language.shared.text("menu.view.developer_mode", fallback: title)
+        case "view.translate":
+            return Language.shared.text("menu.view.translate_page", fallback: title)
+        case "view.translateMode":
+            return Language.shared.text("menu.view.translate_mode", fallback: title)
+        case "view.translateSelection":
+            return Language.shared.text("context.translate_selection", fallback: title)
         case "tabs.visitedBack":
             return Language.shared.text("menu.tabs.previous_visited", fallback: title)
         case "tabs.visitedForward":
@@ -313,6 +319,9 @@ struct Command: Identifiable {
         Command("view.reload", "Reload Page", .view, KeyCombo("r")) { $0.reload() },
         Command("view.reloadOrigin", "Reload Page From Origin", .view, KeyCombo("r", option: true)) { $0.reload(fromOrigin: true) },
         Command("view.reader", "Reading Mode", .view, KeyCombo("r", shift: true)) { $0.toggleReader() },
+        Command("view.translate", "Translate Page", .view, KeyCombo("t", option: true)) { $0.toggleTranslate() },
+        Command("view.translateMode", "Switch Bilingual / Translation Only", .view, nil) { $0.toggleTranslateDisplayMode() },
+        Command("view.translateSelection", "Translate Selection", .view, nil) { $0.translateSelection() },
         Command("view.float", "Float Video", .view, KeyCombo("p", shift: true)) { $0.toggleFloat() },
         // Native always-on-top window level (#1974). No default key so nothing
         // collides with existing shortcuts (⇧⌘T is Reopen Closed Tab); bindable

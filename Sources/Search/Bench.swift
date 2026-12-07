@@ -3814,6 +3814,12 @@ final class Bench {
                     "mark": mark, "running": tab.translator != nil, "frames": tab.translateFrames.count,
                     "report": tab.translator?.report ?? [:], "menu": tab.built?.translateItem()?.title ?? "",
                     "always": browser.prefs.translateAlways.sorted(), "tabAlways": tab.translateLanguages.sorted(),
+                    "alwaysSites": browser.prefs.translateAlwaysSites.sorted(),
+                    "neverSites": browser.prefs.translateNeverSites.sorted(),
+                    "mode": (tab.translator?.options.mode ?? browser.prefs.translateDisplayMode).rawValue,
+                    "style": (tab.translator?.options.style ?? browser.prefs.translateBilingualStyle).rawValue,
+                    "scope": (tab.translator?.options.scope ?? browser.prefs.translateScope).rawValue,
+                    "engine": (tab.translator?.options.engine ?? browser.prefs.translateEngine).rawValue,
                     "wake": tab.translateOnWake?.to ?? "", "shy": tab.shy,
                 ]
             }
@@ -3828,13 +3834,45 @@ final class Bench {
                 guard let item = tab.built?.translateItem() else { answer(["error": "no Translate Page item"]); return }
                 tab.built?.perform(item.action, with: item)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { answer(state()) }
+            case "mode":
+                guard let raw = request["mode"] as? String, let mode = TranslateDisplayMode(rawValue: raw) else {
+                    answer(["error": "translate mode bilingual|replace"]); return
+                }
+                browser.prefs.translateDisplayMode = mode
+                tab.translator?.applyLivePreferences(mode: mode)
+                answer(state())
+            case "style":
+                guard let raw = request["style"] as? String, let style = TranslateBilingualStyle(rawValue: raw) else {
+                    answer(["error": "translate style clean|border|dashed|weak|highlight|blur|italic"]); return
+                }
+                browser.prefs.translateBilingualStyle = style
+                tab.translator?.applyLivePreferences(style: style)
+                answer(state())
+            case "scope":
+                guard let raw = request["scope"] as? String, let scope = TranslateScope(rawValue: raw) else {
+                    answer(["error": "translate scope smart|fullPage"]); return
+                }
+                browser.prefs.translateScope = scope
+                tab.translator?.applyLivePreferences(scope: scope)
+                answer(state())
             case "always", "never":
                 guard let code = request["lang"] as? String else { answer(["error": "translate always|never LANG"]); return }
                 tab.setAlwaysTranslates(code, action == "always")
                 answer(state())
+            case "siteAlways", "siteNever", "siteClear":
+                guard let host = (request["host"] as? String) ?? tab.translateHost else {
+                    answer(["error": "translate \(action) HOST"]); return
+                }
+                if action == "siteAlways" { tab.setAlwaysTranslatesSite(host, true) }
+                else if action == "siteNever" { tab.setNeverTranslatesSite(host, true) }
+                else { tab.setAlwaysTranslatesSite(host, false); tab.setNeverTranslatesSite(host, false) }
+                answer(state())
             default:
                 let target = (request["lang"] as? String).map(Locale.Language.init(identifier:)) ?? PageTranslator.preferredTarget
-                if PageTranslator.start(tab, to: target, done: { report in
+                let mode = (request["mode"] as? String).flatMap(TranslateDisplayMode.init(rawValue:))
+                let style = (request["style"] as? String).flatMap(TranslateBilingualStyle.init(rawValue:))
+                let scope = (request["scope"] as? String).flatMap(TranslateScope.init(rawValue:))
+                if PageTranslator.start(tab, to: target, mode: mode, style: style, scope: scope, done: { report in
                     var reply = state()
                     reply["report"] = report
                     answer(reply)

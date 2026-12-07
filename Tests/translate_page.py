@@ -183,7 +183,9 @@ def main():
     try:
         # 1: always there since 24 Oct 2026, an old "off" on disk included:
         # the menu offers it, and nothing is translated until it's chosen.
-        sv.setup(**{"translate.pages": False})
+        # Configure replace + fullPage for the strict zero-element replacement
+        # checks below, then test Immersive Bilingual mode right after.
+        sv.setup(**{"translate.pages": False, "translate.displayMode": "replace", "translate.scope": "fullPage"})
         launch()
         page = visit("/plain")
         st = tr(page, "state")
@@ -192,6 +194,8 @@ def main():
         t.ok("Translate Page in the page's menu", items == "Translate Page to English", items)
         t.ok("and the page is untouched until it's chosen", text(page, "#p1") == FR)
         sv.quit()
+        subprocess.run(["defaults", "write", sv.SUITE, "translate.displayMode", "-string", "replace"], check=True)
+        subprocess.run(["defaults", "write", sv.SUITE, "translate.scope", "-string", "fullPage"], check=True)
         launch()
 
         # 2: what is translated and what isn't; marks; attributes; title;
@@ -353,7 +357,7 @@ def main():
 
         # 11: a target chosen independently of the system language is used
         # by the menu, manual translation and automatic translation alike.
-        sv.setup()
+        sv.setup(**{"translate.displayMode": "replace", "translate.scope": "fullPage"})
         subprocess.run(["defaults", "write", sv.SUITE, "translate.target", "-string", "ja"], check=True)
         launch()
         page = visit("/plain")
@@ -365,6 +369,8 @@ def main():
         time.sleep(1)
         t.ok("automatic translation uses the chosen language", (text(other, "#p1") or "").startswith("[fr→ja] "), text(other, "#p1"))
         sv.quit()
+        subprocess.run(["defaults", "write", sv.SUITE, "translate.displayMode", "-string", "replace"], check=True)
+        subprocess.run(["defaults", "write", sv.SUITE, "translate.scope", "-string", "fullPage"], check=True)
         launch()
         page = visit("/plain")
         time.sleep(1)

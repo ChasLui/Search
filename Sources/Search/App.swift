@@ -240,6 +240,26 @@ struct SearchApp: App {
                     .shortcut("view.reloadOrigin")
                 Button(language.text("ui.reading_mode", fallback: "Reading Mode")) { browser.toggleReader() }
                     .shortcut("view.reader")
+                if PageTranslator.enabled {
+                    let translated = browser.active?.translator != nil && browser.active?.translation?.failed != true
+                    Button(translated
+                           ? language.text("context.show_original", fallback: "Show Original")
+                           : language.text("menu.view.translate_page", fallback: "Translate Page")) {
+                        browser.toggleTranslate()
+                    }
+                    .shortcut("view.translate")
+                    .disabled(!(browser.active?.isWeb ?? false))
+                    Button(language.text("menu.view.translate_mode", fallback: "Switch Bilingual / Translation Only")) {
+                        browser.toggleTranslateDisplayMode()
+                    }
+                    .shortcut("view.translateMode")
+                    .disabled(!(browser.active?.isWeb ?? false))
+                    Button(language.text("context.translate_selection", fallback: "Translate Selection")) {
+                        browser.translateSelection()
+                    }
+                    .shortcut("view.translateSelection")
+                    .disabled(!(browser.active?.isWeb ?? false))
+                }
                 Button(language.text("ui.float_video", fallback: "Float Video")) { browser.toggleFloat() }
                     .shortcut("view.float")
                 // Websites in the side panel, only once they are on
