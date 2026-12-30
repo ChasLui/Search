@@ -233,7 +233,11 @@ final class PinAwakeRingTests: XCTestCase {
     private func picture(_ host: NSView, _ name: String?) async throws -> Picture {
         try await Task.sleep(for: .milliseconds(450))
         host.layoutSubtreeIfNeeded()
-        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(host.bounds.width * 2),
+                                                 pixelsHigh: Int(host.bounds.height * 2), bitsPerSample: 8,
+                                                 samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        rep.size = host.bounds.size
         host.cacheDisplay(in: host.bounds, to: rep)
         let picture = Picture(rep: rep)
         if let name, let folder = ProcessInfo.processInfo.environment["SEARCH_RENDER_DIR"] {

@@ -81,8 +81,15 @@ final class PDFBehindFitTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let tab = Tab()
         let web = tab.web
+        XCTAssertEqual(web.frame.size, size)
         web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
-        try await Task.sleep(nanoseconds: 2_500_000_000)
+        let deadline = Date().addingTimeInterval(10)
+        while (web.isLoading || web.url != url), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(web.url, url)
+        XCTAssertFalse(web.isLoading)
+        try await Task.sleep(for: .milliseconds(2500))
         shown.contentView?.addSubview(web)
         web.frame = NSRect(origin: .zero, size: size)
         defer { web.removeFromSuperview() }

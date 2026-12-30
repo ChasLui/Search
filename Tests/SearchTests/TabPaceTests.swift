@@ -21,11 +21,13 @@ final class TabPaceTests: XCTestCase {
             tabs[0].$icon.dropFirst().sink { heard.append($0) }.store(in: &watching)
 
             let icons = (0..<30).map { _ in NSImage() }
-            for icon in icons {
+            let start = Date()
+            for (index, icon) in icons.enumerated() {
                 tabs[0].icon = icon
                 tabs[1].icon = icon
                 XCTAssertTrue(tabs[0].icon === icon, "the value never waits")
-                pause(0.02)
+                let deadline = start.addingTimeInterval(Double(index + 1) * 0.02)
+                if deadline > Date() { RunLoop.main.run(until: deadline) }
             }
             pause(TabPace.every + 0.2)
             XCTAssertEqual(heard, icons, "what listens hears each change")
