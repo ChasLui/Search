@@ -213,9 +213,16 @@ final class DownloadLifecycleTests: XCTestCase {
         }
 
         let tab = try await openFixturePage()
-        let entry = try await startDownload("/range.bin", in: tab)
-        let alongside = try await startDownload("/range.bin", in: tab)
+        async let first = startDownload("/first.bin", in: tab)
+        async let second = startDownload("/second.bin", in: tab)
+        let (entry, alongside) = try await (first, second)
         try await waitUntil { browser.loot.kept.filter { $0.path.hasPrefix(picked.path) }.count == 2 }
+        XCTAssertTrue(entry.askedAfterRefusal)
+        XCTAssertTrue(alongside.askedAfterRefusal)
+        XCTAssertEqual(Set(browser.loot.kept.map(\.name)), ["fixture.bin", "fixture 2.bin"])
+        for saved in browser.loot.kept {
+            XCTAssertEqual(try Data(contentsOf: saved.url), fixture.expectedBytes())
+        }
         XCTAssertEqual(asked, 1, "two refused at once: one question")
         XCTAssertEqual(browser.prefs.downloads.standardizedFileURL, picked.standardizedFileURL)
         XCTAssertFalse(browser.fetches.entries.contains { $0.id == entry.id || $0.id == alongside.id })
