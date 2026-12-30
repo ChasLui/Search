@@ -260,10 +260,22 @@ final class FloatUnseenTests: XCTestCase {
     /// turned on while it plays (a script Search runs counts as the click a
     /// page needs), then off again once the page has noted it.
     private func hearThenMute(_ tab: Tab) async throws {
-        _ = try await inPage(tab, "document.querySelector('video').muted = false; true;")
+        _ = try await inPage(tab, """
+            var v = document.querySelector('video');
+            v.addEventListener('volumechange', function () {
+                v.dataset.heardPlaying = String(!v.paused && !v.muted && v.volume > 0);
+            }, {once: true});
+            v.muted = false;
+            true;
+            """)
         try await waitFor {
-            try await self.inPage(tab, "var v = document.querySelector('video'); !v.paused && !v.muted && window.__officeFloatHeard(v)") as? Bool == true
+            try await self.inPage(tab, "document.querySelector('video').dataset.heardPlaying === 'true'") as? Bool == true
         }
+        let playing = try await inPage(tab, """
+            var v = document.querySelector('video');
+            v.dataset.heardPlaying === 'true' && !v.paused && !v.muted && window.__officeFloatHeard(v)
+            """) as? Bool
+        guard playing == true else { return XCTFail("Expected volumechange during unmuted playback") }
         _ = try await inPage(tab, "document.querySelector('video').muted = true; true;")
         try await waitFor { try await self.paused(tab) == false }
         let heard = try await inPage(tab, "var v = document.querySelector('video'); v.muted && window.__officeFloatHeard(v)") as? Bool

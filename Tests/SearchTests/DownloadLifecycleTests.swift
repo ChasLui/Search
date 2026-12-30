@@ -609,12 +609,20 @@ final class DownloadLifecycleTests: XCTestCase {
 
         func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                       suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-            browser.download(download, decideDestinationUsing: response, suggestedFilename: suggestedFilename,
-                             completionHandler: completionHandler)
+            browser.download(download, decideDestinationUsing: response, suggestedFilename: suggestedFilename) { file in
+                guard !self.failures.isEmpty, let file else { return completionHandler(file) }
+                do {
+                    try Data().write(to: file, options: .withoutOverwriting)
+                    XCTFail("The second destination must refuse writes")
+                } catch {
+                    self.failures.append((download, error, nil))
+                }
+                completionHandler(nil)
+            }
         }
 
         func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-            failures.append((download, error, resumeData))
+            if failures.isEmpty { failures.append((download, error, resumeData)) }
         }
     }
 
