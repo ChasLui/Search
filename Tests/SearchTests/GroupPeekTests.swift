@@ -26,6 +26,9 @@ final class GroupPeekTests: XCTestCase {
 
     private func makeBrowser() -> Browser {
         _ = NSApplication.shared
+        let pointer = FolderPeek.testPointer
+        FolderPeek.testPointer = .zero
+        addTeardownBlock { @MainActor in FolderPeek.testPointer = pointer }
         let prefs = Shared.prefs
         let previous = (prefs.sidebar, prefs.usesTabGroups, prefs.pinFolderPeek)
         restorePreferences = { (prefs.sidebar, prefs.usesTabGroups, prefs.pinFolderPeek) = previous }
