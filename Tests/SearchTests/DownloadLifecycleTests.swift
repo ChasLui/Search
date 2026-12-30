@@ -213,9 +213,23 @@ final class DownloadLifecycleTests: XCTestCase {
         }
 
         let tab = try await openFixturePage()
-        async let first = startDownload("/first.bin", in: tab)
-        async let second = startDownload("/second.bin", in: tab)
-        let (entry, alongside) = try await (first, second)
+        let refusals = FolderRefusals(browser: browser)
+        func refusedDownload() async throws -> FetchEntry {
+            let count = refusals.failures.count
+            let started = await requestDownload("/range.bin", from: tab.web, timeout: Self.startTimeout, delegate: refusals)
+            let entry = try XCTUnwrap(started?.1)
+            try await waitUntil { refusals.failures.count > count }
+            XCTAssertEqual(entry.completedBytes, 0)
+            XCTAssertEqual(entry.destination?.deletingLastPathComponent().standardizedFileURL, refused.standardizedFileURL)
+            return entry
+        }
+        let entry = try await refusedDownload()
+        let alongside = try await refusedDownload()
+        XCTAssertEqual(refusals.failures.count, 2)
+        for (download, error, resumeData) in refusals.failures {
+            XCTAssertTrue(FetchEntry.refusedByFolder(error))
+            browser.download(download, didFailWithError: error, resumeData: resumeData)
+        }
         try await waitUntil { browser.loot.kept.filter { $0.path.hasPrefix(picked.path) }.count == 2 }
         XCTAssertTrue(entry.askedAfterRefusal)
         XCTAssertTrue(alongside.askedAfterRefusal)
@@ -586,11 +600,30 @@ final class DownloadLifecycleTests: XCTestCase {
         return try XCTUnwrap(entry, "\(path) started but never got an entry (\(download))", file: file, line: line)
     }
 
+    @MainActor
+    private final class FolderRefusals: NSObject, WKDownloadDelegate {
+        let browser: Browser
+        var failures: [(WKDownload, Error, Data?)] = []
+
+        init(browser: Browser) { self.browser = browser }
+
+        func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                      suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+            browser.download(download, decideDestinationUsing: response, suggestedFilename: suggestedFilename,
+                             completionHandler: completionHandler)
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            failures.append((download, error, resumeData))
+        }
+    }
+
     /// Nil when WebKit hasn't answered in time: the test fails, it never hangs.
     private func requestDownload(
         _ path: String,
         from webView: WKWebView,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        delegate: WKDownloadDelegate? = nil
     ) async -> (WKDownload, FetchEntry?)? {
         let request = URLRequest(url: fixture.url(path))
         let once = Once()
@@ -600,6 +633,7 @@ final class DownloadLifecycleTests: XCTestCase {
                 // Attaching after await leaves a scheduling gap in which the
                 // destination or failure callback can be lost on a cold runner.
                 self.browser.keep(download, from: webView)
+                if let delegate { download.delegate = delegate }
                 let entry = self.browser.fetches.entry(for: download)
                 guard once.claim() else { download.cancel { _ in }; return }
                 continuation.resume(returning: (download, entry))
