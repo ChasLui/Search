@@ -22,11 +22,14 @@ final class PDFBehindFitTests: XCTestCase {
         return window
     }
 
+    private let sheet = NSSize(width: 720, height: 405)
+    private let pageCount = 3
+
     private func pdf() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("pdf-behind-\(UUID().uuidString).pdf")
-        var box = CGRect(x: 0, y: 0, width: 720, height: 405)
+        var box = CGRect(origin: .zero, size: sheet)
         let context = try XCTUnwrap(CGContext(url as CFURL, mediaBox: &box, nil))
-        for _ in 0..<3 {
+        for _ in 0..<pageCount {
             context.beginPDFPage(nil)
             context.setFillColor(NSColor.black.cgColor)
             context.fill(box)
@@ -69,7 +72,20 @@ final class PDFBehindFitTests: XCTestCase {
 
     func testAPDFLoadedBehindFitsTheWindowWhenShown() async throws {
         _ = NSApplication.shared
-        let size = NSSize(width: 1000, height: 700)
+        let url = try pdf()
+        defer { try? FileManager.default.removeItem(at: url) }
+        for width in [400.0, 1000.0] {
+            let size = NSSize(width: width, height: 700)
+            let behind = try await fittedWidth(url, size: size, behind: true)
+            let front = try await fittedWidth(url, size: size, behind: false)
+            XCTAssertEqual(behind, front, accuracy: 0.02, "the same fit as a foreground tab at \(width) points")
+            let wholeDocumentWidth = size.height * sheet.width / (sheet.height * CGFloat(pageCount))
+            let fitted = min(width, wholeDocumentWidth)
+            XCTAssertGreaterThan(behind * width, 0.8 * fitted, "the pages fill the available width at \(size)")
+        }
+    }
+
+    private func fittedWidth(_ url: URL, size: NSSize, behind: Bool) async throws -> Double {
         let shown = window(size)
         defer { shown.close() }
         let seed = PageView(frame: .zero, configuration: WKWebViewConfiguration())
@@ -77,11 +93,11 @@ final class PDFBehindFitTests: XCTestCase {
         seed.frame = NSRect(origin: .zero, size: size)
         seed.removeFromSuperview()
 
-        let url = try pdf()
-        defer { try? FileManager.default.removeItem(at: url) }
         let tab = Tab()
         let web = tab.web
         XCTAssertEqual(web.frame.size, size)
+        if !behind { shown.contentView?.addSubview(web) }
+        defer { web.removeFromSuperview() }
         web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
         let deadline = Date().addingTimeInterval(10)
         while (web.isLoading || web.url != url), Date() < deadline {
@@ -90,11 +106,9 @@ final class PDFBehindFitTests: XCTestCase {
         XCTAssertEqual(web.url, url)
         XCTAssertFalse(web.isLoading)
         try await Task.sleep(for: .milliseconds(2500))
-        shown.contentView?.addSubview(web)
+        if behind { shown.contentView?.addSubview(web) }
         web.frame = NSRect(origin: .zero, size: size)
-        defer { web.removeFromSuperview() }
         try await Task.sleep(nanoseconds: 1_500_000_000)
-        let share = try await span(web)
-        XCTAssertGreaterThan(share, 0.8, "the pages fill the window's width, not a thin strip (\(share))")
+        return try await span(web)
     }
 }

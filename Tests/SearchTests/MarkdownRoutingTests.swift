@@ -111,10 +111,11 @@ final class MarkdownRoutingTests: XCTestCase {
         let tab = browser.open(start, foreground: true)
         func waitForPage(_ title: String) async throws {
             let deadline = Date().addingTimeInterval(5)
-            while (tab.built?.title != title || tab.loading), Date() < deadline {
+            while (tab.built?.title != title || tab.loading || tab.built?.isLoading != false), Date() < deadline {
                 try await Task.sleep(for: .milliseconds(10))
             }
             XCTAssertEqual(tab.built?.title, title)
+            XCTAssertEqual(tab.built?.isLoading, false)
         }
         func followLink(_ selector: String = "a") async throws {
             let view = try XCTUnwrap(tab.built)
@@ -163,6 +164,7 @@ final class MarkdownRoutingTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertNotEqual(tab.documentGeneration, generation)
+        try await waitForPage("Index")
         XCTAssertEqual(tab.stepURL(back: false)?.lastPathComponent, "note.md")
         tab.back()
         try await waitForPage("Start")

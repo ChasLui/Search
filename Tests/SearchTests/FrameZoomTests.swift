@@ -205,6 +205,7 @@ final class FrameZoomTests: XCTestCase {
             _ = NSApplication.shared
             NSApp.setActivationPolicy(.prohibited)
             let config = WKWebViewConfiguration()
+            config.preferences.inactiveSchedulingPolicy = .none
             config.websiteDataStore = .nonPersistent()
             config.userContentController.addUserScript(
                 Armed.script(FrameZoom.script, .atDocumentStart, mainFrameOnly: false, in: Web.world))

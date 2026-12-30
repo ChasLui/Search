@@ -40,13 +40,16 @@ isolated_set = set(isolated_suites)
 # Suites that run in their own clean process (as a single-suite shard) to avoid
 # WebKit data-store / cookie-store contention with earlier AppKit suites.
 dedicated_suites = {
-    "NetExtOptTests", "PDFBehindFitTests", "PDFExportTests", "PinDragTests",
-    "SiteInteractionTests", "TabNavigationTests", "TabSwitchFocusTests",
+    "MarkdownRoutingTests", "NetExtOptTests", "PDFBehindFitTests", "PDFExportTests", "PinDragTests",
+    "SiteInteractionTests", "SplitZonesTests", "TabNavigationTests", "TabSwitchFocusTests",
 }
 
 # Wall-clock timing-sensitive animation/WebKit suites that run standalone after
 # the parallel pool drains so CPU contention cannot stretch sub-second/1.5s assertions.
-quiet_suites = {"FrameZoomTests", "FullScreenTransitionTests", "PageLimitTests", "TabPaceTests"}
+quiet_suites = {
+    "ExtensionProxyTests", "FrameZoomTests", "FullScreenTransitionTests",
+    "PageLimitTests", "PairSeparateTests", "TabPaceTests",
+}
 
 # Measured relative weights (seconds) for Longest-Processing-Time (LPT)
 # scheduling so slow suites start first and shards finish together.
@@ -205,9 +208,8 @@ def worker_count() -> int:
         return int(override)
     cpus = os.cpu_count() or 4
     if os.environ.get("CI") == "true":
-        # Leave 1 vCPU headroom for WindowServer and WebKit helper processes on
-        # 3-vCPU hosted macOS runners to prevent animation/timer starvation.
-        return max(2, min(cpus - 1, 3))
+        reserved_for_window_server_and_webkit = 2
+        return max(1, min(cpus - reserved_for_window_server_and_webkit, 3))
     return max(2, min(cpus, 6))
 
 

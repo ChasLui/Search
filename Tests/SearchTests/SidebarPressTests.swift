@@ -81,6 +81,8 @@ final class SidebarPressTests: XCTestCase {
         try await settle()
         XCTAssertEqual(browser.selectedTabIDs, [other.id])
         XCTAssertFalse(browser.isPickedAmongOthers(other))
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
         let point = rowPoint(index, in: window)
         try await send(.leftMouseDown, at: point, in: window)
         XCTAssertEqual(browser.activeID, other.id, "The page must change while the button is held")

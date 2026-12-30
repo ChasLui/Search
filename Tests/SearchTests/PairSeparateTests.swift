@@ -186,6 +186,6 @@ final class PairSeparateTests: XCTestCase {
             pressure: type == .leftMouseUp ? 0 : 1
         ))
         window.sendEvent(event)
-        try await Task.sleep(for: .milliseconds(type == .leftMouseDragged ? 4 : 15))
+        if type != .leftMouseDragged { try await Task.sleep(for: .milliseconds(15)) }
     }
 }
