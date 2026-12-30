@@ -1740,6 +1740,7 @@ private struct TabPill: View, Equatable {
     /// Its letter being changed, pinned.
     private let lettering: Bool
     private let selected: Bool
+    private let pickedAmongOthers: Bool
     private let inGroup: Bool
     /// Bumped when what was typed in a tab can't be gone to (see Shake).
     private let refusals: Int
@@ -1759,6 +1760,7 @@ private struct TabPill: View, Equatable {
         editing = browser.editingTab == tab.id
         lettering = browser.editingPin == tab.id
         selected = browser.selectedTabIDs.contains(tab.id)
+        pickedAmongOthers = browser.isPickedAmongOthers(tab)
         refusals = browser.refusals
     }
 
@@ -1766,7 +1768,8 @@ private struct TabPill: View, Equatable {
     static func == (a: TabPill, b: TabPill) -> Bool {
         a.browser === b.browser && a.prefs === b.prefs && a.tab === b.tab && a.live == b.live
             && a.width == b.width && (!a.editing || a.room == b.room) && a.pill == b.pill && a.editing == b.editing
-            && a.lettering == b.lettering && a.selected == b.selected && a.inGroup == b.inGroup
+            && a.lettering == b.lettering && a.selected == b.selected && a.pickedAmongOthers == b.pickedAmongOthers
+            && a.inGroup == b.inGroup
             && a.refusals == b.refusals
     }
 
@@ -1909,7 +1912,7 @@ private struct TabPill: View, Equatable {
         // tap has to wait out the system's double-click delay before it can
         // conclude that a click was single — a preference, adjustable up to a
         // second. So each tab carries one click (see PinDouble).
-        .modifier(TabPress(enabled: !editing && !lettering && !browser.isPickedAmongOthers(tab), active: live,
+        .modifier(TabPress(enabled: !editing && !lettering && !pickedAmongOthers, active: live,
                            selected: $selectedOnPress, pressing: $pressed, again: { opened in
             // A pin's square only: another tab has no page to go home to.
             guard pinned,

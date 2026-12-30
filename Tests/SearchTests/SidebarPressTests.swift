@@ -65,6 +65,40 @@ final class SidebarPressTests: XCTestCase {
         XCTAssertFalse(editor.string.isEmpty)
     }
 
+    func testPressKeepsMultiplePickedRowsUntilRelease() async throws {
+        try await checkPickedPress(pinned: false)
+    }
+
+    func testPressKeepsMultiplePickedPinsUntilRelease() async throws {
+        try await checkPickedPress(pinned: true)
+    }
+
+    private func checkPickedPress(pinned: Bool) async throws {
+        let browser = makeBrowser()
+        let first = browser.tabs[0]
+        let active = try XCTUnwrap(browser.active)
+        if pinned {
+            browser.pin(first)
+            browser.pin(active)
+            browser.select(active)
+        }
+        let window = makeWindow(browser)
+        try await settle()
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        browser.extendTabSelection(to: first, modifiers: .command)
+        try await settle()
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let point = pinned ? NSPoint(x: 40, y: window.frame.height - Metrics.strip - 17) : rowPoint(0, in: window)
+        XCTAssertEqual(browser.selectedTabIDs, [first.id, active.id])
+        try await send(.leftMouseDown, at: point, in: window)
+        XCTAssertEqual(browser.activeID, active.id)
+        XCTAssertEqual(browser.selectedTabIDs, [first.id, active.id])
+        try await send(.leftMouseUp, at: point, in: window)
+        XCTAssertEqual(browser.activeID, first.id)
+    }
+
     func testRowLeftPickedAloneSelectsOnPressAgain() async throws {
         let browser = makeBrowser()
         let active = try XCTUnwrap(browser.active)
@@ -312,6 +346,28 @@ final class SidebarPressTests: XCTestCase {
             XCTAssertNil(browser.editingPin)
             for tab in browser.tabs where tab.pin != nil { browser.unpin(tab) }
         }
+    }
+
+    func testStripPillLeftPickedAloneSelectsOnPressAgain() async throws {
+        let browser = makeBrowser()
+        browser.prefs.sidebar = false
+        let active = try XCTUnwrap(browser.active)
+        let second = browser.tabs[1]
+        let window = makeStripWindow(browser)
+        try await settle()
+        browser.extendTabSelection(to: second, modifiers: .command)
+        try await settle()
+        XCTAssertTrue(browser.isPickedAmongOthers(second))
+        browser.extendTabSelection(to: active, modifiers: .command)
+        try await settle()
+        XCTAssertEqual(browser.selectedTabIDs, [second.id])
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        try await send(.leftMouseDown, at: pillPoint(1), in: window)
+        XCTAssertEqual(browser.activeID, second.id)
+        XCTAssertTrue(browser.selectedTabIDs.isEmpty)
+        try await send(.leftMouseUp, at: pillPoint(1), in: window)
+        XCTAssertNil(browser.editingTab)
     }
 
     func testStripPillSelectsOnPressWithoutEditingOnRelease() async throws {
