@@ -1537,8 +1537,7 @@ struct ContentView: View {
         }
     }
 
-    var body: some View {
-        let _ = Bench.count("content")
+    private var windowWithOverlays: some View {
         window_
             // The column folded away, and out again at the edge (see Fold.swift).
             .overlay(alignment: sideOnRight ? .trailing : .leading) {
@@ -1604,6 +1603,10 @@ struct ContentView: View {
             .overlay(alignment: .topTrailing) {
                 if let job = browser.fileImport { ImportProgress(browser: browser, job: job) }
             }
+    }
+
+    private var windowWithAppearance: some View {
+        windowWithOverlays
             .environment(\.tabShortcutNumbers, browser.tabShortcutNumbers)
             // One gradient across the column, the bars and the ground alike.
             .environment(\.windowRoom, windowRoom)
@@ -1655,6 +1658,10 @@ struct ContentView: View {
                 guard sideOnRight else { return }
                 DispatchQueue.main.async { Lights.refresh(window); measureLights() }
             }
+    }
+
+    private var windowWithNotifications: some View {
+        windowWithAppearance
             // Stepping away to another app: macOS draws its own resting
             // buttons, and on a light window they come out nearly white. Ours
             // go on in their place until the app comes back.
@@ -1736,6 +1743,11 @@ struct ContentView: View {
                 resting?.isHidden = true
                 browser.appBack()
             }
+    }
+
+    var body: some View {
+        let _ = Bench.count("content")
+        windowWithNotifications
             .onChange(of: browser.fieldShowing) { _, showing in
                 if showing {
                     DispatchQueue.main.async { browser.askFocus() }
@@ -1749,18 +1761,18 @@ struct ContentView: View {
             .animation(Motion.settle, value: browser.iphoneAsking)
             .animation(Motion.settle, value: browser.reviewing)
             .animation(Motion.settle, value: browser.styling)
-        .onAppear {
-            watchKeys()
-            browser.askFocus()
-            // Over a page, the page has the keys from the start. Left with
-            // the window, the Mac's keyboard navigation handed them to the
-            // first button that takes them, Reload, ringed.
-            handBack()
-            // Addresses from other apps have somewhere to go from here on.
-            Links.hand(to: browser)
-            BookmarkMenu.shared.start(for: browser)
-            Browsers.watchFrames()
-        }
+            .onAppear {
+                watchKeys()
+                browser.askFocus()
+                // Over a page, the page has the keys from the start. Left with
+                // the window, the Mac's keyboard navigation handed them to the
+                // first button that takes them, Reload, ringed.
+                handBack()
+                // Addresses from other apps have somewhere to go from here on.
+                Links.hand(to: browser)
+                BookmarkMenu.shared.start(for: browser)
+                Browsers.watchFrames()
+            }
     }
 
     /// Give the keyboard back to the page once the field is done with it.
