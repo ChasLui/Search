@@ -82,9 +82,9 @@ final class PinAwakeRingTests: XCTestCase {
         browsers.append(browser)
         browser.welcoming = false
         browser.folded = false
-        let pins = ["one.example", "two.example", "three.example"].enumerated().map { i, host -> Search.Tab in
+        let hosts = ["one.example", "two.example", "three.example"]
+        let pins = hosts.indices.map { i -> Search.Tab in
             let tab = Search.Tab(configuration: Web.configuration(space: browser.spaceID))
-            tab.setAddressOptimistically(URL(string: "https://\(host)/")!)
             tab.pin = ["M", "Y", "S"][i]
             tab.pinID = UUID()
             browser.prepare(tab)
@@ -96,6 +96,10 @@ final class PinAwakeRingTests: XCTestCase {
         browser.select(pins[0])
         browser.select(pins[1])
         browser.select(pins[0])
+        for (tab, host) in zip(pins, hosts) {
+            _ = tab.web
+            tab.setAddressOptimistically(URL(string: "https://\(host)/")!)
+        }
 
         let red = icon(.red)
         for tab in pins { tab.icon = red }
@@ -106,11 +110,15 @@ final class PinAwakeRingTests: XCTestCase {
         let kept = try await picture(host, "kept-awake")
         browser.keepAwake(false, for: pins[1])
         let plain = try await picture(host, "not-kept")
+        XCTAssertFalse(pins.contains { $0.loading || $0.failure != nil })
         XCTAssertGreaterThan(count(kept, beyond: plain) { self.redness($0) > 0.25 }, 100,
                              "the ring comes with Keep This Site Awake")
         prefs.ringsKeptAwakeTabs = false
         browser.keepAwake(true, for: pins[1])
         let switchedOff = try await picture(host, "ring-off")
+        XCTAssertFalse(pins.contains { $0.loading || $0.failure != nil })
+        XCTAssertFalse(prefs.ringsKeptAwakeTabs)
+        XCTAssertTrue(browser.keepsAwake(pins[1]))
         prefs.ringsKeptAwakeTabs = true
         XCTAssertLessThan(count(switchedOff, beyond: plain) { self.redness($0) > 0.25 }, 20,
                           "off, the ring does not show")
@@ -156,9 +164,9 @@ final class PinAwakeRingTests: XCTestCase {
         browsers.append(browser)
         browser.welcoming = false
         browser.folded = false
-        let pins = ["one.example", "two.example"].enumerated().map { i, host -> Search.Tab in
+        let hosts = ["one.example", "two.example"]
+        let pins = hosts.indices.map { i -> Search.Tab in
             let tab = Search.Tab(configuration: Web.configuration(space: browser.spaceID))
-            tab.setAddressOptimistically(URL(string: "https://\(host)/")!)
             tab.pin = ["M", "Y"][i]
             tab.listed = true
             tab.pinID = UUID()
@@ -172,6 +180,10 @@ final class PinAwakeRingTests: XCTestCase {
         browser.prepare(loose)
         browser.insert(loose, at: pins.count)
         browser.select(pins[0])
+        for (tab, host) in zip(pins, hosts) {
+            _ = tab.web
+            tab.setAddressOptimistically(URL(string: "https://\(host)/")!)
+        }
 
         let red = icon(.red)
         for tab in pins + [loose] { tab.icon = red }
