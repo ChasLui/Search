@@ -40,7 +40,7 @@ isolated_set = set(isolated_suites)
 # Suites that run in their own clean process (as a single-suite shard) to avoid
 # WebKit data-store / cookie-store contention with earlier AppKit suites.
 dedicated_suites = {
-    "MarkdownRoutingTests", "NetExtOptTests", "PDFBehindFitTests", "PDFExportTests", "PinDragTests",
+    "MarkdownRoutingTests", "NetExtOptTests", "NewTabFieldFocusTests", "PDFBehindFitTests", "PDFExportTests", "PinDragTests",
     "SiteInteractionTests", "SplitZonesTests", "TabNavigationTests", "TabSwitchFocusTests",
 }
 
