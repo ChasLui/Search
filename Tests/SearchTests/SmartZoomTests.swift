@@ -21,6 +21,7 @@ final class SmartZoomTests: XCTestCase {
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.preferences.inactiveSchedulingPolicy = .none
         let page = PageView(frame: CGRect(x: 0, y: 0, width: 1000, height: 640), configuration: config)
         page.allowsMagnification = true
         PageRoom.shared.made().contentView?.addSubview(page)
@@ -32,7 +33,8 @@ final class SmartZoomTests: XCTestCase {
             <main></main><script>scrollTo(0, 1000)</script>
             """, baseURL: nil)
         for _ in 0..<200 {
-            if (try? await page.evaluateJavaScript("scrollY") as? Int) == 1000 {
+            if !page.isLoading, (try? await page.evaluateJavaScript("scrollY") as? Int) == 1000 {
+                _ = try await page.takeSnapshot(configuration: nil)
                 try await check(page)
                 return
             }

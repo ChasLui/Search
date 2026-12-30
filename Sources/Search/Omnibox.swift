@@ -1019,6 +1019,12 @@ struct AddressField: NSViewRepresentable {
             // moment before it goes: answered there, the keys went with it
             // and were left to the window, which beeps at every key.
             guard takesKeys, tab == nil || tab == browser.activeID else { return }
+            if let tab, browser.active?.isBlank == true,
+               let window = field.window, window === browser.window, !field.isHiddenOrHasHiddenAncestor,
+               let previous = AddressField.shown.object(forKey: browser),
+               previous.window == nil, previous.leftAt != nil, (previous.delegate as? Coordinator)?.tab == tab {
+                AddressField.shown.setObject(field, forKey: browser)
+            }
             // One on its way out has no keys to take.
             guard AddressField.shown.object(forKey: browser) === field else { return }
             guard let window = field.window else {

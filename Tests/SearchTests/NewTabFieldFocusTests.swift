@@ -221,6 +221,27 @@ final class NewTabFieldFocusTests: XCTestCase {
         withExtendedLifetime(pane) {}
     }
 
+    func testBlankTabRestoresFocusAfterItsOtherFieldLeavesTheWindow() async throws {
+        let browser = makePlainNewTabBrowser()
+        let tab = try XCTUnwrap(browser.activeID)
+        let (window, field, other) = try await hostField(for: browser)
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        let overlay = NSHostingView(rootView: AddressField(browser: browser, tab: tab, size: 14).frame(width: 300, height: 32))
+        overlay.frame = content.bounds
+        content.addSubview(overlay)
+        overlay.layoutSubtreeIfNeeded()
+        let departing = try XCTUnwrap(findField(in: overlay))
+        try await until { departing.currentEditor() != nil }
+        XCTAssertTrue(window.makeFirstResponder(other))
+        overlay.removeFromSuperview()
+        XCTAssertNil(departing.window)
+        browser.askFocus()
+        try await until { field.currentEditor() != nil }
+        try typeFirstKey(in: window, browser: browser)
+        withExtendedLifetime(overlay) {}
+    }
+
     func testSwipingPastNewTabFromNewSpaceLeavesNoFieldFocused() async throws {
         try await withBlankInLastSpace { browser, window, blank in
             let home = browser.spaceID

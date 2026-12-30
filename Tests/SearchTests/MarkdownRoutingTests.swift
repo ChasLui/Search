@@ -109,7 +109,14 @@ final class MarkdownRoutingTests: XCTestCase {
         try Data("<title>Index</title><a href='note.md'>Note</a><a href='start.html'>Start</a>".utf8).write(to: index)
         try Data("# First".utf8).write(to: note)
         let tab = browser.open(start, foreground: true)
+        var hosted: WKWebView?
+        defer { hosted?.removeFromSuperview() }
         func waitForPage(_ title: String) async throws {
+            if let view = tab.built, view.window == nil {
+                hosted?.removeFromSuperview()
+                PageRoom.shared.made().contentView?.addSubview(view)
+                hosted = view
+            }
             let deadline = Date().addingTimeInterval(5)
             while (tab.built?.title != title || tab.loading || tab.built?.isLoading != false), Date() < deadline {
                 try await Task.sleep(for: .milliseconds(10))

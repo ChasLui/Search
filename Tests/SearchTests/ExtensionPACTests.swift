@@ -132,11 +132,14 @@ final class ExtensionPACTests: XCTestCase {
     func testASlowLookupIsGivenUpOn() async throws {
         let script = PACScript("""
             function FindProxyForURL(url, host) {
+              if (host === "warm") return "DIRECT";
               for (var i = 0; i < 5; i++) { if (dnsResolve("slow.example")) return "PROXY a:1"; }
               return "DIRECT";
             }
             """)
         script.lookUp = { _ in Thread.sleep(forTimeInterval: 10); return "10.0.0.1" }
+        let warm = await script.ask(url: "https://warm/", host: "warm")
+        XCTAssertEqual(warm, .answer("DIRECT"))
         let started = Date()
         let answer = await script.ask(url: "https://a/", host: "a")
         XCTAssertEqual(answer, .answer("DIRECT"))

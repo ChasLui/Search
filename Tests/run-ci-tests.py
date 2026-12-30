@@ -40,15 +40,16 @@ isolated_set = set(isolated_suites)
 # Suites that run in their own clean process (as a single-suite shard) to avoid
 # WebKit data-store / cookie-store contention with earlier AppKit suites.
 dedicated_suites = {
-    "MarkdownRoutingTests", "NetExtOptTests", "NewTabFieldFocusTests", "PDFBehindFitTests", "PDFExportTests", "PinDragTests",
+    "DownloadsOpeningTests", "MarkdownRoutingTests", "NetExtOptTests", "NewTabFieldFocusTests",
+    "PDFBehindFitTests", "PDFExportTests", "PinDragTests",
     "SiteInteractionTests", "SplitZonesTests", "TabNavigationTests", "TabSwitchFocusTests",
 }
 
 # Wall-clock timing-sensitive animation/WebKit suites that run standalone after
 # the parallel pool drains so CPU contention cannot stretch sub-second/1.5s assertions.
 quiet_suites = {
-    "ExtensionProxyTests", "FrameZoomTests", "FullScreenTransitionTests",
-    "PageLimitTests", "PairSeparateTests", "RowCarryTests", "TabPaceTests",
+    "ExtensionPACTests", "ExtensionProxyTests", "FrameZoomTests", "FullScreenTransitionTests",
+    "PageLimitTests", "PairSeparateTests", "RowCarryTests", "SmartZoomTests", "TabPaceTests",
 }
 
 # Measured relative weights (seconds) for Longest-Processing-Time (LPT)
