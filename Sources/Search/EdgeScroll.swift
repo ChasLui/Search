@@ -113,7 +113,7 @@ final class EdgeScroll: NSObject {
         tick(at: link.targetTimestamp)
     }
 
-    private func tick(at now: CFTimeInterval) {
+    func tick(at now: CFTimeInterval) {
         guard let window, let scroll, let document = scroll.documentView else { return stop() }
         // A release the drag never heard of (see CarryGuard) must not leave
         // the list scrolling by itself, telling it of a hand that is gone.
@@ -155,6 +155,9 @@ final class EdgeScroll: NSObject {
         }
         clip.scroll(to: origin)
         scroll.reflectScrolledClipView(clip)
+        if vertical, clip.bounds.minY <= document.frame.minY || clip.bounds.maxY >= document.frame.maxY {
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
         let moved = vertical ? origin.y - before.y : origin.x - before.x
         shift += moved * upright
         // The hand still, the rows gone by under it: the drag told again.

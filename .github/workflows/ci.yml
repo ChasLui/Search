@@ -74,7 +74,7 @@ jobs:
       - name: Build beta DMG
         id: dmg
         env:
-          SEARCH_BETA: '6'
+          SEARCH_BETA: '7'
           SEARCH_SIGN_IDENTITY: ''
         run: |
           ./build.sh release dmg

@@ -122,6 +122,17 @@ final class RowCarryTests: XCTestCase {
     /// The first of thirty tabs carried to the bottom of the column and held
     /// there: the column scrolls on to its end, and the tab lands last.
     func testATabHeldAtTheColumnsFootScrollsItAndLandsLast() async throws {
+        try await checkLastDrop(consecutiveFrames: false)
+    }
+
+    func testATabLandsLastWhenSeveralScrollStepsPrecedeLayout() async throws {
+        let previousMotion = Motion.testReduceMotion
+        Motion.testReduceMotion = false
+        defer { Motion.testReduceMotion = previousMotion }
+        try await checkLastDrop(consecutiveFrames: true)
+    }
+
+    private func checkLastDrop(consecutiveFrames: Bool) async throws {
         let browser = makeBrowser()
         for index in 6...30 {
             browser.newTab()
@@ -154,6 +165,13 @@ final class RowCarryTests: XCTestCase {
         let document = try XCTUnwrap(scroll.documentView)
         let end = document.frame.height - clip.bounds.height
         XCTAssertGreaterThan(end, 0)
+        if consecutiveFrames {
+            let now = CACurrentMediaTime()
+            for frame in 1...50 where clip.bounds.minY < end {
+                EdgeScroll.shared.tick(at: now + Double(frame) / 30)
+            }
+            XCTAssertGreaterThan(clip.bounds.maxY, document.frame.height - 1)
+        }
         let deadline = Date().addingTimeInterval(5)
         while clip.bounds.minY < end - 1, Date() < deadline {
             try await Task.sleep(for: .milliseconds(50))
