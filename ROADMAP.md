@@ -84,7 +84,6 @@ in it is stale. Whoever works on Search keeps it that way, with `./ideas`
 - [ ] **Bitwarden asks for WebAssembly** *(email)*
 - [ ] **The − on a closed pin does nothing** Hovering a pin that is already put down still shows − *(email)*
 - [ ] **A pin opened and closed quickly keeps spinning** The loading sign loops until the page is let finish loading *(email)*
-- [ ] **Floating video for Google Drive** Drive's player sits in a youtube.googleapis.com frame *([#851](https://github.com/driceroland/Search/issues/851))*
 - [ ] **Client certificates for sign-in** Government sites in Spain and Europe; no picker today *([#847](https://github.com/driceroland/Search/issues/847))*
 - [ ] **Choose the translation language** *([#821](https://github.com/driceroland/Search/pull/821))*
 - [ ] **Closing a pin in the switcher shows nothing** W in the tab switcher puts a pin down but its card looks the same, so it seems nothing happened. *(email)*
@@ -109,7 +108,6 @@ in it is stale. Whoever works on Search keeps it that way, with `./ideas`
 - [ ] **Unsaved text on move to window** A tab moved into a window that shows another space signs in with that space, as Move to Space does; unlike Move to Space, it doesn't first ask about text typed and not sent.
 - [ ] **Little window: blocker and passwords** A page in the small window for outside links doesn't get the ad blocker's per-site settings or the accounts list under a sign-in box until it is moved into your tabs.
 - [ ] **Pin a tab group** A whole tab group kept like a pin: several Slacks, each with its client's sites, told apart and kept. *([#392](https://github.com/driceroland/Search/issues/392), email)*
-- [ ] **Tabs shared across windows** A space's tabs belong to the space, and any window can show them, with a stand-in where a tab is open in another window, as in Arc. Pins already are the same in every window. *([#417](https://github.com/driceroland/Search/issues/417))*
 - [ ] **A picture behind the new tab** An image behind the new tab page, perhaps from Unsplash. Off unless turned on, if it ever comes. *([#447](https://github.com/driceroland/Search/issues/447))*
 - [ ] **Main process grows over days** The app's own process grew to several times its fresh size over a week of use; find what accumulates (closed windows, caches).
 - [ ] **Small windows: alone and keyed** A link small window opens alone, takes its keys, closes with a swipe back, cascades, and shows in the switcher. *([#431](https://github.com/driceroland/Search/pull/431), [#519](https://github.com/driceroland/Search/pull/519), [#474](https://github.com/driceroland/Search/pull/474), [#493](https://github.com/driceroland/Search/pull/493), [#480](https://github.com/driceroland/Search/pull/480))*
@@ -118,7 +116,6 @@ in it is stale. Whoever works on Search keeps it that way, with `./ideas`
 - [ ] **Why a tab stays awake** A small view listing which tabs sleep and why the others stay awake. Off by default. *([#624](https://github.com/driceroland/Search/issues/624), [#628](https://github.com/driceroland/Search/pull/628))*
 - [ ] **A quick drawer to switch spaces** Click the space mark for a small panel of spaces to switch, drag to reorder and add; settings move to a right-click. *([#682](https://github.com/driceroland/Search/issues/682))*
 - [ ] **Raycast extension** Search tabs, spaces and bookmarks from Raycast. Search already speaks AppleScript (Search.sdef), so an extension can be built on it; idea 389 brings a tab to the front. *(email)*
-- [ ] **Open in another browser** Right-click a link, a tab or a bookmark › Open in Chrome, Firefox or another browser installed on the Mac, as Orion and Quiche do. *(email)*
 - [ ] **Hide the buttons under the column** Choose which of the buttons at the foot of the column show: extensions, bookmarks, profiles. *(email)*
 - [ ] **Sleep tabs by memory** When Search's pages pass a share of the Mac's memory, the least recently used tabs sleep first, like Chrome's Memory Saver. Off by default. *(X)*
 - [ ] **A tab's memory on hover** Hovering a tab shows how much memory its page uses, as in Chrome. Off by default. *(X)*
@@ -134,7 +131,6 @@ in it is stale. Whoever works on Search keeps it that way, with `./ideas`
 - [ ] **Suggestions match anywhere, with typos** The address field finds words inside titles and addresses, and commands from part of their name. *([#762](https://github.com/driceroland/Search/issues/762))*
 - [ ] **Groups inside groups** Sub-folders in the column, as in Arc, kept on import. *([#754](https://github.com/driceroland/Search/issues/754))*
 - [ ] **Other app icons** A few icons to pick from for the Dock. *(email)*
-- [ ] **⌘-clicked links group under their tab** Tabs opened with ⌘-click from one page gather in a group with it, as in Dia. Off by default. *(email)*
 - [ ] **crxMouse Gestures editor goes blank** *([#778](https://github.com/driceroland/Search/issues/778))*
 - [ ] **Picture in picture buttons slightly off** *([#785](https://github.com/driceroland/Search/issues/785))*
 - [ ] **New tab field fades out** *([#786](https://github.com/driceroland/Search/issues/786))*

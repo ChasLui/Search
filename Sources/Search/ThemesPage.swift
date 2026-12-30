@@ -77,12 +77,7 @@ struct ThemesPage: View {
             if prefs.homeTheme != .off {
                 HomeBackground(theme: prefs.homeTheme, tuning: prefs.homeTuning, image: prefs.homeThemeImage)
             }
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Palette.ground)
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
-                .overlay(Text("address_line.placeholder", bundle: Language.resources)
-                    .font(.system(size: 11)).foregroundStyle(Palette.muted))
-                .frame(width: 220, height: 30)
+            field(in: size, side: side)
             tabs(side: side, right: right)
         }
         .frame(maxWidth: size.width) // Narrower where the page is
@@ -95,6 +90,26 @@ struct ThemesPage: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
         .accessibilityHidden(true)
+    }
+
+    /// The blank tab's field in small, on the same glass as the real one and
+    /// placed, sized and cleared as the Field line has it, so a picture can be
+    /// fitted around it here.
+    private func field(in size: CGSize, side: Bool) -> some View {
+        let t = HomeBackground.behind(prefs) ? prefs.homeTuning : HomeTuning()
+        let s = t.fieldSize.scale
+        let shape = RoundedRectangle(cornerRadius: 9 * s, style: .continuous)
+        // The real field's Upper is 24% down the page, under the tab bar when there is one.
+        let bar: CGFloat = side ? 0 : 26
+        let upper = t.fieldPosition == .upper
+        return shape.fill(Palette.ground.opacity(1 - t.fieldClarity * 0.7))
+            .overlay(shape.strokeBorder(Palette.hairline, lineWidth: 1))
+            .overlay(Text(Language.shared.text("settings.home.field.placeholder", fallback: "Search or enter address"))
+                .font(.system(size: 11 * s)).foregroundStyle(Palette.muted))
+            .frame(width: 220 * s, height: 30 * s)
+            .padding(.top, upper ? bar + (size.height - bar) * 0.24 : 0)
+            .frame(maxHeight: .infinity, alignment: upper ? .top : .center)
+            .animation(Motion.quick, value: t)
     }
 
     @ViewBuilder
@@ -277,7 +292,42 @@ struct ThemesPage: View {
             ThemeSlider(title: Language.shared.text("themes.intensity", fallback: "Intensity"), value: prefs.homeTuning.intensity * 100, range: 0...100, unit: "%") {
                 prefs.homeTuning.intensity = $0 / 100
             }
+            fieldLine
         }
+    }
+
+    /// Where the blank tab's field stands, how big it is and how much of the
+    /// picture shows through it, on one line: Settings rows are capped (#2398).
+    /// Lined up under Intensity, its controls where that slider starts.
+    private var fieldLine: some View {
+        HStack(spacing: 10) {
+            Text(Language.shared.text("settings.home.field.title", fallback: "Field"))
+                .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                .frame(width: 64, alignment: .leading)
+            Picker(Language.shared.text("settings.home.field.position.title", fallback: "Field position"),
+                   selection: $prefs.homeTuning.fieldPosition) {
+                Text(Language.shared.text("settings.home.field.position.centre", fallback: "Centre")).tag(FieldPosition.centre)
+                Text(Language.shared.text("settings.home.field.position.upper", fallback: "Upper")).tag(FieldPosition.upper)
+            }
+            .help(Language.shared.text("settings.home.field.position.help", fallback: "Where the field stands on a blank tab"))
+            Picker(Language.shared.text("settings.home.field.size.title", fallback: "Field size"),
+                   selection: $prefs.homeTuning.fieldSize) {
+                Text("S").tag(FieldSize.small).accessibilityLabel(Language.shared.text("settings.home.field.size.small", fallback: "Small"))
+                Text("M").tag(FieldSize.medium).accessibilityLabel(Language.shared.text("settings.home.field.size.medium", fallback: "Medium"))
+                Text("L").tag(FieldSize.large).accessibilityLabel(Language.shared.text("settings.home.field.size.large", fallback: "Large"))
+            }
+            .help(Language.shared.text("settings.home.field.size.help", fallback: "The field's size"))
+            ThemeSlider(title: Language.shared.text("settings.home.field.transparency.title", fallback: "Field transparency"),
+                        value: prefs.homeTuning.fieldClarity * 100, range: 0...100,
+                        unit: "%", showsTitle: false) {
+                prefs.homeTuning.fieldClarity = $0 / 100
+            }
+            .help(Language.shared.text("settings.home.field.transparency.help",
+                                       fallback: "How much of the background shows through the field"))
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var behindSwitch: some View {
@@ -305,20 +355,25 @@ private struct ThemeSlider: View {
     let value: Double
     let range: ClosedRange<Double>
     let unit: String
+    /// Off where a line already names what it sets (the Field line).
+    var showsTitle = true
     let commit: (Double) -> Void
     @State private var held: Double?
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(title)
-                .font(.system(size: 12)).foregroundStyle(Palette.muted)
-                .frame(width: 64, alignment: .leading)
+            if showsTitle {
+                Text(title)
+                    .font(.system(size: 12)).foregroundStyle(Palette.muted)
+                    .frame(width: 64, alignment: .leading)
+            }
             Slider(value: Binding(get: { held ?? value }, set: { held = $0 }), in: range) { editing in
                 if !editing, let done = held {
                     commit(done)
                     held = nil
                 }
             }
+            .accessibilityLabel(title)
             Text("\(Int((held ?? value).rounded()))\(unit)")
                 .font(.system(size: 11).monospacedDigit()).foregroundStyle(Palette.muted)
                 .frame(width: 40, alignment: .trailing)

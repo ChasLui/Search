@@ -15,13 +15,12 @@ import SwiftUI
 /// The page the keys go to wears the live grey, the same one that glides
 /// from tab to tab, so it glides from one half to the other too.
 ///
-/// The pair reads as one thing: a faint ground of its own under both halves
-/// and an outline round them, with a fine line between the halves while
-/// neither is lit. Two lit halves — the live one and the one under the
-/// pointer — meet square where they touch, so the two greys join with no
-/// notch between their corners.
-struct SplitTabItem: View, Equatable {
-    let browser: Browser
+/// In the column the outline and fine dividing lines keep the pages grouped
+/// without giving the inactive ones a tile of their own. Each page wears the
+/// ordinary sidebar row's live or hover grey independently, in both layouts.
+/// Across the top the pair keeps its existing compact tile and joined halves.
+struct SplitTabItem: View {
+    @ObservedObject var browser: Browser
     @ObservedObject var prefs: Preferences
     /// Its pages, in order: two to four. Each half watches its own.
     let pages: [Tab]
@@ -109,12 +108,11 @@ struct SplitTabItem: View, Equatable {
                 HStack(spacing: 0) {
                     ForEach(pages.indices, id: \.self) { index in
                         if index > 0 {
-                            // A line between each two, gone while either is lit.
+                            // Keep the line even when either half is lit.
                             Rectangle()
-                                .fill(Palette.hairline)
+                                .fill(greys.hairline)
                                 .frame(width: 1)
                                 .padding(.vertical, 7)
-                                .opacity(lit(index - 1) || lit(index) ? 0 : 1)
                                 .allowsHitTesting(false)
                         }
                         half(at: index)
@@ -128,15 +126,14 @@ struct SplitTabItem: View, Equatable {
                     }
                 }
                 .overlay(alignment: .top) {
-                    // A line between each two, gone while either is lit.
+                    // Keep the line even when either half is lit.
                     ZStack(alignment: .top) {
                         ForEach(1..<max(1, pages.count), id: \.self) { index in
                             Rectangle()
-                                .fill(Palette.hairline)
+                                .fill(greys.hairline)
                                 .frame(height: 1)
                                 .padding(.horizontal, 10)
                                 .offset(y: CGFloat(index) * height - 0.5)
-                                .opacity(lit(index - 1) || lit(index) ? 0 : 1)
                         }
                     }
                     .allowsHitTesting(false)
@@ -146,7 +143,7 @@ struct SplitTabItem: View, Equatable {
                     ForEach(pages.indices, id: \.self) { index in
                         if index > 0 {
                             Rectangle()
-                                .fill(Palette.hairline)
+                                .fill(greys.hairline)
                                 .frame(width: 1)
                                 .padding(.vertical, inset + 6)
                         }
@@ -161,14 +158,16 @@ struct SplitTabItem: View, Equatable {
             }
         }
         .background {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(greys.tile)
-                .padding(.vertical, inset)
-                .allowsHitTesting(false)
+            if !stacked {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(greys.tile)
+                    .padding(.vertical, inset)
+                    .allowsHitTesting(false)
+            }
         }
         .overlay {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Palette.hairline, lineWidth: 1)
+                .strokeBorder(greys.hairline, lineWidth: 1)
                 .padding(.vertical, inset)
                 .allowsHitTesting(false)
         }
@@ -183,6 +182,15 @@ struct SplitTabItem: View, Equatable {
     private func lit(_ index: Int) -> Bool {
         let tab = pages[index]
         return focused == tab.id || hovered == tab.id || (index < 8 && (selectedMask & (1 << index)) != 0)
+    }
+
+    /// The split's layout, when its pages are stacked as well as side by
+    /// side: each line then shows where its page is (SplitMap). Pages side
+    /// by side read in the column's order, as they always did.
+    private var layout: TabSplit? {
+        guard stacked, !oneLine, let pair = pages.first.flatMap(browser.split(for:)),
+              !pair.isRow, pair.tabs == pages.map(\.id) else { return nil }
+        return pair
     }
 
     private func half(at index: Int) -> some View {
@@ -203,13 +211,14 @@ struct SplitTabItem: View, Equatable {
             stacked: stacked,
             first: index == 0,
             last: index == pages.count - 1,
-            joinedBefore: index > 0 && lit(index - 1),
-            joinedAfter: index < pages.count - 1 && lit(index + 1),
+            joinedBefore: !stacked && index > 0 && lit(index - 1),
+            joinedAfter: !stacked && index < pages.count - 1 && lit(index + 1),
             height: height,
             titleRoom: width.map { ($0 - (count - 1)) / count - SplitTabHalf.fixed },
             interactive: interactive,
             pill: pill,
-            hovered: $hovered
+            hovered: $hovered,
+            map: layout.map { ($0, index) }
         )
         .frame(maxWidth: .infinity, maxHeight: stacked ? height : .infinity)
         .opacity(staying(tab) ? 0.35 : 1)
@@ -234,6 +243,8 @@ private struct SplitTabHalf: View {
     static let fixed: CGFloat = 9 + 13 + 5 + 4
 
     @Environment(\.greys) private var greys
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.arcSidebar) private var arcEnv
     @Environment(\.tabShortcutNumbers) private var shortcutNumbers
     let browser: Browser
     @ObservedObject var prefs: Preferences
@@ -265,13 +276,16 @@ private struct SplitTabHalf: View {
     let interactive: Bool
     let pill: Namespace.ID
     @Binding var hovered: Tab.ID?
+    /// The split's layout and this page's place in it, to draw where it is.
+    var map: (split: TabSplit, index: Int)? = nil
     @State private var selectedOnPress = false
     /// The page process's memory, in the title's place once the pointer has
     /// rested here (Settings › Tabs › Memory).
     @State private var memory: String?
 
     private var hovering: Bool { hovered == tab.id }
-    private var title: String { tab.displayLabel }
+    private var arc: Bool { arcEnv || prefs.usesArcSidebar }
+    private var title: String { tab.label.isEmpty ? "New Tab" : tab.label }
     private var playing: Bool { !nav.loading && (tab.noisy || tab.muted) }
     /// Never in a copy that takes no clicks (the map of every space's rows):
     /// a second field there takes the keys and ends the edit (see SideRow).
@@ -294,7 +308,13 @@ private struct SplitTabHalf: View {
             .padding(.trailing, stacked ? 7 : 4)
             .frame(height: stacked ? height : Self.pillHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background { ground.animation(Motion.quick, value: stacked && focused).animation(Motion.quick, value: joined) }
+            .background {
+                // The stacked divider occupies the one point between the
+                // fills. Leave that tiny seam on the column's own ground,
+                // just like the explicit divider in the side-by-side row.
+                ground.padding(.vertical, stacked && !prefs.splitsInOneLine ? 0.5 : 0)
+                    .animation(stacked ? Motion.quick : Motion.glide, value: focused).animation(Motion.quick, value: joined)
+            }
             .frame(height: height)
             .contentShape(Rectangle())
     }
@@ -304,7 +324,7 @@ private struct SplitTabHalf: View {
             .modifier(OneClick(double: false) {
                 guard interactive, !stacked || !selectedOnPress, TabClick.flags.intersection([.command, .shift, .option]).isEmpty else { return }
                 browser.clearTabSelection()
-                if focused { browser.beginTabEdit(tab) }
+                if focused { browser.clickedTabOnScreen(tab, clicks: TabClick.clicks) }
                 else { browser.focusPane(tab) }
             })
             .modifier(ModifiedTabClick(browser: browser, tab: tab, enabled: interactive && !editing))
@@ -339,36 +359,36 @@ private struct SplitTabHalf: View {
         handled
             .accessibilityElement(children: editing ? .contain : .ignore)
             .accessibilityLabel(title)
-            .accessibilityValue(Text(LocalizedStringKey(focused ? "Focused page" : ""), bundle: Language.resources))
-            .accessibilityHint(Text(LocalizedStringKey(interactive ? "Click to focus this page; right-click for tab actions" : ""), bundle: Language.resources))
-            .accessibilityAction(named: Text("Focus page", bundle: Language.resources)) { browser.focusPane(tab) }
-            .accessibilityAction(named: Text("ui.close_tab", bundle: Language.resources)) { if interactive { browser.close(tab) } }
+            .accessibilityValue([focused ? "Focused page" : nil, editing ? nil : tab.pullRequestStatus?.label]
+                .compactMap { $0 }.joined(separator: ", "))
+            .accessibilityHint(interactive ? "Click to focus this page; right-click for tab actions" : "")
+            .accessibilityAction(named: "Focus page") { browser.focusPane(tab) }
+            .accessibilityAction(named: "Close tab") { if interactive { browser.close(tab) } }
             .help(title)
             .tabMemoryTitle(tab, enabled: prefs.showsTabMemory && interactive && !editing && !narrow,
                             hovering: hovering, memory: $memory)
     }
 
-    /// The grey's shape: round, but square on the side it shares with the
-    /// other half while that one is lit too.
+    /// The grey's shape: each sidebar page keeps its own round corners.
+    /// Across the top, square where it shares an edge with a lit neighbour.
     private var shape: UnevenRoundedRectangle {
         let round: CGFloat = 9
         // Square where it meets a lit neighbour; round at the ends and
         // beside one that isn't.
         let before: CGFloat = !first && joinedBefore ? 0 : round
         let after: CGFloat = !last && joinedAfter ? 0 : round
-        // One under the other in the column, unless its pages share a line
-        // there (Preferences.splitsInOneLine); side by side across the top.
-        let radii: RectangleCornerRadii = stacked && !prefs.splitsInOneLine
-            ? .init(topLeading: before, bottomLeading: after, bottomTrailing: after, topTrailing: before)
-            : .init(topLeading: before, bottomLeading: before, bottomTrailing: after, topTrailing: after)
-        return UnevenRoundedRectangle(cornerRadii: radii, style: .continuous)
+        // The sidebar never joins halves; across the top they meet along
+        // their vertical edge when both are lit.
+        return UnevenRoundedRectangle(cornerRadii: .init(topLeading: before, bottomLeading: before,
+                                                         bottomTrailing: after, topTrailing: after),
+                                      style: .continuous)
     }
 
     @ViewBuilder
     private var ground: some View {
         if focused {
             ZStack(alignment: .leading) {
-                Rectangle().fill(greys.washOnTile)
+                Rectangle().fill(stacked ? greys.sidebarRowLive(arc: arc, dark: scheme == .dark) : greys.washOnTile)
                 if prefs.showsReading, !narrow {
                     GeometryReader { geo in
                         ReadingFill(meter: tab.meter, width: geo.size.width)
@@ -377,10 +397,10 @@ private struct SplitTabHalf: View {
             }
             .clipShape(shape)
             .matchedGeometryEffect(id: "live", in: pill)
-        } else if selected {
-            shape.fill(greys.washOnTile)
+        } else if browser.selectedTabIDs.contains(tab.id) {
+            shape.fill(stacked ? greys.wash : greys.washOnTile)
         } else if hovering {
-            shape.fill(greys.hoverOnTile)
+            shape.fill(stacked ? greys.sidebarRowHover(arc: arc, dark: scheme == .dark) : greys.hoverOnTile)
         }
     }
 
@@ -398,6 +418,9 @@ private struct SplitTabHalf: View {
             if !editing {
                 if interactive, let number = shortcutNumbers[tab.id] {
                     TabShortcutNumber(number: number)
+                }
+                if let map {
+                    SplitMap(split: map.split, lit: map.index, live: focused)
                 }
                 status
                 // In the column each line has its own cross at its own end,
@@ -429,7 +452,7 @@ private struct SplitTabHalf: View {
                 if tab.shy {
                     Image(systemName: "eye.slash")
                         .font(.system(size: 9))
-                        .foregroundStyle(Palette.muted)
+                        .foregroundStyle(greys.muted)
                 }
                 if !narrow {
                     if !tab.blockedPopups.isEmpty { PopupSign(browser: browser, tab: tab) }
@@ -438,15 +461,17 @@ private struct SplitTabHalf: View {
                 // The page is asking something, over its half of the stage.
                 if hasQuestion {
                     Circle()
-                        .fill(Palette.muted)
+                        .fill(greys.muted)
                         .frame(width: 5, height: 5)
                         .accessibilityLabel(Text("ui.asking_a_question", bundle: Language.resources))
                 }
                 if !narrow {
+                    if tab.agent { AgentTabName(tab: tab, colour: Palette.ink) }
                     TitleAtRest(label: title, rest: rest, shown: atRest, hovering: hovering,
                                 size: stacked ? prefs.sideTitle : 12,
-                                colour: focused ? Palette.ink : hovering ? Palette.ink.opacity(0.7) : Palette.muted,
-                                roomy: stacked, dim: dim, record: stacked ? nil : tab.id, memory: memory)
+                                colour: focused || prefs.highContrastText ? Palette.ink : hovering ? Palette.ink.opacity(0.7) : greys.muted,
+                                roomy: stacked, dim: dim, record: stacked ? nil : tab.id, memory: memory,
+                                pullRequestStatus: tab.pullRequestStatus, badgeSpacing: stacked ? 8 : 5)
                 }
             }
         }
@@ -473,7 +498,7 @@ private struct SplitTabHalf: View {
         let shows = hovering && RowCross.shows(pinned: pinned, asleep: tab.asleep, deletes: prefs.pinCrossDeletes)
         return Image(systemName: RowCross.symbol(pinned: pinned, deletes: prefs.pinCrossDeletes))
             .font(.system(size: 8, weight: .semibold))
-            .foregroundStyle(Palette.muted)
+            .foregroundStyle(greys.muted)
             .frame(width: 15, height: 15)
             .background(shows ? Palette.ink.opacity(0.07) : .clear, in: Circle())
             .opacity(shows ? 1 : 0)
@@ -481,5 +506,31 @@ private struct SplitTabHalf: View {
                 CloseClick(armed: shows, tab: tab.id) { deletes ? browser.deletePin(tab) : browser.close(tab) }
                     .frame(width: 26, height: stacked ? height : Self.pillHeight)
             }
+    }
+}
+
+/// A split's layout in small, its pages as cells, the one at `lit` filled:
+/// on each line of a split whose pages are stacked, where that page is, as
+/// the stage has it.
+struct SplitMap: View {
+    let split: TabSplit
+    let lit: Int
+    var live = false
+
+    static let size = CGSize(width: 15, height: 11)
+
+    var body: some View {
+        let laid = split.geometry(in: Self.size, gutter: 1.5)
+        ZStack(alignment: .topLeading) {
+            ForEach(laid.pages.indices, id: \.self) { index in
+                let frame = laid.pages[index]
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(index == lit ? Palette.ink.opacity(live ? 0.7 : 0.45) : Palette.ink.opacity(0.12))
+                    .frame(width: max(0, frame.width), height: max(0, frame.height))
+                    .offset(x: frame.minX, y: frame.minY)
+            }
+        }
+        .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
+        .accessibilityHidden(true)
     }
 }

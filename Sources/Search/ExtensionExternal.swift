@@ -25,24 +25,45 @@ import Foundation
 // own build of Claude in Chrome first and takes any answer but a refusal for
 // done: given nothing, it never asked the real one and spun for good.
 
+//
+// Recall's website picks the name it calls its extension by from the browser's
+// user agent, so in Search it calls the one inside its Safari app, heard
+// nothing, and said the extension isn't installed (idea 1159). `SafariName`.
+
 enum ExtensionExternal {
+    struct SafariName: Equatable {
+        let origin: String
+        let safari: String
+        let store: String
+    }
+
+    nonisolated static let safariNames = [
+        SafariName(origin: "https://app.recall.it", safari: "com.wiki.recall.SafariExtension.Extension (25UGTC8NG3)",
+                   store: "ldbooahljamnocpaahaidnmlgfklbben"),
+    ]
+
+    nonisolated static func safariNames(for ids: Set<String>) -> [SafariName] {
+        safariNames.filter { ids.contains($0.store) }
+    }
+
     private enum ScriptCache {
         case stale
         case ready(String?)
     }
 
-    @MainActor private static var cachedScript: ScriptCache = .stale
+    @MainActor private static var cachedScripts: [UUID: ScriptCache] = [:]
 
-    @MainActor static func contextsChanged() {
-        cachedScript = .stale
+    @available(macOS 15.4, *)
+    @MainActor static func contextsChanged(for owner: Extensions) {
+        cachedScripts[owner.profile] = .stale
     }
 
     /// The `externally_connectable` patterns of every extension loaded now,
     /// those Chrome would take and no others, by the extension's id.
-    @MainActor static var listings: [String: [String]] {
-        guard #available(macOS 15.4, *) else { return [:] }
+    @available(macOS 15.4, *)
+    @MainActor static func listings(for owner: Extensions) -> [String: [String]] {
         var found: [String: [String]] = [:]
-        for (id, context) in Extensions.shared.contexts {
+        for (id, context) in owner.contexts {
             let patterns = patterns(in: context.webExtension.manifest)
             if !patterns.isEmpty { found[id] = Array(Set(patterns)).sorted() }
         }
@@ -156,11 +177,25 @@ enum ExtensionExternal {
 
     /// For the page about to load, in its own world before any of its
     /// scripts; nil with nothing listed anywhere.
-    @MainActor static var script: String? {
-        if case let .ready(script) = cachedScript { return script }
-        let found = listings
+    @available(macOS 15.4, *)
+    @MainActor static func script(for owner: Extensions) -> String? {
+        if case let .ready(script) = cachedScripts[owner.profile] { return script }
+        let found = listings(for: owner)
         guard !found.isEmpty else {
-            cachedScript = .ready(nil)
+            cachedScripts[owner.profile] = .ready(nil)
+            return nil
+        }
+        let storeIDs = Set(owner.installed.filter { $0.fromStore && $0.enabled && owner.contexts[$0.id] != nil }.map(\.id))
+        let generated = script(listings: found, names: safariNames(for: storeIDs))
+        cachedScripts[owner.profile] = .ready(generated)
+        return generated
+    }
+
+    nonisolated static func script(listings found: [String: [String]], names: [SafariName]) -> String? {
+        guard !found.isEmpty else { return nil }
+        let called = names.map { ["origin": $0.origin, "safari": $0.safari, "store": $0.store] }
+        guard let namesData = try? JSONSerialization.data(withJSONObject: called, options: .sortedKeys),
+              let namesJSON = String(data: namesData, encoding: .utf8) else {
             return nil
         }
         var exact: [String: [[Any]]] = [:]
@@ -199,11 +234,10 @@ enum ExtensionExternal {
               let data = try? JSONSerialization.data(withJSONObject: ["e": exact, "w": wild], options: .sortedKeys),
               let indexJSON = String(data: data, encoding: .utf8)
         else {
-            cachedScript = .ready(nil)
             return nil
         }
         let script = """
-        (function (idx) {
+        (function (idx, names) {
           var made = window.browser, runtime = made && made.runtime;
           if (typeof window.chrome !== 'undefined' || !runtime || typeof runtime.sendMessage !== 'function') return;
           var proto = location.protocol;
@@ -253,6 +287,18 @@ enum ExtensionExternal {
             }
           }
           if (!reached.length) return;
+          // A site asking for its Safari extension by name (SafariName): the
+          // store's, if it lists this page. Such a site calls `browser`.
+          names.forEach(function (name) {
+            if (location.origin !== name.origin || reached.indexOf(name.store) < 0) return;
+            var send = runtime.sendMessage;
+            var renamed = function () {
+              var args = Array.prototype.slice.call(arguments);
+              if (args[0] === name.safari) args[0] = name.store;
+              return send.apply(runtime, args);
+            };
+            try { Object.defineProperty(runtime, 'sendMessage', { value: renamed, configurable: true, writable: true, enumerable: true }); } catch (e) {}
+          });
           var chromeRuntime = {
             sendMessage: function (id, message, options, callback) {
               if (typeof options === 'function') { callback = options; options = undefined; }
@@ -274,9 +320,8 @@ enum ExtensionExternal {
               value: { runtime: chromeRuntime }, configurable: true, writable: true, enumerable: false
             });
           } catch (e) {}
-        })(\(indexJSON));
+        })(\(indexJSON), \(namesJSON));
         """
-        cachedScript = .ready(script)
         return script
     }
 }

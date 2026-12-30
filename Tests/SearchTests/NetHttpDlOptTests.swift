@@ -3,6 +3,7 @@ import Combine
 import CryptoKit
 import Darwin
 import Foundation
+import WebKit
 import XCTest
 @testable import Search
 
@@ -378,7 +379,7 @@ final class NetHttpDlOptTests: XCTestCase {
         XCTAssertEqual(Browser.decodeDataURL(dataURL, limit: 1_000_000), png)
         XCTAssertNil(Browser.decodeDataURL(dataURL, limit: 4))
 
-        let config = Browser.fetcher.configuration
+        let config = Browser.fetcher(like: .nonPersistent()).configuration
         XCTAssertNil(config.httpCookieStorage)
         XCTAssertNil(config.urlCache)
         XCTAssertEqual(config.httpCookieAcceptPolicy, .never)

@@ -146,9 +146,15 @@ final class CustomFilters: ObservableObject {
     }
 
     func add(_ url: URL) {
-        guard let value = Self.subscriptionURL(url.absoluteString)?.absoluteString,
-              !lists.contains(value) else { return }
-        lists.append(value)
+        add([url])
+    }
+
+    func add(_ urls: [URL]) {
+        var seen = Set(lists)
+        let new = urls.compactMap { Self.subscriptionURL($0.absoluteString)?.absoluteString }
+            .filter { seen.insert($0).inserted }
+        guard !new.isEmpty else { return }
+        lists.append(contentsOf: new)
         settings.set(lists, forKey: "shield.lists")
         compile()
         update(force: false)
@@ -311,7 +317,7 @@ final class CustomFilters: ObservableObject {
         }
 
         // Bump when conversion changes so an old WebKit list is rebuilt.
-        var format = 2
+        var format = 4
         let textHash: String
         let subscriptions: [Subscription]
     }
@@ -321,6 +327,7 @@ final class CustomFilters: ObservableObject {
         let identifiers: [String]
         let count: Int
         let skipped: Int
+        let responses: FilterResponses
     }
 
     private func inputs() -> (files: [URL], fingerprint: Fingerprint) {
@@ -366,9 +373,9 @@ final class CustomFilters: ObservableObject {
         if enabled { update(force: false) }
     }
 
-    private func install(_ lists: [WKContentRuleList], count: Int, skipped: Int, removeStale: Bool = false) async {
+    private func install(_ lists: [WKContentRuleList], count: Int, skipped: Int, responses: FilterResponses, removeStale: Bool = false) async {
         installed = Dictionary(uniqueKeysWithValues: lists.map { ($0.identifier, $0) })
-        shield.setCustomList(lists)
+        shield.setCustomList(lists, responses: responses)
         if removeStale, let store {
             let identifiers = Set(installed.keys)
             for old in await store.availableIdentifiers() ?? []
@@ -389,6 +396,7 @@ final class CustomFilters: ObservableObject {
 
         let count: Int
         let skipped: Int
+        let responses: FilterResponses
         let chunks: [Chunk]
 
         init(text: String, files: [URL]) throws {
@@ -396,6 +404,7 @@ final class CustomFilters: ObservableObject {
             let result = FilterRules.convertToJSONChunks(texts)
             count = result.count
             skipped = result.skipped
+            responses = result.responses
             chunks = result.chunks.enumerated().map { index, data in
                 let identifier = CustomFilters.identifierPrefix + CustomFilters.hash(data) + "-\(index + 1)"
                 return Chunk(json: String(decoding: data, as: UTF8.self), identifier: identifier)
@@ -422,7 +431,7 @@ final class CustomFilters: ObservableObject {
                     let restored = manifest.fingerprint == fingerprint ? await restore(manifest) : nil
                     guard current == revision else { continue }
                     if let restored {
-                        await install(restored, count: manifest.count, skipped: manifest.skipped)
+                        await install(restored, count: manifest.count, skipped: manifest.skipped, responses: manifest.responses)
                     }
                     finishStartupLookup()
                     guard current == revision else { continue }
@@ -460,11 +469,11 @@ final class CustomFilters: ObservableObject {
                         guard current == revision else { continue prepare }
                     }
                     let manifest = Manifest(fingerprint: fingerprint, identifiers: lists.map(\.identifier),
-                                            count: prepared.count, skipped: prepared.skipped)
+                                            count: prepared.count, skipped: prepared.skipped, responses: prepared.responses)
                     if let data = try? PropertyListEncoder().encode(manifest) {
                         settings.set(data, forKey: Self.manifestKey)
                     }
-                    await install(lists, count: prepared.count, skipped: prepared.skipped, removeStale: true)
+                    await install(lists, count: prepared.count, skipped: prepared.skipped, responses: prepared.responses, removeStale: true)
                 } catch {
                     guard current == revision else { continue }
                     trouble = error.localizedDescription

@@ -138,7 +138,15 @@ struct ScreenQuestion: View {
 struct PasswordOffer: View {
     @ObservedObject var browser: Browser
     @ObservedObject private var language = Language.shared
+    @ObservedObject private var apple: ApplePasswords
     let offer: Browser.Offer
+    @State private var username = ""
+
+    init(browser: Browser, offer: Browser.Offer) {
+        self.browser = browser
+        self.apple = browser.applePasswords
+        self.offer = offer
+    }
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -163,28 +171,79 @@ struct PasswordOffer: View {
 
     private var question: some View {
         let login = offer.login
-        return Text(offer.changed
+        let place: String
+        if case let .apple(origin, _) = offer.destination {
+            if offer.needsUsername {
+                place = Language.shared.format("password.username", fallback: "Enter the username for %1$@", origin)
+            } else if !offer.accounts.isEmpty {
+                place = Language.shared.format("password.changed_account", fallback: "Which account changed its password on %1$@?", origin)
+            } else if offer.changed {
+                place = Language.shared.format("password.apple_update", fallback: "Update the password for %1$@ on %2$@ in Apple Passwords?", login.user, origin)
+            } else {
+                place = apple.state == .paired
+                    ? Language.shared.format("password.apple_save", fallback: "Save the password for %1$@ on %2$@ to Apple Passwords?", login.user, origin)
+                    : Language.shared.format("password.apple_connect", fallback: "Connect Apple Passwords to save for %1$@.", origin)
+            }
+        } else {
+            place = offer.changed
              ? language.format("password.update", fallback: "Update the password for %@ on %@?", login.user, login.host)
              : (login.user.isEmpty
                 ? language.format("password.save_site", fallback: "Save this password for %@?", login.host)
-                : language.format("password.save_user", fallback: "Save the password for %@ on %@?", login.user, login.host)))
+                : language.format("password.save_user", fallback: "Save the password for %@ on %@?", login.user, login.host))
+        }
+        return Text(place)
             .font(.system(size: 12.5))
             .foregroundStyle(Palette.ink)
             .fixedSize(horizontal: false, vertical: true)
     }
 
+    private var missingUsername: Bool { offer.needsUsername && username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     private var actions: some View { HStack(spacing: 12) { buttons } }
 
     @ViewBuilder
-    private var buttons: some View {
-        Button { browser.keepOffer() } label: {
-            Text(LocalizedStringKey(offer.changed ? "Update" : "Save"), bundle: Language.resources)
+    private var saveButton: some View {
+        if case .apple = offer.destination {
+            if offer.needsUsername {
+                Button(Language.shared.text("Continue", fallback: "Continue")) { browser.identifyAppleAccount(username, for: offer) }
+                    .disabled(missingUsername)
+            } else if apple.state == .paired {
+                Button(offer.changed ? Language.shared.text("Update in Apple Passwords", fallback: "Update in Apple Passwords") : Language.shared.text("Save to Apple Passwords", fallback: "Save to Apple Passwords")) { browser.keepOffer(offer) }
+            } else {
+                Button(Language.shared.text("Open Passwords Settings…", fallback: "Open Passwords Settings…")) {
+                    browser.show(InternalPage(.settings, SettingsPanel.Page.passwords.rawValue))
+                }
+            }
+        } else {
+            Button(offer.changed ? Language.shared.text("Update", fallback: "Update") : Language.shared.text("Save", fallback: "Save")) { browser.keepOffer(offer) }
         }
-            .foregroundStyle(Palette.ground)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(Palette.ink, in: Capsule())
-        Button { browser.dropOffer() } label: { Text("ui.not_now", bundle: Language.resources) }
+    }
+
+    @ViewBuilder
+    private var buttons: some View {
+        if offer.needsUsername {
+            TextField(Language.shared.text("Username or email", fallback: "Username or email"), text: $username)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 180)
+                .onSubmit { browser.identifyAppleAccount(username, for: offer) }
+                .onChange(of: offer) { _, _ in username = "" }
+        }
+        if apple.state == .paired && !offer.accounts.isEmpty {
+            Menu(Language.shared.text("Choose account", fallback: "Choose account")) {
+                ForEach(offer.accounts, id: \.self) { user in
+                    Button(user) { browser.selectAppleAccount(user, for: offer) }
+                }
+            }
+            .fixedSize()
+        } else {
+            saveButton
+                .foregroundStyle(Palette.ground)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(Palette.ink, in: Capsule())
+                .opacity(missingUsername ? 0.5 : 1)
+        }
+        Button(Language.shared.text("Not now", fallback: "Not now")) { browser.dropOffer() }
             .foregroundStyle(Palette.muted)
         if !offer.changed {
             Button { browser.neverOffer() } label: { Text("ui.never_here", bundle: Language.resources) }

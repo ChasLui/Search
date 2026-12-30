@@ -34,6 +34,17 @@ struct SearchApp: App {
     /// What the menus act on: the window in front's browser.
     private var browser: Browser { front.browser ?? SceneSlot.shared.browser }
 
+    private var markdownTab: Tab? {
+        guard !browser.peekInFront, let tab = browser.active, tab.markdown != nil else { return nil }
+        return tab
+    }
+
+    private func sidebarShortcut(_ id: String) -> String? {
+        guard markdownTab != nil, let combo = shortcuts.key(for: id),
+              combo == KeyCombo("s") || combo == KeyCombo("s", shift: true) else { return id }
+        return nil
+    }
+
     /// A page open on another device, as History's menu lists it.
     @ViewBuilder
     private func elsewhere(_ page: DeviceTabs.Page) -> some View {
@@ -59,8 +70,7 @@ struct SearchApp: App {
         // Settings › General › Start with a fresh window: the files are cut
         // down before any window reads its row from them.
         if Store.settings.bool(forKey: Preferences.freshKey) {
-            Session.startFresh(spaces: Spaces.read().map(\.id))
-            Browsers.startFresh()
+            Browsers.startFresh(spaces: Spaces.read())
         }
     }
 
@@ -106,6 +116,7 @@ struct SearchApp: App {
                         }
                         Divider()
                         Button(language.text("ui.new_profile", fallback: "New Profile…")) { ProfileMenu.askNew() }
+                        Button(Language.shared.text("Manage Profiles…", fallback: "Manage Profiles…")) { ProfileMenu.manage(in: browser) }
                     }
                 }
                 Button(language.text("ui.new_tab", fallback: "New Tab")) { browser.launch() }
@@ -114,7 +125,6 @@ struct SearchApp: App {
                     .shortcut("file.newPrivateTab")
                 Button(browser.reopenDisplayTitle) { browser.reopen() }
                     .shortcut("file.reopen")
-                    .disabled(browser.ghosts.isEmpty && Browsers.lastClosedAt == nil)
                 Divider()
                 Button(language.text("ui.open_address", fallback: "Open Address…")) { browser.edit() }
                     .shortcut("file.openAddress")
@@ -136,6 +146,10 @@ struct SearchApp: App {
                 // imports (BookmarksExport.swift).
                 Button(language.text("menu.file.export_bookmarks", fallback: "Export Bookmarks…")) { browser.exportBookmarks() }
                     .shortcut("file.exportBookmarks")
+                // The profile's history, as Safari's history file, which
+                // Bring Things Over reads back (HistoryExport.swift).
+                Button(Language.shared.text("Export History…", fallback: "Export History…")) { browser.exportHistory() }
+                    .shortcut("file.exportHistory")
                 Divider()
                 Button(language.text("ui.close_tab", fallback: "Close Tab")) { browser.closeFront() }
                     .shortcut("file.closeTab")
@@ -145,6 +159,13 @@ struct SearchApp: App {
                 StopAgentMenuItem()
             }
             CommandGroup(replacing: .printItem) {
+                if let tab = markdownTab {
+                    Button(Language.shared.text("Save", fallback: "Save")) { tab.saveMarkdown() }
+                        .keyboardShortcut("s")
+                    Button(Language.shared.text("Save As…", fallback: "Save As…")) { tab.saveMarkdown(as: true) }
+                        .keyboardShortcut("s", modifiers: [.command, .shift])
+                    Divider()
+                }
                 Button(language.text("ui.share", fallback: "Share…")) { browser.share() }
                     .shortcut("file.share")
                     .disabled(!(browser.active?.isWeb ?? false))
@@ -170,7 +191,7 @@ struct SearchApp: App {
                 Button(language.text("ui.find_on_page_76643d", fallback: "Find on Page…")) { browser.openFind() }
                     .shortcut("edit.find")
                     // On the Settings tab, ⌘F finds a setting.
-                    .disabled(!(browser.active?.isWeb ?? false) && browser.active?.page?.kind != .settings)
+                    .disabled(!(browser.tabInFront?.isWeb ?? false) && browser.tabInFront?.page?.kind != .settings)
                 Button(language.text("ui.find_next", fallback: "Find Next")) { browser.look(forward: true) }
                     .shortcut("edit.findNext")
                     .disabled(!browser.finding)
@@ -205,15 +226,28 @@ struct SearchApp: App {
                 }
             }
             CommandGroup(replacing: .toolbar) {
+                if let document = markdownTab?.markdown {
+                    MarkdownEditMenu(document: document)
+                }
                 Toggle(isOn: Binding(
                     get: { browser.prefs.sidebar },
                     set: { _ in browser.toggleSidebar() }
                 )) { Text("ui.show_tabs_in_sidebar", bundle: Language.resources) }
-                .shortcut("view.sidebar")
+                .shortcut(sidebarShortcut("view.sidebar"))
                 // Folded away, not moved (see Fold.swift) — the column, or the
                 // strip across the top.
                 Button(language.text(browser.foldTitle, fallback: browser.foldTitle)) { browser.toggleFold() }
-                    .shortcut("view.fold")
+                    .shortcut(sidebarShortcut("view.fold"))
+                Toggle(Language.shared.text("Show Toolbar", fallback: "Show Toolbar"), isOn: Binding(
+                    get: { browser.prefs.toolbar },
+                    set: { _ in browser.prefs.toggleToolbar() }
+                ))
+                .shortcut("view.toolbar")
+                .disabled(!browser.prefs.sidebar)
+                Button(Language.shared.text("Extensions", fallback: "Extensions")) { browser.toggleExtensionsMenu() }
+                    .shortcut(Command.extensions)
+                Button(Language.shared.text("Toggle Dark Mode", fallback: "Toggle Dark Mode")) { browser.prefs.toggleLook() }
+                    .shortcut("view.look")
                 Picker(selection: Binding(
                     get: { browser.prefs.glyph },
                     set: { browser.prefs.glyph = $0 }
@@ -238,6 +272,9 @@ struct SearchApp: App {
                     .shortcut("view.reload")
                 Button(language.text("ui.reload_page_from_origin", fallback: "Reload Page From Origin")) { browser.reload(fromOrigin: true) }
                     .shortcut("view.reloadOrigin")
+                Button(SiteDataReload.title) { browser.clearSiteAndReload() }
+                    .shortcut(SiteDataReload.command)
+                    .disabled(!browser.canClearSiteAndReload)
                 Button(language.text("ui.reading_mode", fallback: "Reading Mode")) { browser.toggleReader() }
                     .shortcut("view.reader")
                 if PageTranslator.enabled {
@@ -270,11 +307,23 @@ struct SearchApp: App {
                             .shortcut("view.sitePanel")
                         Divider()
                         ForEach(PanelSites.offered, id: \.name) { site in
-                            Button(site.name) { browser.showSiteInPanel(site.url) }
+                            Button(site.name) { browser.showSiteInPanel(site.url, resuming: true) }
+                        }
+                        // Your own, kept with the page you're on (#2681).
+                        if !browser.prefs.panelOwnSites.isEmpty {
+                            Divider()
+                            ForEach(browser.prefs.panelOwnSites, id: \.url) { site in
+                                Button(site.name) { browser.showSiteInPanel(site.url, resuming: true) }
+                            }
                         }
                         Divider()
                         Button(language.text("ui.this_page", fallback: "This Page")) { if let tab = browser.active { browser.openInSidePanel(tab) } }
                             .disabled(!(browser.active?.isWeb ?? false) || (browser.active?.shy ?? true))
+                        Button(Language.shared.text("Keep This Page in Side Panel", fallback: "Keep This Page in Side Panel")) { browser.keepInPanel() }
+                            .disabled(!browser.canKeepInPanel)
+                        if let mine = browser.panelOwnSite {
+                            Button(language.format("menu.panel.remove", fallback: "Remove %@ from Side Panel", mine.name)) { browser.removeFromPanel(mine) }
+                        }
                     }
                 }
                 // Dark pages, only once they are on (Settings › Appearance).
@@ -327,6 +376,29 @@ struct SearchApp: App {
                 Button(browser.prefs.actualSizeTitle) { browser.resetZoom() }
                     .shortcut("view.actualSize")
                 Divider()
+                // The same choice as Settings › About › Developer › Inspect
+                // with, for switching on the go. Picking one swaps the
+                // inspector on the page too.
+                if let package = DevToolsPackages.shared.inspectingPrimary {
+                    Picker(Language.shared.text("Inspect with", fallback: "Inspect with"), selection: Binding(
+                        get: { DevToolsPackages.shared.prefersWebInspector ? "web" : package.offer.id },
+                        set: { chosen in
+                            let web = chosen == "web"
+                            // Swapped only where one is up: choosing doesn't
+                            // open an inspector on a page that had none.
+                            let page = browser.active.flatMap { $0.isWeb ? $0.built : nil }
+                            let wasOpen = page.map { Browser.webInspectorOpen(on: $0) || DevToolsPackages.shared.packageOpen(on: $0) } ?? false
+                            DevToolsPackages.shared.prefersWebInspector = web
+                            if let page, wasOpen {
+                                if web { browser.showWebInspector(on: page) }
+                                else { DevToolsPackages.shared.open("devtools", in: browser) }
+                            }
+                        }
+                    )) {
+                        Text(Language.shared.text("Web Inspector", fallback: "Web Inspector")).tag("web")
+                        Text(package.offer.name).tag(package.offer.id)
+                    }
+                }
                 // The Web Inspector, on the keys Chrome and Arc use (see Inspector.swift).
                 // A developer tools package that inspects, when it is the one
                 // View › Developer uses, takes these three keys; Web
@@ -392,6 +464,7 @@ struct SearchApp: App {
                     // the one with the keys (up to four).
                     if browser.activeSplit != nil {
                         Button(language.text("ui.add_page_to_split_view", fallback: "Add Page to Split View")) { browser.addPaneToSplit() }
+                            .shortcut("tabs.addPane")
                             .disabled(!browser.canAddPane)
                     }
                     Button(language.text("ui.focus_left_page", fallback: "Focus Left Page")) { browser.focusPane(onLeft: true) }
@@ -442,6 +515,9 @@ struct SearchApp: App {
                         if !(rows && tab.listed) {
                             Button(language.text("ui.change_letter", fallback: "Change Letter")) { browser.editLetter(tab) }
                         }
+                        Button(Language.shared.text("Back to Pinned Page", fallback: "Back to Pinned Page")) { browser.goHome(tab) }
+                            .shortcut("tabs.pinHome")
+                            .disabled(!tab.awayFromPin)
                         Button(language.text("ui.unpin_tab", fallback: "Unpin Tab")) { browser.unpin(tab) }
                             .shortcut(rows && tab.listed ? "tabs.pinRow" : "tabs.pin")
                     }
@@ -462,7 +538,7 @@ struct SearchApp: App {
                 }
                 Button(language.text("ui.copy_address", fallback: "Copy Address")) { browser.copyAddress() }
                     .shortcut("tabs.copyAddress")
-                    .disabled(!(browser.active?.isWeb ?? false))
+                    .disabled(!browser.copyAddressUsesSelection && !(browser.active?.isWeb ?? false))
                 Button(language.text("ui.copy_as_markdown_link", fallback: "Copy as Markdown Link")) { browser.copyMarkdownLink() }
                     .shortcut("tabs.copyMarkdown")
                     .disabled(!(browser.active?.isWeb ?? false))
@@ -500,6 +576,8 @@ struct SearchApp: App {
                                         : language.text("bookmark.add", fallback: "Add This Page")) { browser.bookmarkCurrent() }
                     .shortcut("bookmarks.add")
                     .disabled(!(browser.active?.isWeb ?? false))
+                Button(Language.shared.text("Bookmark All Tabs…", fallback: "Bookmark All Tabs…")) { browser.bookmarkAllTabs(asking: Ask.bookmarkTabs) }
+                    .disabled(!browser.canBookmarkAllTabs)
                 if browser.prefs.homeTiles {
                     // Settings › Site tiles on a new tab (HomeTiles.swift).
                     Button(language.text("menu.bookmarks.add_to_new_tabs", fallback: "Add This Page to New Tabs")) { browser.active.map { browser.addTile(from: $0) } }
@@ -519,8 +597,15 @@ struct SearchApp: App {
                 Section {
                     RecentlyVisited(browser: browser, menu: browser.recentMenu)
                 } header: { Text("history.recently_visited", bundle: Language.resources) }
-                if !browser.ghosts.isEmpty {
+                if !browser.ghosts.isEmpty || !browser.recentlyClosedWindows.isEmpty {
                     Section {
+                        ForEach(browser.recentlyClosedWindows.prefix(10)) { entry in
+                            Button {
+                                browser.restoreClosedWindow(entry.id)
+                            } label: {
+                                Text(language.format("menu.history.multiple", fallback: "Multiple Tabs (%ld)", entry.tabCount))
+                            }
+                        }
                         ForEach(browser.recentlyClosed.prefix(10)) { ghost in
                             Button {
                                 browser.reopen(ghost)
@@ -575,7 +660,7 @@ struct SearchApp: App {
                 Divider()
                 Button(language.text("ui.clear_browsing_data", fallback: "Clear Browsing Data…")) { browser.clearBrowsingData() }
                     .shortcut("history.clearData")
-                Button(language.text("ui.clear_history", fallback: "Clear History")) { browser.clearHistory() }
+                Button(language.text("ui.clear_history", fallback: "Clear History")) { browser.clearBrowsingData() }
                     .shortcut("history.clear")
             }
             // Search › About Search, our own window with a What's New button
@@ -595,7 +680,8 @@ struct SearchApp: App {
                 Button(language.text("ui.passwords", fallback: "Passwords…")) { browser.managing = true }
                     .shortcut("app.passwords")
             }
-            QuitAndHelp(browser: browser, iphoneAsk: iphoneAsk.open)
+            QuitAndHelp(browser: browser, pinless: browser.pinless,
+                        offersPinless: browser.prefs.tabsOutPinless || browser.pinless, iphoneAsk: iphoneAsk.open)
         }
     }
 }
@@ -608,6 +694,13 @@ private struct QuitAndHelp: Commands {
     /// The window in front's browser. Not observed: the menu would be built
     /// again on every change of it, as the other menu toggles aren't.
     let browser: Browser
+    /// Whether the window in front leaves its pins out: passed as a value,
+    /// so Show or Hide Pins is said again when it changes (Pinless.swift).
+    let pinless: Bool
+    /// Show or Hide Pins is offered only with Settings › Tabs › Tabs dragged
+    /// out open in a window without pins on, or in a window already without
+    /// them: nobody who never turned it on sees it.
+    let offersPinless: Bool
     /// Whether Help offers Search for iPhone… (IPhoneAsk.swift).
     let iphoneAsk: Bool
     var body: some Commands {
@@ -618,6 +711,11 @@ private struct QuitAndHelp: Commands {
             ))
             .shortcut("view.alwaysOnTop")
             .disabled(browser.fullScreen)
+            // This window's alone: the pins stay in the others.
+            if offersPinless {
+                Button(Browser.pinlessTitle(pinless)) { browser.togglePinless() }
+                    .disabled(!browser.regularWindow)
+            }
         }
         CommandGroup(replacing: .appTermination) {
             Button(language.text("ui.quit_search", fallback: "Quit Search")) {
@@ -627,6 +725,7 @@ private struct QuitAndHelp: Commands {
         }
         CommandGroup(replacing: .help) {
             Button(language.text("ui.send_feedback", fallback: "Send Feedback…")) { Links.writeFeedback() }
+            Button(Language.shared.text("Search Website", fallback: "Search Website")) { Links.openWebsite() }
             // For now, until the iPhone beta opens (IPhoneAsk.swift).
             if iphoneAsk {
                 Button(language.text("iphoneask.menu_title", fallback: IPhoneAsk.menuTitle)) {
@@ -666,6 +765,40 @@ private final class WeakWindow {
     weak var window: NSWindow?
 }
 
+/// Observes `WindowRoom` only while a floating/window-centred child is mounted.
+private struct ActiveWindowWidth<Content: View>: View {
+    @ObservedObject var windowRoom: WindowRoom
+    @ViewBuilder let content: (CGFloat) -> Content
+
+    var body: some View {
+        content(windowRoom.size.width)
+    }
+}
+
+/// Bridges `WindowRoom` width updates into `observedWidth` only when `active` is true,
+/// keeping the publisher type-checking out of `ContentView.body`.
+private struct WidthBridge: View {
+    let active: Bool
+    let windowRoom: WindowRoom
+    @Binding var width: CGFloat
+
+    var body: some View {
+        Color.clear
+            .onChange(of: active) { _, now in
+                width = now ? windowRoom.size.width : 0
+            }
+            .onReceive(publisher) { newWidth in
+                width = newWidth
+            }
+    }
+
+    private var publisher: AnyPublisher<CGFloat, Never> {
+        active
+            ? windowRoom.$size.map(\.width).removeDuplicates().eraseToAnyPublisher()
+            : Empty<CGFloat, Never>().eraseToAnyPublisher()
+    }
+}
+
 struct ContentView: View {
     @ObservedObject private var language = Language.shared
     @ObservedObject var browser: Browser
@@ -683,12 +816,16 @@ struct ContentView: View {
     /// follows `farGap`.
     @State private var farRoom: CGFloat?
     @State private var roomTicket = 0
+    /// The chrome last laid out, kept for live reflow's icon-only turn: the
+    /// page takes its new room in one step when the turn starts.
+    @State private var paintedChrome: CGSize?
     @Environment(\.displayScale) private var displayScale
     @State private var immersionRevision = 0
-    /// The window's width, for a side panel that leaves the page some room.
-    @State private var across: CGFloat = 0
-    /// And its height, for a space's gradient to run across the whole window.
-    @State private var tall: CGFloat = 0
+    /// Shared window size reference; never observed by ContentView directly so
+    /// resizing/maximizing does not rebuild the browser tree on every frame.
+    @State private var windowRoom = WindowRoom()
+    /// Populated only while a side panel or SpacesSpread is active.
+    @State private var observedWidth: CGFloat = 0
     /// The column's and the side panel's widths while their edges are held.
     @StateObject private var edges = HeldEdges()
 
@@ -704,17 +841,24 @@ struct ContentView: View {
             if fullscreenTab != nil {
                 Color.black
             } else if browser.glassy {
-                GlassGround(prefs: browser.prefs, look: browser.wash)
-            } else if browser.homeBehindChrome {
-                HomeBackground(theme: browser.prefs.homeTheme, tuning: browser.prefs.homeTuning,
-                               image: browser.prefs.homeThemeImage)
+                GlassGround(prefs: browser.prefs, look: browser.wash, mix: browser.washMix)
+            } else if browser.homeCanShow {
+                // Going between a space on its blank tab and one that isn't,
+                // the one ground giving way to the other with the rows.
+                HomeBlend(mix: browser.washMix, atRest: browser.homeBehindChrome) {
+                    cards ? Palette.frame : Palette.ground
+                } home: {
+                    HomeBackground(theme: browser.prefs.homeTheme, tuning: browser.prefs.homeTuning,
+                                   image: browser.prefs.homeThemeImage)
+                }
             } else {
                 cards ? Palette.frame : Palette.ground
             }
             // As cards, the column, the bookmarks bar and the gaps around the
             // page share that ground, so the space's colour washes all of it
             // alike. Edge to edge the column and the strip bring their own.
-            if cards && !browser.glassy && !browser.homeBehindChrome { SpaceWash(look: browser.wash) }
+            // None over the Home background (chromeWash).
+            if cards && !browser.glassy { SpaceWash(look: browser.chromeWash, mix: browser.washMix) }
 
             // One stage, always. It starts beside the column and under the
             // strip, not behind them — a page sliding beneath floating chrome
@@ -783,7 +927,14 @@ struct ContentView: View {
 
             // The pointer reaching an auto-hidden sidebar's edge brings it
             // over the rows above the page.
-            let side = chrome.width + (browser.folded && browser.prefs.sideHides ? Fold.hiddenEdge : 0)
+            // The band a column hidden for good keeps free at its edge, for
+            // the pointer to bring it out: the row above the page runs on
+            // over it to the window's edge, as Arc's does.
+            // Not `band`, the strip's own height, which the bookmarks bar
+            // below still goes under: named so, it hid that one here, and
+            // with the tabs across the top the bar was drawn over them (#2325).
+            let hiddenEdge = browser.folded && browser.prefs.sideHides ? Fold.hiddenEdge : 0
+            let side = chrome.width + hiddenEdge
 
             // The address above the page, with back, forward, reload and the
             // extensions (Toolbar.swift): beside the column's top row, inside
@@ -795,16 +946,18 @@ struct ContentView: View {
                 // column's edge keeps free (`side`), which the rows leave.
                 CardHead(scale: displayScale)
                     .frame(height: chrome.height - Metrics.cardGap)
-                    .padding(.leading, sideOnRight ? farGap : chrome.width)
-                    .padding(.trailing, sideOnRight ? chrome.width : farGap)
+                    .padding(.leading, sideOnRight ? farGap + rowsPanelRoom : chrome.width)
+                    .padding(.trailing, sideOnRight ? chrome.width : farGap + rowsPanelRoom)
                     .padding(.top, Metrics.cardGap)
                     .transition(.opacity)
             }
             if toolbarShown {
                 Toolbar(browser: browser, prefs: browser.prefs, ground: rowGround,
                         air: rowsInCard ? 8 : cards && !edgeToEdge ? 0 : 10)
-                    .padding(.leading, sideOnRight ? farGap : side)
-                    .padding(.trailing, sideOnRight ? side : farGap)
+                    // Beside the side panel rather than over it, with
+                    // Settings' toolbar for the page beside it on.
+                    .padding(.leading, sideOnRight ? farGap + rowsPanelRoom : side - hiddenEdge)
+                    .padding(.trailing, sideOnRight ? side - hiddenEdge : farGap + rowsPanelRoom)
                     .padding(.top, rowsInCard ? Metrics.cardGap : 0)
                     .transition(.opacity)
                     // Over the bookmarks bar under it: the address's
@@ -818,24 +971,42 @@ struct ContentView: View {
             // page's card, or in the card under the address, and no wider.
             if barShown {
                 BookmarksBar(browser: browser, bookmarks: browser.bookmarks, ground: rowGround)
-                    .padding(.leading, sideOnRight ? farGap : side)
-                    .padding(.trailing, sideOnRight ? side : farGap)
+                    .padding(.leading, sideOnRight ? farGap + rowsPanelRoom : side)
+                    .padding(.trailing, sideOnRight ? side : farGap + rowsPanelRoom)
                     .padding(.top, (rowsInCard ? Metrics.cardGap : band) + toolbarHeight)
                     .transition(.opacity)
             }
         }
         .ignoresSafeArea()
         .background { fullscreenWatch }
-        .background { GeometryReader { geo in Color.clear.onAppear { across = geo.size.width; tall = geo.size.height }
-            .onChange(of: geo.size.width) { _, width in across = width }
-            .onChange(of: geo.size.height) { _, height in tall = height } } }
+        .background { GeometryReader { geo in Color.clear.onAppear { windowRoom.update(geo.size) }
+            .onChange(of: geo.size) { _, size in windowRoom.update(size) } } }
         .animation(Motion.glide, value: browser.prefs.sidebar)
         .animation(Motion.glide, value: browser.prefs.sidePosition)
         .onAppear {
             if room == nil { room = chrome }
             if farRoom == nil { farRoom = farGap }
+            if paintedChrome == nil { paintedChrome = chrome }
         }
-        .onChange(of: chrome) { old, new in make(room: new, after: old) }
+        .onChange(of: chrome) { old, new in
+            if browser.prefs.liveReflow {
+                var still = Transaction()
+                still.disablesAnimations = true
+                withTransaction(still) { paintedChrome = new }
+            } else {
+                make(room: new, after: old)
+            }
+        }
+        .onChange(of: browser.prefs.liveReflow) { _, live in
+            roomTicket += 1
+            var still = Transaction()
+            still.disablesAnimations = true
+            withTransaction(still) {
+                paintedChrome = chrome
+                room = live ? nil : chrome
+                farRoom = live ? nil : farGap
+            }
+        }
         // The column's edge let go where it was: the page its room at last.
         .onChange(of: edges.side == nil) { _, free in
             guard free, roomed != chrome else { return }
@@ -886,7 +1057,7 @@ struct ContentView: View {
                 // Developer Mode's bar, for a site in it (DevMode.swift).
                 .overlay(alignment: .bottomTrailing) { DevBar(browser: browser, tab: tab) }
                 .overlay(alignment: .topTrailing) {
-                    if browser.finding {
+                    if browser.finding, !browser.peekInFront {
                         FindBar(browser: browser)
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
@@ -901,12 +1072,12 @@ struct ContentView: View {
                 }
                 .animation(Motion.settle, value: browser.assisting?.id)
                 .overlay(alignment: .topLeading) {
-                    if let asked = browser.suggesting, asked.tab == tab.id {
+                    if let asked = browser.suggestionShown, asked.tab == tab.id {
                         AccountList(browser: browser, asked: asked)
                             .transition(.opacity)
                     }
                 }
-                .animation(Motion.quick, value: browser.suggesting)
+                .animation(Motion.quick, value: browser.suggestionShown)
                 .overlay(alignment: .topLeading) {
                     if let pairing = browser.applePairing, pairing.tab == tab.id {
                         ApplePairingCard(browser: browser, apple: browser.applePasswords, pairing: pairing)
@@ -966,7 +1137,7 @@ struct ContentView: View {
     }
 
     /// The far gap the page is laid out to leave (see `farRoom`).
-    private var laidFar: CGFloat { farRoom ?? farGap }
+    private var laidFar: CGFloat { browser.prefs.liveReflow ? farGap : farRoom ?? farGap }
 
     /// The column's width: the setting, or where its edge is while held.
     private var sideWidth: CGFloat { edges.side ?? browser.prefs.laidColumnWidth }
@@ -975,8 +1146,9 @@ struct ContentView: View {
     /// by side (SpacesSpread.swift), the tray's and the panels', so the page
     /// shrinks to what is left beside them rather than lying under them.
     private var spreads: Bool { browser.spacesSpread && sidebar && browser.showsSpaces }
+    private var needsWidth: Bool { panelUp || spreads }
     private var columnRoom: CGFloat {
-        spreads ? SpacesSpread.width(browser.spaces.count, least: sideWidth, across: across,
+        spreads ? SpacesSpread.width(browser.spaces.count, least: sideWidth, across: observedWidth,
                                      place: browser.spreadShows) : sideWidth
     }
 
@@ -1000,8 +1172,9 @@ struct ContentView: View {
     /// window too narrow to keep 320 points of page beside it.
     private var panelWidth: CGFloat {
         let asked = edges.panel ?? browser.prefs.sidePanelWidth
-        guard across > 0 else { return asked }
-        let left = across - chrome.width - farGap * 2 - 320
+        let width = observedWidth > 0 ? observedWidth : windowRoom.size.width
+        guard width > 0 else { return asked }
+        let left = width - chrome.width - farGap * 2 - 320
         return max(240, min(asked, left))
     }
 
@@ -1015,10 +1188,35 @@ struct ContentView: View {
     /// The side panel as a card: as the page is.
     private var panelCard: Bool { cards && !edgeToEdge }
 
+    /// The rows above the page stop at the side panel, which rises beside
+    /// them to the window's top (Preferences.panelToolbarBeside), as each
+    /// page of a split has its own row (PaneToolbar).
+    private var panelBeside: Bool {
+        panelUp && browser.prefs.panelToolbarBeside && toolbarShown
+    }
+
+    /// What the rows above the page leave free at the panel's side.
+    private var rowsPanelRoom: CGFloat { panelBeside ? panelRoom : 0 }
+
+    /// The panel's top: under the rows above the page, or beside them where
+    /// the page's card would start with no rows at all.
+    private var panelTop: CGFloat {
+        guard panelBeside else { return chrome.height }
+        return cards ? (edgeToEdge ? 0 : Metrics.cardGap) : band
+    }
+
+    /// The panel's own toolbar (SidePanelToolbar), its foot on the line of
+    /// the page's toolbar's beside it; nought without one.
+    private var panelHead: CGFloat {
+        guard panelBeside, browser.prefs.panelToolbar else { return 0 }
+        return max(0, (rowsInCard ? Metrics.cardGap : 0) + toolbarHeight - panelTop)
+    }
+
     private var sidePanel: some View {
         SidePanelBeside(browser: browser, prefs: browser.prefs, onLeft: sideOnRight,
-                        card: panelCard, width: panelWidth, onDrag: { [edges] in edges.panel = $0 })
-            .padding(.top, chrome.height)
+                        card: panelCard, width: panelWidth, head: panelHead,
+                        onDrag: { [edges] in edges.panel = $0 })
+            .padding(.top, panelTop)
             .padding(.bottom, farGap)
             .padding(sideOnRight ? .leading : .trailing, farGap)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
@@ -1036,12 +1234,13 @@ struct ContentView: View {
     /// The row above the page is up (Preferences.toolbar): not while a page
     /// fills the screen.
     private var toolbarShown: Bool {
-        browser.prefs.toolbar && fullscreenTab == nil
+        // A split with a toolbar on each page has no row above them all.
+        browser.prefs.toolbar && fullscreenTab == nil && !browser.paneToolbarsShown
     }
 
     private var toolbarHeight: CGFloat {
         guard toolbarShown else { return 0 }
-        return rowsInCard ? Toolbar.inCard : Toolbar.height
+        return rowsInCard ? Toolbar.inCard : Toolbar.rowHeight(browser)
     }
 
     /// The address above the page, and the bookmarks bar under it, inside
@@ -1058,8 +1257,20 @@ struct ContentView: View {
         rowsInCard ? .card : cards && !edgeToEdge ? .frame : .own
     }
 
-    /// The room the page is laid out to leave them, which is not animated.
-    private var roomed: CGSize { room ?? chrome }
+    /// The room the page is laid out to leave them. Off with live reflow
+    /// (the default), it is set without animation and takes the new room
+    /// once the slide is over (see `make(room:after:)`). With live reflow
+    /// on, the page follows `chrome` on every frame of the slide, so its
+    /// content reflows with the column. A column's edge held by the pointer
+    /// and an icon-only turn are laid out once either way.
+    private var roomed: CGSize {
+        guard browser.prefs.liveReflow else { return room ?? chrome }
+        if edges.side != nil, chrome.width > Metrics.cardGap {
+            return CGSize(width: Metrics.sideMin, height: chrome.height)
+        }
+        if browser.columnTurning, let paintedChrome { return paintedChrome }
+        return chrome
+    }
 
     private var sideOnRight: Bool {
         browser.prefs.sidebar && browser.prefs.sidePosition == .right
@@ -1166,29 +1377,49 @@ struct ContentView: View {
         .animation(Motion.settle, value: browser.cardOffering)
     }
 
+    /// Keep a window-centred address field clear of the column. It follows
+    /// the edge continuously as the available room changes; in genuinely
+    /// narrow windows it is fitted to the page beside the column (#2254).
+    private func windowFieldInset(for width: CGFloat, scale: CGFloat = 1) -> CGFloat {
+        guard sidebar else { return 0 }
+        return Omnibox.columnInset(window: width, column: columnRoom, scale: scale)
+    }
+
     /// The address field: raised over a page by ⌘L or ⌘K, and standing on its
     /// own whenever a tab has nowhere to be yet.
     @ViewBuilder
     private var field: some View {
         // SplitStage draws fields within their panes. Draw window-centred
         // fields here instead, with one owner for the keyboard.
-        if browser.fieldOnWindow || browser.fieldOverPeek {
+        if (browser.fieldOnWindow && browser.pageAhead == nil) || browser.fieldOverPeek {
             // Settings › The field in the middle of the window: over the
             // whole window, as Arc's, in place of the page's (idea 753).
             // And over a peek, whose panel covers the pane's field. It
             // keeps the place the setting gives it (see fieldOverPeek).
-            Omnibox(browser: browser, over: true, high: browser.prefs.fieldOnWindow)
-        } else if browser.prefs.splitView, browser.blankFieldOnWindow {
+            ActiveWindowWidth(windowRoom: windowRoom) { width in
+                let inset = windowFieldInset(for: width)
+                Omnibox(browser: browser, over: true, high: browser.prefs.fieldOnWindow)
+                    .padding(.leading, sideOnRight ? 0 : inset)
+                    .padding(.trailing, sideOnRight ? inset : 0)
+            }
+        } else if browser.prefs.splitView, let tab = browser.windowBlankID {
             // Keep the blank page's tiles with its field and use the page's
             // vertical room, with the full window's width.
-            ZStack {
-                HomeGrid(browser: browser)
-                Omnibox(browser: browser, over: false, fitted: true, tab: browser.activeID)
+            let preview = tab != browser.activeID
+            ActiveWindowWidth(windowRoom: windowRoom) { width in
+                let scale = Omnibox.themedTuning(browser.prefs, high: false)?.fieldSize.scale ?? 1
+                let inset = windowFieldInset(for: width, scale: scale)
+                BlankField(browser: browser, tab: tab, preview: preview)
+                    .padding(.leading, sideOnRight ? 0 : inset)
+                    .padding(.trailing, sideOnRight ? inset : 0)
             }
+            .id(tab)
+            .transaction { $0.animation = nil }
+            .transition(.opacity)
             .padding(.top, chrome.height)
             .padding(.bottom, farGap)
         } else if !browser.prefs.splitView {
-            let column = sidebar && !browser.blankFieldOnWindow ? columnRoom : 0
+            let column = sidebar && browser.windowBlankID == nil ? columnRoom : 0
             ZStack {
                 // Keep the arrow cursor across the New Tab canvas and site tiles
                 // when leaving the address field in any direction (#2039).
@@ -1205,8 +1436,7 @@ struct ContentView: View {
                 Omnibox(browser: browser, over: !(browser.active?.isBlank ?? true),
                         high: browser.prefs.newTabFieldHigh && (browser.active?.isBlank ?? true))
             }
-            .padding(.leading, sideOnRight ? 0 : column)
-            .padding(.trailing, sideOnRight ? column : 0)
+            .padding(sideOnRight ? .trailing : .leading, column)
         }
     }
 
@@ -1280,6 +1510,7 @@ struct ContentView: View {
             switcher: browser.tabSwitcher,
             tab: { [browser] id in browser.tabs.first { $0.id == id } ?? LittleWindow.holding(id)?.tab },
             current: browser.activeID,
+            glassy: browser.glassy,
             pick: { [browser] id in browser.commitTabSwitch(picking: id) }
         )
     }
@@ -1290,6 +1521,7 @@ struct ContentView: View {
     private var windowSetup: some View {
         ZStack {
             WindowSetup(ready: setUp)
+            WidthBridge(active: needsWidth, windowRoom: windowRoom, width: $observedWidth)
             if let tab = browser.active {
                 // Not the window a view leaving it (Browsers.rehost)
                 // was in: its name and its Handoff are the next browser's.
@@ -1316,17 +1548,17 @@ struct ContentView: View {
             }
             .overlay(alignment: .bottom) { bars }
             .overlay {
-                // Over the page only: the column, the strip and the bookmarks
-                // bar stay as they are, uncovered and in reach.
-                PeekLayer(browser: browser)
-                    .padding(.leading, sideOnRight ? 0 : chrome.width)
-                    .padding(.trailing, sideOnRight ? chrome.width : 0)
-                    .padding(.top, chrome.height)
-                    // From the window's own top edge, as the page is:
-                    // the title bar's band is page too.
+                // The peeks over the page, and their Mission Control over the
+                // whole window: the layer knows where the page sits, so the
+                // peeks can move out from it to the grid.
+                PeekLayer(browser: browser,
+                          pageInsets: EdgeInsets(top: chrome.height,
+                                                 leading: sideOnRight ? 0 : chrome.width,
+                                                 bottom: 0,
+                                                 trailing: sideOnRight ? chrome.width : 0))
                     .ignoresSafeArea()
             }
-            .overlay { field }
+            .overlay { SwipeSided(side: browser.aheadDrawn) { _ in field } }
             // The card for a new space with the column as icons: too narrow
             // for its name and field, it comes over the page, beside the
             // column, as wide as it is anywhere else (idea 835).
@@ -1374,18 +1606,18 @@ struct ContentView: View {
             }
             .environment(\.tabShortcutNumbers, browser.tabShortcutNumbers)
             // One gradient across the column, the bars and the ground alike.
-            .environment(\.washRoom, CGSize(width: across, height: tall))
-            // And as strongly, Subtle, Rich or Vivid, as the space on screen asks.
+            .environment(\.windowRoom, windowRoom)
+            // And as strongly, Subtle, Rich, Vivid or Bold, as the space on screen asks.
             .environment(\.washStrength, browser.washStrength)
             // The live tab as a pane of Liquid Glass, where the Mac has it.
             .environment(\.liquidTabs, browser.prefs.liquidTabs && LiquidTab.available)
+            .environment(\.pinCorner, browser.prefs.pinCorner.ratio)
             // The field comes on its spring, and goes quickly: once Return
             // is pressed the page is on its way, and the field is not what
             // there is to watch.
             .animation(browser.fieldShowing ? Motion.settle : Motion.quick, value: browser.fieldShowing)
-            // The menu bar brought down in full screen takes the top: the bars
-            // start under it (see FullScreenReveal), unless Settings has it
-            // lie over them, the page kept still (#2112).
+            // Follow the native title bar in full screen. The page stays in
+            // place when the menu bar overlays it or the buttons sit beside the tabs.
             .padding(.top, browser.revealPush)
             .ignoresSafeArea()
             .background(windowSetup)
@@ -1397,6 +1629,7 @@ struct ContentView: View {
                 browser.paintGround(window)
             }
             .onChange(of: browser.glassy) { _, _ in browser.paintGround(window) }
+            .onChange(of: browser.prefs.glassPages) { _, _ in browser.paintGround(window) }
             .onChange(of: browser.fullScreen) { _, _ in browser.paintGround(window) }
             // Square corners with the column folded away (see WindowCorners):
             // from the moment ⌘S gives the page the column's room.
@@ -1453,6 +1686,12 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { note in
                 if let window, (note.object as? NSWindow) === window { browser.windowReturned() }
             }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMoveNotification)) { note in
+                if ours(note) != nil { browser.windowMoved() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+                if ours(note) != nil { browser.windowVisibilityChanged() }
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
                 if let window, (note.object as? NSWindow) === window {
                     browser.tabSwitcher.cancel()
@@ -1477,6 +1716,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
                 if let window = ours(note) {
                     browser.fullScreen = window.styleMask.contains(.fullScreen)
+                    if browser.fullScreen { FullScreenReveal.of(window, browser: browser).entering() }
                     browser.paintGround(window)
                 }
             }
@@ -1534,8 +1774,10 @@ struct ContentView: View {
         guard !browser.fieldShowing, browser.editingTab == nil else { return }
         DispatchQueue.main.async {
             guard !browser.fieldShowing, browser.editingTab == nil else { return }
-            // Search's own pages have no web view to hand the keys to.
-            guard browser.active?.page == nil, let web = browser.active?.web, let window = web.window else { return }
+            // Search's own pages have no web view to hand the keys to, and
+            // nor has a tab whose page is in another window
+            // (Twins.takeLivePage): asking for one would build it empty.
+            guard browser.active?.page == nil, let web = browser.active?.built, let window = web.window else { return }
             // Not in a window a trade gave the other browser (Browsers.rehost):
             // its keys are that one's. Any other, WebKit's full screen too, still.
             if Browsers.tradedAway(window, from: browser) { return }
@@ -1551,11 +1793,24 @@ struct ContentView: View {
     @ViewBuilder
     private var announcement: some View {
         if let text = browser.displayedAnnouncement {
+            let symbol = browser.announcedSymbol
             HStack(spacing: 8) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Palette.ink)
+                        .accessibilityHidden(true)
+                }
                 Text(text)
                     .foregroundStyle(Palette.ink)
+                    // A long file name gives way, not what follows it.
+                    .lineLimit(symbol == nil ? nil : 1)
+                    .truncationMode(.middle)
                 // A file just saved: the line shows it in the Finder.
-                if browser.announcedFile != nil {
+                if let file = browser.announcedFile, symbol != nil {
+                    Quick("Open") { NSWorkspace.shared.open(file) }
+                    Quick("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                } else if browser.announcedFile != nil {
                     Text("ui.show_in_finder", bundle: Language.resources)
                         .foregroundStyle(Palette.muted)
                 } else if browser.announcedTab != nil {
@@ -1746,9 +2001,9 @@ struct ContentView: View {
             window.isExcludedFromWindowsMenu = false
         }
         window.tabbingMode = .disallowed
-        // Search's own zoom into and out of full screen, in place of macOS's
-        // crossfade. Again on each setup: should SwiftUI have put its own
-        // delegate back, that one goes behind the transition anew.
+        // The delegate that asks about Markdown drafts on closing; full
+        // screen is macOS's own way in and out. Again on each setup: should
+        // SwiftUI have put its own delegate back, that one goes behind anew.
         FullScreenTransition.adopt(window)
         // No picture of the window for macOS's state restoration: Search
         // brings its windows back itself, from its own files. AppKit drew
@@ -1898,15 +2153,22 @@ struct ContentView: View {
             // reminder up (see FullScreenEscape).
             if event.keyCode == 53, let page = ContentView.pageFillingScreen(event) {
                 if browser.tabSwitcher.active { browser.tabSwitcher.cancel() }
-                guard browser.prefs.escapeTwice else { return event }
-                return FullScreenEscape.shared.passes(event, to: page) ? event : nil
+                if browser.prefs.escapeTwice, !FullScreenEscape.shared.passes(event, to: page) { return nil }
+                if page.usesInWindowFullScreen {
+                    // The accounts under a box of that page are drawn over it.
+                    if let taken = ContentView.accountKeys(event, in: browser) { return taken ? nil : event }
+                    if !event.isARepeat { InWindowFullScreen.leave(page) }
+                    return nil
+                }
+                return event
             }
             // ⌃Tab, ⌘T and ⌘1–⌘9 on a page filling the screen act on the
             // window behind it, as they did, and also end the page's full
             // screen as its own button does: the key says the video is being
             // left, and the tab they went to was there only after Esc (#1042).
             if let page = ContentView.pageFillingScreen(event), ContentView.movesTab(event) {
-                page.evaluateInSearch("if (document.fullscreenElement) document.exitFullscreen(); void 0")
+                if page.usesInWindowFullScreen { InWindowFullScreen.leave(page) }
+                else { page.evaluateInSearch("if (document.fullscreenElement) document.exitFullscreen(); void 0") }
             }
             // A key typed while the field is on its way is the field's (holdKey),
             // Escape in a full-screen window included.
@@ -2031,6 +2293,19 @@ struct ContentView: View {
     /// put a key through the app's own path — each window's own.
     static var keyHooks: [ObjectIdentifier: (NSEvent) -> NSEvent?] = [:]
 
+    /// Whether the keyboard is in WebKit's Web Inspector: its own web view,
+    /// or a view inside it. WebKit names its classes WKInspector…, as
+    /// Stage.isInspector reads them.
+    static func inInspector(_ responder: NSResponder?) -> Bool {
+        var view = responder as? NSView
+        while let current = view {
+            if String(describing: type(of: current)).hasPrefix("WKInspector") { return true }
+            if current is PageView { return false }
+            view = current.superview
+        }
+        return false
+    }
+
     /// The last key handed to the page before Search acted on it (see
     /// `pageFirst`): if WebKit sends it back unused, it is Search's.
     private static var passed: NSEvent?
@@ -2040,8 +2315,9 @@ struct ContentView: View {
     /// Search's only if the page leaves it unused: WebKit then sends the same
     /// event back through the app, and it comes here a second time. Only
     /// while the page has the keyboard; in the address field or a panel,
-    /// Search's keys are Search's. The keys that make and close tabs and move
-    /// between them stay Search's first, as Chrome keeps them its own.
+    /// Search's keys are Search's. The keys that make and close tabs and step
+    /// to the next or previous one stay Search's first, as Chrome keeps them
+    /// its own; ⌘1–⌘9 and ⌘0 are the page's first, as in Chrome.
     /// ⌘R also stays Search's first so a sheet can't edit cells in place of
     /// reloading (#1667).
     ///
@@ -2052,6 +2328,10 @@ struct ContentView: View {
     /// ⌘← and ⌘→ are Search's too while nothing is being typed: WebKit takes
     /// them to scroll the page sideways and never hands them back, so
     /// passing them on left them dead for going back and forward (#324).
+    ///
+    /// The Web Inspector, docked or in its own window, is a page of WebKit's
+    /// and gets the same first turn while it has the keyboard: ⌘F there
+    /// searches the DOM tree, as in Safari, not the page under it (#2519).
     private func pageFirst(_ event: NSEvent, key: String, shifted: Bool) -> Bool {
         let reserved = (key == "t") || (key == "w") || (key == "n" && shifted)
             || ((key == "[" || key == "]" || key == "{" || key == "}") && shifted)
@@ -2059,7 +2339,8 @@ struct ContentView: View {
             || (key == "k" && !shifted)
             || (key == "r" && !shifted && !event.modifierFlags.contains(.option))
             || (!shifted && (event.keyCode == 123 || event.keyCode == 124) && !caretIn(event))
-        guard !reserved, event.window?.firstResponder is PageView else { return false }
+        guard !reserved, event.window?.firstResponder is PageView || ContentView.inInspector(event.window?.firstResponder)
+        else { return false }
         if let passed = ContentView.passed, PageView.same(passed, event) {
             ContentView.passed = nil
             return false
@@ -2150,17 +2431,59 @@ struct ContentView: View {
         guard let window, event.window === window else { return false }
         // Settings, History and the rest are tabs, and ⌃Tab goes to and
         // from them like any other.
-        return !browser.welcoming &&
-            !browser.reviewing && browser.styling == nil && !browser.bookmarksOpen &&
-            !browser.veiling && !browser.summoning && !browser.makingSpace &&
-            !browser.peekInFront && browser.editingTab == nil &&
-            browser.asking == nil && browser.offering == nil && browser.cardOffering == nil && browser.suggesting == nil
+        return browser.allowsTabSwitcher
     }
 
     /// The keys of the top row, by where they sit rather than what they type.
     static let digits: [UInt16: Int] = [
         18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9, 29: 0,
     ]
+
+    /// Whether an input method has a word under way in the page.
+    static func composes(_ page: PageView) -> Bool {
+        (page as AnyObject as? NSTextInputClient)?.hasMarkedText() ?? false
+    }
+
+    /// The accounts hanging from the sign-in box the caret is in: ↓ and ↑
+    /// move through them, as in Safari and Chrome, and Return takes the
+    /// one lit, as a click would (⇧Return: one of your card's rows into
+    /// the box alone). Until an arrow lights one, Return is the page's and
+    /// sends its form, and ↑ moves the caret as it always did. Escape puts
+    /// the list away and does nothing else, before anything else Escape is
+    /// for; ↓ brings it back.
+    /// A word still being composed (Japanese, Chinese, Korean input) keeps
+    /// ↓, ↑, Return and Escape for its own candidates.
+    /// True: the list took the key. False: the input method's, for the page
+    /// as it is. Nil: not the list's.
+    static func accountKeys(_ event: NSEvent, in browser: Browser,
+                            composes: (PageView) -> Bool = ContentView.composes) -> Bool? {
+        guard event.type == .keyDown, let page = event.window?.firstResponder as? PageView else { return nil }
+        if event.keyCode == 53 {
+            // Held down, it is still the press that put the list away.
+            if event.isARepeat, page.escapeKept { return true }
+            page.escapeKept = false
+        }
+        // The page the list is on: not a peek over it, with its own keys.
+        guard let list = browser.suggesting, browser.tabs.first(where: { $0.id == list.tab })?.built === page,
+              event.modifierFlags.intersection([.command, .option, .control]).isEmpty
+        else { return nil }
+        let composing = composes(page)
+        if event.keyCode == 53 {
+            guard browser.suggestionShown != nil else { return nil }
+            if composing { return false }
+            browser.dropChoice()
+            page.escapeKept = true
+            return true
+        }
+        guard !composing else { return nil }
+        let shifted = event.modifierFlags.contains(.shift)
+        return switch event.keyCode {
+        case 125 where !shifted: browser.moveChoice(by: 1) ? true : nil
+        case 126 where !shifted: browser.moveChoice(by: -1) ? true : nil
+        case 36, 76: browser.takeLitChoice(alone: shifted) ? true : nil
+        default: nil
+        }
+    }
 
     private func take(_ event: NSEvent) -> Bool {
         // A question hanging from the window (Ask) answers its own keys. Esc
@@ -2182,6 +2505,7 @@ struct ContentView: View {
                 if combo == ShortcutStore.shared.key(for: "file.newTab") { popup.newTabByHand(); return true }
                 if combo == ShortcutStore.shared.key(for: "file.newPrivateTab") { popup.newShyTab(); return true }
             }
+            if let taken = ContentView.accountKeys(event, in: popup) { return taken }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if event.keyCode == 53, flags.isEmpty, popup.asking != nil {
                 popup.cancelCapture()  // the screen's question too
@@ -2195,6 +2519,23 @@ struct ContentView: View {
         guard !ShortcutStore.shared.recording else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.shortcutCharacters
+        // The Mission Control over the peeks is in front: Escape puts it away
+        // and leaves the peek where it was, and a key typed with nothing held
+        // doesn't reach the page behind it.
+        if browser.peekMission {
+            if event.keyCode == 53 {
+                browser.closePeekMission()
+                return true
+            }
+            if flags.intersection([.command, .option, .control]).isEmpty { return true }
+        }
+        if let tab = browser.active, tab.markdown != nil, !browser.peekInFront,
+           key == "s", flags == .command || flags == [.command, .shift] {
+            if !event.isARepeat { tab.saveMarkdown(as: flags.contains(.shift)) }
+            return true
+        }
+        if key == "z", let source = browser.active?.markdownEditor?.scroll.documentView,
+           source === event.window?.firstResponder { return false }
         // ⌃Tab, or the key Settings › Shortcuts gave the switcher instead,
         // and whether ⇧ sends it back.
         let recent = ShortcutStore.shared.recentSwitch(event)
@@ -2226,24 +2567,7 @@ struct ContentView: View {
             if event.keyCode == 53 { return true }
         }
 
-        // The accounts hanging from the sign-in box the caret is in: ↓ and ↑
-        // move through them, as in Safari and Chrome, and Return takes the
-        // one lit, as a click would (⇧Return: one of your card's rows into
-        // the box alone). Until an arrow lights one, Return is the page's and
-        // sends its form, and ↑ moves the caret as it always did.
-        // A word still being composed (Japanese, Chinese, Korean input) keeps
-        // ↓, ↑ and Return for its own candidates.
-        if browser.suggesting != nil, let page = event.window?.firstResponder as? PageView,
-           !((page as AnyObject as? NSTextInputClient)?.hasMarkedText() ?? false),
-           flags.intersection([.command, .option, .control]).isEmpty {
-            let shifted = flags.contains(.shift)
-            switch event.keyCode {
-            case 125 where !shifted: if browser.moveChoice(by: 1) { return true }
-            case 126 where !shifted: if browser.moveChoice(by: -1) { return true }
-            case 36, 76: if browser.takeLitChoice(alone: shifted) { return true }
-            default: break
-            }
-        }
+        if let taken = ContentView.accountKeys(event, in: browser) { return taken }
 
         // Escape puts the page back. On a blank tab there is no page to put
         // back, so it belongs to whatever else wants it.
@@ -2264,7 +2588,12 @@ struct ContentView: View {
                     browser.dismiss()
                     return true
                 }
-                browser.closePeek()
+                // So is the find bar, over the page it looks in.
+                if browser.finding, !browser.peekMission {
+                    browser.closeFind()
+                    return true
+                }
+                browser.dismissPeek()
                 return true
             }
             if browser.makingSpace {
@@ -2274,7 +2603,12 @@ struct ContentView: View {
             }
             // The same panels in the same order as ⌘W (Browser.closeFront).
             if browser.closePanel() { return true }
-            if browser.suggesting != nil {
+            if let page = event.window?.firstResponder as? PageView,
+               page.handleMessageCodeEscape(event) {
+                browser.dropChoice()
+                return true
+            }
+            if browser.suggestionShown != nil {
                 browser.dropChoice()
                 return true
             }
@@ -2302,11 +2636,12 @@ struct ContentView: View {
                 browser.closeFind()
                 return true
             }
-            // One step at a time: the list first, then the field.
-            if browser.picked != nil {
+            // The empty menu's default blank row shouldn't cost an extra Escape.
+            if browser.picked != nil, !browser.blankTabPickedByDefault {
                 browser.picked = nil
                 return true
             }
+            if browser.dismissFloatingSidebar() { return true }
             // Something typed into a new tab: Escape clears it first, the
             // tab staying where it is, as in Arc and Safari; the next Escape
             // finds the tab unused and takes it away (below). Before, a typed
@@ -2360,11 +2695,12 @@ struct ContentView: View {
         if event.keyCode == 36 || event.keyCode == 76,
            flags.intersection([.command, .shift, .option, .control]) == .command
             || (browser.prefs.splitView && flags.intersection([.command, .shift, .option, .control]) == [.command, .option]),
-           browser.peekInFront, let peek = browser.peekTab, !peek.typing, peek.built?.inputContext == nil {
+           browser.peekInFront, !browser.peekMission, let peek = browser.peekTab, !peek.typing, peek.built?.inputContext == nil {
             browser.keepPeek(beside: flags.contains(.option))
             return true
         }
-        if key == "o", flags.intersection([.command, .shift, .option, .control]) == .command, browser.peekInFront {
+        if key == "o", flags.intersection([.command, .shift, .option, .control]) == .command,
+           browser.peekInFront, !browser.peekMission {
             browser.keepPeek()
             return true
         }
@@ -2407,7 +2743,7 @@ struct ContentView: View {
                 if !shift, browser.offers.isEmpty || browser.picked == browser.offers.count - 1 {
                     return false
                 }
-                if shift, browser.picked == nil {
+                if shift, browser.picked == nil || browser.blankTabPickedByDefault {
                     return false
                 }
             }
@@ -2450,6 +2786,7 @@ struct ContentView: View {
                 if Command.archive.contains(command.id), browser.prefs.tabLife == .never { return false }
                 if Command.capture.contains(command.id), !browser.prefs.capturesPages { return false }
                 if Command.styles.contains(command.id), !browser.prefs.sitesStyles { return false }
+                if command.id == Command.floatingSidebar, !browser.canToggleFloatingSidebar { return false }
                 // An arrow the text system uses moves the caret, whichever
                 // command wears it — Back on ⌘←, or anything else on ⌘↑ or
                 // ⌥→. Handed straight to the focused editor or page here so
@@ -2464,6 +2801,9 @@ struct ContentView: View {
                     }
                     return false
                 }
+                if event.isARepeat, [Command.downloadsPanel, Command.floatingSidebar, Command.extensions].contains(command.id) { return true }
+                if event.isARepeat, command.id == SiteDataReload.command { return true }
+                if event.isARepeat, command.id == "tabs.backHistory" || command.id == "tabs.forwardHistory" { return true }
                 command.run(browser)
                 return true
             }
@@ -2475,7 +2815,7 @@ struct ContentView: View {
         // those an extension doesn't get (see ShortcutStore.adopt).
         if #available(macOS 15.4, *), !flags.intersection([.command, .option, .control]).isEmpty,
            KeyCombo(event: event).map({ !ShortcutStore.shared.keepsFromExtensions($0) }) ?? true,
-           Extensions.shared.take(event) {
+           Extensions.front.take(event) {
             return true
         }
 
@@ -2527,7 +2867,14 @@ struct ContentView: View {
         // shortcuts dead there; the shortcut belongs to the key, as it does
         // in every other browser. The ninth is the last tab or folded group;
         // a folded group counts once, under its heading.
+        //
+        // The page has them first, as in Safari and Chrome: a drawing app
+        // zooms to 100% on ⌘1 and fits the artwork on ⌘0 (Photoshop and
+        // Adobe Express on the web), and given them after Search they did
+        // nothing. A page that leaves the key unused hands it back, and the
+        // tab or the zoom changes as before (pageFirst).
         if !shifted, let number = ContentView.digits[event.keyCode] {
+            if pageFirst(event, key: String(number), shifted: false) { return false }
             if number == 0 {
                 browser.resetZoom()
             } else if KeyCombo.spacesOnCommand {
@@ -2638,7 +2985,8 @@ struct ContentView: View {
             // unused (pageFirst): a document or a drawing keeps its own
             // undo. Not in a panel or another window.
             // The same for a move of tabs into a folder or a group, or out
-            // of one (Browser.lastMove): all of them back in one step.
+            // of one, and for a split made from two tabs (Browser.lastMove):
+            // all of them back in one step.
             guard browser.prefs.undoReopensTab, let window, event.window === window else { return false }
             if browser.canUndoMove {
                 browser.undoMove()
@@ -2739,8 +3087,8 @@ struct SceneRoot: View {
     /// A view of its own around the one slot: SwiftUI making its window
     /// again tears the old one's views down, and the slot itself, handed
     /// over, could be taken out of the new window by then.
-    private struct Slot: NSViewRepresentable {
-        let slot: SceneSlot
+    struct Slot: NSViewRepresentable {
+        let slot: NSView
 
         func makeNSView(context: Context) -> NSView {
             // At the slot's own size, never zero: the browser's live view
@@ -2753,6 +3101,17 @@ struct SceneRoot: View {
         }
 
         func updateNSView(_ view: NSView, context: Context) {}
+
+        /// The room the window offers, taken as it is. Asked nothing,
+        /// SwiftUI measured the slot by its fitting size: AppKit filled a
+        /// layout engine with every view of the browser inside, at each
+        /// step of a resize, and the window lagged as it zoomed or grew
+        /// into full screen (#2255).
+        func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+            guard let width = proposal.width, let height = proposal.height,
+                  width.isFinite, height.isFinite else { return nil }
+            return CGSize(width: width, height: height)
+        }
     }
 }
 

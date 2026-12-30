@@ -39,6 +39,10 @@ enum TestWorld {
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         setenv("CFFIXED_USER_HOME", home.path, 1)
         setenv("SEARCH_PROBE", "unit-\(getpid())", 1)
+        // The first Browser checks for updates. A real release arriving
+        // mid-test can announce itself in the window under measurement.
+        // Respect an explicit feed for tests of the updater itself.
+        setenv("SEARCH_FEED", home.appendingPathComponent("appcast.json").absoluteString, 0)
         precondition(Store.testing && Store.folder.resolvingSymlinksInPath().path
                         .hasPrefix(home.resolvingSymlinksInPath().path + "/"),
                      "the unit tests' world must be in \(home.path), not \(Store.folder.path)")
@@ -56,6 +60,9 @@ enum TestWorld {
     /// which macOS keeps in ~/Library/Preferences whatever the home.
     private final class Cleanup: NSObject, XCTestObservation {
         static let shared = Cleanup()
+        private let activity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiatedAllowingIdleSystemSleep, reason: "Run Search WebKit tests"
+        )
 
         func testSuiteDidFinish(_ testSuite: XCTestSuite) {
             let name = testSuite.name
@@ -79,6 +86,7 @@ enum TestWorld {
         }
 
         func testBundleDidFinish(_ testBundle: Bundle) {
+            defer { ProcessInfo.processInfo.endActivity(activity) }
             Disk.drain()
             try? FileManager.default.removeItem(at: home)
             if let world = Store.world {

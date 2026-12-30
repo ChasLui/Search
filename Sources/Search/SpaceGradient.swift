@@ -149,13 +149,14 @@ struct SpaceGradient: Codable, Equatable, Hashable {
 /// keeping their step from whatever ground they land on. Checked against
 /// the worst colours in SpaceGradientTests.
 enum SpaceStrength: String, CaseIterable, Codable, Hashable {
-    case subtle, rich, vivid
+    case subtle, rich, vivid, bold
 
     var name: String {
         switch self {
         case .subtle: return "Subtle"
         case .rich: return "Rich"
         case .vivid: return "Vivid"
+        case .bold: return "Bold"
         }
     }
 
@@ -173,6 +174,8 @@ enum SpaceStrength: String, CaseIterable, Codable, Hashable {
         case .subtle: return dark ? Spaces.washDark : Spaces.washLight
         case .rich: return dark ? 0.22 : 0.18
         case .vivid: return dark ? 0.40 : 0.30
+        // As Arc paints a space: the colour itself, not a tint of it.
+        case .bold: return dark ? 0.72 : 0.86
         }
     }
 
@@ -186,6 +189,8 @@ enum SpaceStrength: String, CaseIterable, Codable, Hashable {
             case .subtle: return (1, 0...1)
             case .rich: return (1.15, dark ? 0...0.72 : 0...1)
             case .vivid: return (1.3, dark ? 0.48...0.58 : 0.62...1)
+            // Light enough for black ink in a light window, deep enough for white in a dark one.
+            case .bold: return (1.6, dark ? 0.40...0.52 : 0.66...0.82)
             }
         }()
         // No more chroma than the band allows a colour, however strong: a
@@ -202,6 +207,7 @@ enum SpaceStrength: String, CaseIterable, Codable, Hashable {
         case .subtle: return base
         case .rich: return base * 1.25
         case .vivid: return base * 1.5
+        case .bold: return base * 1.75
         }
     }
 }
@@ -343,6 +349,23 @@ private struct WashRoomKey: EnvironmentKey {
     static let defaultValue = CGSize.zero
 }
 
+/// Shared reference to the window's current size, observed only by views that
+/// actually depend on it (gradients, side panel, spaces spread, floating field)
+/// so resizing/zooming the window never rebuilds the root `ContentView` or `SideBar`.
+@MainActor
+final class WindowRoom: ObservableObject {
+    @Published private(set) var size: CGSize = .zero
+
+    func update(_ next: CGSize) {
+        guard abs(next.width - size.width) >= 0.5 || abs(next.height - size.height) >= 0.5 else { return }
+        size = next
+    }
+}
+
+private struct WindowRoomKey: EnvironmentKey {
+    static let defaultValue: WindowRoom? = nil
+}
+
 /// How strongly the space on screen washes the chrome, set once for the
 /// whole window beside washRoom, so every SpaceWash draws alike.
 private struct WashStrengthKey: EnvironmentKey {
@@ -355,9 +378,45 @@ extension EnvironmentValues {
         set { self[WashRoomKey.self] = newValue }
     }
 
+    var windowRoom: WindowRoom? {
+        get { self[WindowRoomKey.self] }
+        set { self[WindowRoomKey.self] = newValue }
+    }
+
     var washStrength: SpaceStrength {
         get { self[WashStrengthKey.self] }
         set { self[WashStrengthKey.self] = newValue }
+    }
+}
+
+/// Resolves gradient endpoints against `washRoom` or `windowRoom`, observing
+/// `WindowRoom` only when a gradient is actually rendered.
+struct WindowGradient<Content: View>: View {
+    let gradient: SpaceGradient
+    let frame: CGRect
+    @Environment(\.washRoom) private var room
+    @Environment(\.windowRoom) private var windowRoom
+    @ViewBuilder let content: ((start: UnitPoint, end: UnitPoint)) -> Content
+
+    var body: some View {
+        if room != .zero {
+            content(gradient.points(frame: frame, room: room))
+        } else if let windowRoom {
+            Observed(gradient: gradient, frame: frame, windowRoom: windowRoom, content: content)
+        } else {
+            content(gradient.points(frame: frame, room: .zero))
+        }
+    }
+
+    private struct Observed: View {
+        let gradient: SpaceGradient
+        let frame: CGRect
+        @ObservedObject var windowRoom: WindowRoom
+        @ViewBuilder let content: ((start: UnitPoint, end: UnitPoint)) -> Content
+
+        var body: some View {
+            content(gradient.points(frame: frame, room: windowRoom.size))
+        }
     }
 }
 
@@ -365,20 +424,23 @@ extension EnvironmentValues {
 struct GradientWash: View {
     let gradient: SpaceGradient
     let strength: SpaceStrength
-    @Environment(\.washRoom) private var room
+    /// The share of its strength it is drawn at: less while a swipe mixes
+    /// it with another space's look (WashCrossfade).
+    var weight: Double = 1
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         GeometryReader { geo in
-            let ends = gradient.points(frame: geo.frame(in: .global), room: room)
             let dark = scheme == .dark
-            ZStack {
-                LinearGradient(stops: gradient.stops(strength: strength, dark: dark), startPoint: ends.start, endPoint: ends.end)
-                    .opacity(strength.opacity(dark: dark))
-                if gradient.grain {
-                    Image(nsImage: Grain.tile)
-                        .resizable(resizingMode: .tile)
-                        .opacity(strength.grain(dark: dark))
+            WindowGradient(gradient: gradient, frame: geo.frame(in: .global)) { ends in
+                ZStack {
+                    LinearGradient(stops: gradient.stops(strength: strength, dark: dark), startPoint: ends.start, endPoint: ends.end)
+                        .opacity(strength.opacity(dark: dark) * weight)
+                    if gradient.grain {
+                        Image(nsImage: Grain.tile)
+                            .resizable(resizingMode: .tile)
+                            .opacity(strength.grain(dark: dark) * weight)
+                    }
                 }
             }
         }
@@ -628,7 +690,7 @@ struct SpaceLookPicker: View {
                                 .accessibilityLabel(Text("ui.chosen", bundle: Language.resources))
                         }
                     }
-                    .foregroundStyle(Palette.muted)
+                    .foregroundStyle(Color.secondary)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -678,7 +740,7 @@ struct SpaceLookPicker: View {
         .accessibilityLabel(Text(language.format("gradient.space_look", fallback: "%1$@: %2$@", space.name, language.text("gradient.\(space.lookName)", fallback: space.lookName))))
     }
 
-    /// Subtle, Rich or Vivid, for the colour and the gradient alike, in
+    /// Subtle, Rich, Vivid or Bold, for the colour and the gradient alike, in
     /// the same small segmented row as the gradient's directions. With no
     /// colour there is nothing to strengthen: shown, but not to be had.
     private var strengthControl: some View {
@@ -690,7 +752,7 @@ struct SpaceLookPicker: View {
                 Button { browser.setSpaceStrength(id, to: strength) } label: {
                     Text(strength.name)
                         .font(.system(size: 11, weight: on ? .medium : .regular))
-                        .foregroundStyle(on ? Palette.ink : Palette.muted)
+                        .foregroundStyle(on ? Palette.ink : Color.secondary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 22)
                         .background {
@@ -794,7 +856,9 @@ struct SpaceLookPicker: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(LocalizedStringKey(title), bundle: Language.resources)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Palette.muted)
+                // The popover is Liquid Glass on macOS 26: the system's quiet
+                // ink keeps its contrast over whatever passes behind (#2463).
+                .foregroundStyle(Color.secondary)
             content()
         }
     }

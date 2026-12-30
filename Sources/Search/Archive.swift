@@ -125,23 +125,14 @@ final class Archive: ObservableObject {
     /// is next added; and, with words typed, what has all of them in its
     /// title or address.
     func listed(matching hunt: String = "", now: Date = Date()) -> [Archived] {
+        let words = hunt.lowercased().split(whereSeparator: \.isWhitespace)
         let since = now.addingTimeInterval(-Archive.lasts)
-        let words = hunt.split(whereSeparator: \.isWhitespace)
-        if words.isEmpty {
-            var end = 0
-            while end < tabs.count, tabs[end].closed >= since { end += 1 }
-            return end == tabs.count ? tabs : Array(tabs[..<end])
+        let fresh = tabs.prefix { $0.closed >= since }
+        if words.isEmpty { return Array(fresh) }
+        return fresh.filter { tab in
+            let text = (tab.title + " " + tab.url.absoluteString).lowercased()
+            return words.allSatisfy { text.contains($0) }
         }
-        var out: [Archived] = []
-        for tab in tabs {
-            if tab.closed < since { break }
-            let address = tab.url.absoluteString
-            if words.allSatisfy({ tab.title.range(of: $0, options: .caseInsensitive) != nil
-                                    || address.range(of: $0, options: .caseInsensitive) != nil }) {
-                out.append(tab)
-            }
-        }
-        return out
     }
 
     /// Newest first, a month at most, and no more than the cap.

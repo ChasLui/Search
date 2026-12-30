@@ -1,11 +1,11 @@
 import AppKit
+import Combine
 import Foundation
 import XCTest
 @testable import Search
 
-/// Granular history clearing ranges (The last hour, Today, Today and
-/// yesterday, All history — #1835): clears visits and archived tabs at or
-/// after the cutoff while keeping older visits intact.
+/// History clearing removes visits and archived tabs at or after the
+/// cutoff while keeping older visits intact (#1835).
 @MainActor
 final class ClearHistorySpanTests: XCTestCase {
     private var browsers: [Browser] = []
@@ -13,6 +13,29 @@ final class ClearHistorySpanTests: XCTestCase {
     override class func setUp() {
         TestWorld.enter()
         super.setUp()
+    }
+
+    func testRangeDeletionPublishesOnceAndKeepsOlderPagesOnTheSameHost() throws {
+        let history = History(file: "history-range-\(UUID()).json")
+        defer { history.retire() }
+        history.settleLoad()
+        let cutoff = Date()
+        let old = try XCTUnwrap(URL(string: "https://kept.example/old"))
+        history.take(old, title: "Old", count: 1, last: cutoff.addingTimeInterval(-1))
+        for host in ["kept", "other", "third"] {
+            let url = try XCTUnwrap(URL(string: "https://\(host).example/new"))
+            history.take(url, title: "New", count: 1, last: cutoff)
+        }
+        _ = history.recent()
+        var updates = 0
+        let subscription = history.objectWillChange.sink { updates += 1 }
+        defer { subscription.cancel() }
+        history.forget(since: cutoff)
+        XCTAssertEqual(updates, 1)
+        XCTAssertEqual(history.everything().map(\.url), [old])
+        XCTAssertEqual(history.recent().map(\.url), [old])
+        history.forget(since: cutoff)
+        XCTAssertEqual(updates, 1)
     }
 
     override func tearDown() async throws {
@@ -33,13 +56,15 @@ final class ClearHistorySpanTests: XCTestCase {
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-        // Fixed reference point: 2026-11-30 15:00:00 UTC.
-        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 30, hour: 15, minute: 0)))
+        // Today at 15:00 UTC: the archive keeps a month by the real clock,
+        // so a fixed day stops passing once it is a month old.
+        let today = calendar.startOfDay(for: Date())
+        let now = today.addingTimeInterval(15 * 3600)
 
         let thirtyMinAgo = now.addingTimeInterval(-1800)          // 14:30 today (inside last hour)
         let earlierToday = now.addingTimeInterval(-3 * 3600)      // 12:00 today (outside last hour, inside today)
-        let yesterday = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 18, minute: 0)))
-        let threeDaysAgo = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 10, minute: 0)))
+        let yesterday = today.addingTimeInterval(-6 * 3600)              // 18:00
+        let threeDaysAgo = today.addingTimeInterval((-3 * 24 + 10) * 3600)
 
         let recentURL = URL(string: "https://recent.example/")!
         let todayURL = URL(string: "https://today.example/")!
@@ -90,6 +115,64 @@ final class ClearHistorySpanTests: XCTestCase {
         XCTAssertEqual(History.Span.todayAndYesterday.cutoff(now: now, calendar: calendar),
                        calendar.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 0, minute: 0)))
         XCTAssertNil(History.Span.all.cutoff(now: now, calendar: calendar))
+    }
+
+    func testSpanTitlesMatchMenuOrder() {
+        XCTAssertEqual(History.Span.allCases.map(\.title), [
+            "The last hour", "Today", "Today and yesterday", "Last 24 hours",
+            "Last 7 days", "Last 30 days", "All history", "Custom…",
+        ])
+    }
+
+    func testDayWeekAndMonthCutoffsAcrossDaylightSavingTime() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        // The clock advanced on March 8, between both calendar cutoffs and now.
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 15)))
+        let weekAgo = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 3, day: 2, hour: 15)))
+        let monthAgo = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 2, day: 7, hour: 15)))
+
+        XCTAssertEqual(History.Span.lastDay.cutoff(now: now, calendar: calendar), now.addingTimeInterval(-86_400))
+        XCTAssertEqual(History.Span.lastWeek.cutoff(now: now, calendar: calendar), weekAgo)
+        XCTAssertEqual(History.Span.lastMonth.cutoff(now: now, calendar: calendar), monthAgo)
+    }
+
+    func testCustomRangeClearsFromTheChosenStart() throws {
+        _ = NSApplication.shared
+        let browser = Browser(record: WindowRecord())
+        browsers.append(browser)
+        browser.clearHistory()
+        let now = Date(timeIntervalSince1970: 1_796_049_000)
+        let start = now.addingTimeInterval(-3600)
+        let older = try XCTUnwrap(URL(string: "https://older.example/"))
+        let atStart = try XCTUnwrap(URL(string: "https://at-start.example/"))
+        let recent = try XCTUnwrap(URL(string: "https://recent.example/"))
+        browser.history.record(older, title: "Older", at: start.addingTimeInterval(-1))
+        browser.history.record(atStart, title: "At start", at: start)
+        browser.history.record(recent, title: "Recent", at: now)
+
+        browser.clearHistory(span: .custom, since: start, now: now)
+
+        XCTAssertEqual(browser.history.everything().map(\.url), [older])
+    }
+
+    func testFutureOrMissingCustomStartClearsNothing() throws {
+        _ = NSApplication.shared
+        let browser = Browser(record: WindowRecord())
+        browsers.append(browser)
+        browser.clearHistory()
+        let now = Date(timeIntervalSince1970: 1_796_049_000)
+        let future = now.addingTimeInterval(60)
+        let recent = try XCTUnwrap(URL(string: "https://recent.example/"))
+        let clockAhead = try XCTUnwrap(URL(string: "https://clock-ahead.example/"))
+        browser.history.record(recent, title: "Recent", at: now)
+        browser.history.record(clockAhead, title: "Clock ahead", at: future)
+
+        browser.clearHistory(span: .custom, since: future, now: now)
+        XCTAssertEqual(Set(browser.history.everything().map(\.url)), [recent, clockAhead])
+
+        browser.clearHistory(span: .custom, now: now)
+        XCTAssertEqual(Set(browser.history.everything().map(\.url)), [recent, clockAhead])
     }
 
     /// A partial clear takes the Backups day folders from the cutoff's day

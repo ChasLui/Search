@@ -11,6 +11,10 @@ struct ApplePasswordsCard: View {
     @ObservedObject private var apple = ApplePasswords.shared
     @State private var code = ""
     @FocusState private var typing: Bool
+    private static var fillPrompt: String {
+        let setting = Language.shared.text("settings.passwords.fill.title", fallback: "Fill in sign-ins")
+        return Language.shared.format("apple.fill.prompt", fallback: "Turn on %1$@ in Passwords settings to see Apple Passwords suggestions.", setting)
+    }
 
     var body: some View {
         Group {
@@ -46,12 +50,13 @@ struct ApplePasswordsCard: View {
             if apple.refused {
                 Line(apple.trouble ?? "Not connected", "ui.macos_stops_apple_helper", localizedTitle: true, localizedDetail: true) { EmptyView() }
             } else {
+                let timing = prefs.appleStaysConnected ? Language.shared.text("Once, and again after a restart of your Mac", fallback: "Once, and again after a restart of your Mac") : Language.shared.text("Once per launch of Search", fallback: "Once per launch of Search")
+                let suggestions = prefs.fillsPasswords
+                    ? Language.shared.text("You can also connect under a sign-in box when you first need an account.", fallback: "You can also connect under a sign-in box when you first need an account.")
+                    : Self.fillPrompt
                 Line(ApplePasswords.title(state: apple.state, trouble: apple.trouble, connecting: apple.connecting),
-                     prefs.appleStaysConnected
-                        ? language.text("apple_passwords.connect.stays_detail", fallback: "Your Mac shows a code, and you type it here. Once, and again after a restart of your Mac, and only when you first want an account: under a sign-in box, Connect Apple Passwords… asks for it there.")
-                        : language.text("ui.your_mac_shows_a_code_and_you_type_it_here_once_per_lau", fallback: "Your Mac shows a code, and you type it here. Once per launch of Search, and only when you first want an account: under a sign-in box, Connect Apple Passwords… asks for it there."),
-                     localizedTitle: true) {
-                    Pill("ui.connect") { Task { await apple.connect() } }
+                     language.format("apple.pair.details", fallback: "Your Mac shows a code, and you type it here. %1$@. %2$@", timing, suggestions), localizedTitle: true) {
+                    Pill("Connect…") { Task { await apple.connect() } }
                         .disabled(apple.state == .starting)
                 }
             }
@@ -63,14 +68,33 @@ struct ApplePasswordsCard: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 12)
         case .paired:
-            Line("ui.connected",
-                 apple.kept && prefs.appleStaysConnected
-                    ? language.text("apple_passwords.connected.stays_detail", fallback: "Until you disconnect or restart your Mac. Accounts show under sign-in boxes, marked Apple Passwords; macOS may ask for Touch ID before one is filled.")
-                    : language.text("ui.until_search_quits_accounts_show_under_sign_in_boxes_ma", fallback: "Until Search quits. Accounts show under sign-in boxes, marked Apple Passwords; macOS may ask for Touch ID before one is filled."),
-                 localizedTitle: true) {
-                Pill("ui.disconnect") { apple.disconnect() }
+            if apple.keptFromNextConnect {
+                // Stay connected turned on after this pairing was made: it
+                // still ends with Search, so the row says so, and offers the
+                // one way to keep it (reported by email, 8 Dec).
+                Line(language.text("Connected", fallback: "Connected"), Self.connectedDetail(kept: false, fromNextConnect: true, fillsPasswords: prefs.fillsPasswords)) {
+                    HStack(spacing: 6) {
+                        Pill("Connect again") { Task { await apple.reconnect() } }
+                        Pill("Disconnect") { apple.disconnect() }
+                    }
+                }
+            } else {
+                Line(language.text("Connected", fallback: "Connected"), Self.connectedDetail(kept: apple.kept && prefs.appleStaysConnected, fillsPasswords: prefs.fillsPasswords)) {
+                    Pill("Disconnect") { apple.disconnect() }
+                }
             }
         }
+    }
+
+    static func connectedDetail(kept: Bool, fromNextConnect: Bool = false, fillsPasswords: Bool) -> String {
+        let duration = kept ? Language.shared.text("Until you disconnect or restart your Mac", fallback: "Until you disconnect or restart your Mac")
+            : fromNextConnect
+            ? Language.shared.text("Until Search quits: this connection was made before Stay connected was on. Connect again once, with a new code, to stay connected after Search quits", fallback: "Until Search quits: this connection was made before Stay connected was on. Connect again once, with a new code, to stay connected after Search quits")
+            : Language.shared.text("Until Search quits", fallback: "Until Search quits")
+        let suggestions = fillsPasswords
+            ? Language.shared.text("Accounts show under sign-in boxes, marked Apple Passwords. macOS may ask for Touch ID before filling.", fallback: "Accounts show under sign-in boxes, marked Apple Passwords. macOS may ask for Touch ID before filling.")
+            : fillPrompt
+        return Language.shared.format("apple.connected.details", fallback: "%1$@. %2$@", duration, suggestions)
     }
 
     private func send() {

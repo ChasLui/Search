@@ -360,11 +360,7 @@ struct TranslateMenu: View {
         .frame(width: 296, alignment: .leading)
         .popoverGround()
         .task(id: prefs.translateEngine) {
-            var appleSupported: [String] = []
-            if #available(macOS 15, *) {
-                let supported = await LanguageAvailability().supportedLanguages
-                appleSupported = Array(Set(supported.map(PageTranslator.code)))
-            }
+            let appleSupported = await PageTranslator.supportedCodes()
             quickLanguages = TranslateLanguages.merged(for: prefs.translateEngine, appleSupported: appleSupported)
         }
     }
@@ -394,12 +390,44 @@ struct TranslateMenu: View {
 // MARK: - Settings controls
 
 /// Lists always-translated languages and per-site Always/Never rules under Settings › Browsing › Pages.
+struct AutomaticTranslationControl: View {
+    @ObservedObject private var language = Language.shared
+    @ObservedObject var prefs: Preferences
+    @State private var languages: [String] = []
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if prefs.automaticTranslation {
+                Menu {
+                    ForEach(languages, id: \.self) { code in
+                        Toggle(PageTranslator.displayName(code), isOn: Binding(
+                            get: { prefs.translateAlways.contains(code) },
+                            set: { on in
+                                if on { prefs.translateAlways.insert(code) }
+                                else { prefs.translateAlways.remove(code) }
+                            }
+                        ))
+                    }
+                } label: {
+                    Text(prefs.translateAlways.isEmpty ? language.text("translate.choose_languages", fallback: "Choose Languages…") : language.format("translate.languages_count", fallback: "Languages (%ld)", prefs.translateAlways.count))
+                }
+                .fixedSize()
+                .disabled(languages.isEmpty)
+                .task(id: prefs.translateEngine) {
+                    languages = TranslateLanguages.merged(for: prefs.translateEngine, appleSupported: await PageTranslator.supportedCodes())
+                }
+            }
+            Switch(on: $prefs.automaticTranslation)
+        }
+    }
+}
+
 struct TranslateLanguageList: View {
     @ObservedObject private var language = Language.shared
     @ObservedObject var prefs: Preferences
 
     var body: some View {
-        ForEach(prefs.translateAlways.sorted(), id: \.self) { code in
+        ForEach(prefs.automaticTranslation ? prefs.translateAlways.sorted() : [], id: \.self) { code in
             Rule()
             Line(language.format("translate.always", fallback: "Always translate %1$@", PageTranslator.displayName(code)),
                  language.format("translate.always_detail", fallback: "Pages in %1$@ are translated as they open", PageTranslator.displayName(code))) {
@@ -443,11 +471,7 @@ struct TranslateTargetPicker: View {
         .pickerStyle(.menu)
         .fixedSize()
         .task(id: prefs.translateEngine) {
-            var appleSupported: [String] = []
-            if #available(macOS 15, *) {
-                let supported = await LanguageAvailability().supportedLanguages
-                appleSupported = Array(Set(supported.map(PageTranslator.code)))
-            }
+            let appleSupported = await PageTranslator.supportedCodes()
             languages = TranslateLanguages.merged(for: prefs.translateEngine, appleSupported: appleSupported)
         }
     }

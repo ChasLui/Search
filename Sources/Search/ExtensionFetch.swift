@@ -60,11 +60,11 @@ enum ExtensionFetch {
 
     /// The extension's own grant for this address, as Chrome's same-site
     /// rule reads it: explicit, or by its manifest.
-    static func granted(_ url: URL, to context: WKWebExtensionContext) -> Bool {
+    static func granted(_ url: URL, to context: WKWebExtensionContext, allowDeclaredLoopback: Bool = true) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
         let status = context.permissionStatus(for: url)
         if status == .grantedExplicitly || status == .grantedImplicitly { return true }
-        return loopback(url) && declares(url, in: context.webExtension.manifest)
+        return allowDeclaredLoopback && loopback(url) && declares(url, in: context.webExtension.manifest)
     }
 
     private nonisolated static let loopbackPatternRegex = try! NSRegularExpression(pattern: #"^(\*|https?)://(localhost|127\.0\.0\.1|\[::1\]):(\d{1,5}|\*)/"#)
@@ -94,6 +94,18 @@ enum ExtensionFetch {
 
     private final class SessionRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private let lock = NSLock()
+        private let xhr: Bool
+
+        init(xhr: Bool) {
+            self.xhr = xhr
+        }
+
+        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            let refuse = xhr && challenge.protectionSpace.authenticationMethod != NSURLAuthenticationMethodServerTrust
+            completionHandler(refuse ? .cancelAuthenticationChallenge : .performDefaultHandling, nil)
+        }
+
         private var active: [ObjectIdentifier: FetchTask] = [:]
 
         nonisolated func register(_ fetchTask: FetchTask, for task: URLSessionTask) {
@@ -157,19 +169,21 @@ enum ExtensionFetch {
         }
     }
 
-    private nonisolated static let router = SessionRouter()
+    private nonisolated static let router = SessionRouter(xhr: false)
+    private nonisolated static let xhrRouter = SessionRouter(xhr: true)
 
-    private static func sharedSession() -> URLSession {
-        ProxyNetwork.kept("extension-fetch") {
+    private static func sharedSession(for profile: UUID, xhr: Bool) -> URLSession {
+        ProxyNetwork.kept(xhr ? "extension-xhr" : "extension-fetch", for: profile) {
             let configuration = URLSessionConfiguration.ephemeral
+            if xhr { configuration.urlCredentialStorage = nil }
             configuration.httpShouldSetCookies = false
             configuration.httpCookieAcceptPolicy = .never
             configuration.httpCookieStorage = nil
             configuration.urlCache = nil
             configuration.httpMaximumConnectionsPerHost = 16
             configuration.timeoutIntervalForRequest = 24 * 3600
-            ProxyNetwork.stamp(configuration)
-            return URLSession(configuration: configuration, delegate: router, delegateQueue: delegateQueue)
+            ProxyNetwork.stamp(configuration, for: profile)
+            return URLSession(configuration: configuration, delegate: xhr ? xhrRouter : router, delegateQueue: delegateQueue)
         }
     }
 
@@ -231,8 +245,8 @@ enum ExtensionFetch {
 
     /// The store whose cookies go: that of the windows the request can
     /// belong to — the ones whose side panel shows the extension, else every
-    /// window — only when they all share one. One controller serves every
-    /// profile, and a worker doesn't say which window it is for: with
+    /// window — only when they all share one. A shared controller serves several
+    /// profiles, and a worker doesn't say which window it is for: with
     /// windows of different profiles or spaces open, it isn't known whose
     /// sign-in to send, and nothing is ("pass"). The extension's popup does:
     /// the window it was opened from, as Chrome sends the popup's profile's
@@ -240,14 +254,15 @@ enum ExtensionFetch {
     /// Amazon" found Amazon signed out and did nothing (idea 1045). Never a
     /// private tab's store: panelStore never returns one.
     static func store(for context: WKWebExtensionContext, popup: Bool = false) -> WKWebsiteDataStore? {
-        if popup, let browser = ExtensionPopup.shared.browser(for: context.uniqueIdentifier) {
+        guard let owner = Extensions.owner(of: context) else { return nil }
+        if popup, ExtensionPopup.shared.owner === owner, let browser = ExtensionPopup.shared.browser(for: context.uniqueIdentifier) {
             return browser.panelStore(browser.spaceID)
         }
-        let showing = Browsers.all.filter { browser in
+        let showing = owner.browsers.filter { browser in
             if browser.sidePanelShown, case .page(let id, _, _)? = browser.sidePanel { return id == context.uniqueIdentifier }
             return false
         }
-        let candidates = showing.isEmpty ? Browsers.all : showing
+        let candidates = showing.isEmpty ? owner.browsers : showing
         return only(candidates.map { $0.panelStore($0.spaceID) })
     }
 
@@ -263,11 +278,28 @@ enum ExtensionFetch {
     /// aside. Never a partitioned one: its partition is another site's top
     /// level, never this request's.
     nonisolated static func sends(_ cookie: HTTPCookie, to url: URL, at now: Date) -> Bool {
-        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
-        guard domainMatches(host, cookie.domain) else { return false }
+        guard let request = CookieRequest(url) else { return false }
+        return sends(cookie, to: request, at: now)
+    }
+
+    struct CookieRequest {
+        let host: String
+        let path: String
+        let https: Bool
+
+        init?(_ url: URL) {
+            guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+            self.host = host
+            path = ExtensionFetch.rawPath(url)
+            https = url.scheme?.lowercased() == "https"
+        }
+    }
+
+    nonisolated static func sends(_ cookie: HTTPCookie, to request: CookieRequest, at now: Date) -> Bool {
+        guard domainMatches(request.host, cookie.domain) else { return false }
+        if cookie.isSecure && !request.https { return false }
         if let expires = cookie.expiresDate, expires <= now { return false }
-        if cookie.isSecure && url.scheme?.lowercased() != "https" { return false }
-        guard pathMatches(rawPath(url), cookie.path) else { return false }
+        guard pathMatches(request.path, cookie.path) else { return false }
         return !partitioned(cookie)
     }
 
@@ -280,6 +312,9 @@ enum ExtensionFetch {
     /// RFC 6265 domain-match: a host-only cookie (no leading dot) is its host
     /// alone; a domain cookie its domain and every name under it.
     nonisolated static func domainMatches(_ host: String, _ cookieDomain: String) -> Bool {
+        // Too long to match, told without lowercasing it. Plain ASCII only:
+        // another letter can grow shorter in lowercase.
+        if cookieDomain.utf8.count > host.utf8.count + 1, cookieDomain.utf8.allSatisfy({ $0 < 0x80 }) { return false }
         let domain = cookieDomain.lowercased()
         guard domain.hasPrefix(".") else { return host == domain }
         let bare = domain.dropFirst()
@@ -1449,6 +1484,15 @@ enum ExtensionFetch {
             && (a.port ?? defaultPort(a)) == (b.port ?? defaultPort(b))
     }
 
+    /// Only TLS or a local development server can use the embedded XHR
+    /// transport. A redirect must not downgrade an HTTPS request, even when
+    /// the destination is local and granted: a 307/308 can keep the body.
+    nonisolated static func allowsEmbeddedXHR(_ url: URL, from previous: URL? = nil) -> Bool {
+        guard url.user == nil, url.password == nil else { return false }
+        if url.scheme?.lowercased() == "https" { return true }
+        return previous?.scheme?.lowercased() != "https" && loopback(url)
+    }
+
     nonisolated private static func defaultPort(_ url: URL) -> Int { url.scheme?.lowercased() == "https" ? 443 : 80 }
 
     /// A redirect's next request: across origins, only what follows.
@@ -1865,6 +1909,8 @@ enum ExtensionFetch {
         private var task: URLSessionDataTask?
         private var store: WKWebsiteDataStore?
         private var mode = "follow"
+        private var xhr = false
+        private var xhrAuthorization: String?
         private var tell: String?
         private var popup = false
         private var redirected = false
@@ -1884,21 +1930,29 @@ enum ExtensionFetch {
             self.streamBuffer = StreamBuffer(owner: self)
         }
 
+        private func permits(_ url: URL, in context: WKWebExtensionContext) -> Bool {
+            context.isLoaded && (!xhr || ExtensionFetch.allowsEmbeddedXHR(url))
+                && ExtensionFetch.granted(url, to: context, allowDeclaredLoopback: !xhr)
+        }
+
         func start(with message: [String: Any]) {
             mode = message["redirect"] as? String ?? "follow"
+            xhr = message["xhr"] as? Bool == true
             let method = message["method"] as? String ?? "GET"
             guard ExtensionFetch.allowed(method: method) else { return fail() }
             guard ExtensionFetch.on, let context,
-                  let address = message["url"] as? String, let url = URL(string: address),
-                  ExtensionFetch.granted(url, to: context),
+                   let address = message["url"] as? String, let url = URL(string: address),
+                   permits(url, in: context),
                   ["follow", "manual", "error"].contains(mode)
             else {
                 ExtensionFetch.note(["pass": message["url"] as? String ?? "", "extension": context?.uniqueIdentifier ?? ""])
                 return pass()
             }
             popup = message["popup"] as? Bool == true
-            let store = ExtensionFetch.store(for: context, popup: popup)
-            guard store != nil || ExtensionFetch.loopback(url) else {
+            // An embedded XHR has no trusted frame-to-store association.
+            // Never pick a store for it or use the worker's loopback exception.
+            let store = xhr ? nil : ExtensionFetch.store(for: context, popup: popup)
+            guard xhr || store != nil || ExtensionFetch.loopback(url) else {
                 ExtensionFetch.note(["pass": address, "extension": context.uniqueIdentifier])
                 return pass()
             }
@@ -1911,6 +1965,7 @@ enum ExtensionFetch {
             }
             request.setValue(origin, forHTTPHeaderField: "Origin")
             if let agent = message["userAgent"] as? String { request.setValue(agent, forHTTPHeaderField: "User-Agent") }
+            if xhr && request.value(forHTTPHeaderField: "Authorization")?.isEmpty != false { return pass() }
             let bodyText = message["bodyText"] as? String
             let bodyBase64 = bodyText == nil ? (message["body"] as? String) : nil
             if context.hasPermission(.webRequest), let tell = message["tell"] as? String, ["sent", "headers", "extra"].contains(tell) {
@@ -1932,11 +1987,13 @@ enum ExtensionFetch {
                 await self.applyHeaderRules(to: &request)
                 await self.sign(&request)
                 guard !self.ended else { return }
+                guard let context = self.context, self.permits(url, in: context) else { return self.fail() }
+                if self.xhr { self.xhrAuthorization = request.value(forHTTPHeaderField: "Authorization") }
                 self.tellSent(request)
-                let urlSession = ExtensionFetch.sharedSession()
+                let urlSession = ExtensionFetch.sharedSession(for: Extensions.owner(of: context)?.profile ?? Profile.personalID, xhr: self.xhr)
                 let dataTask = urlSession.dataTask(with: request)
                 self.task = dataTask
-                ExtensionFetch.router.register(self, for: dataTask)
+                (self.xhr ? ExtensionFetch.xhrRouter : ExtensionFetch.router).register(self, for: dataTask)
                 dataTask.resume()
             }
         }
@@ -1959,8 +2016,8 @@ enum ExtensionFetch {
             }
             guard let changes else {
                 ExtensionFetch.note(["ruleHeadersTimedOut": url.absoluteString])
-                if let id = context?.uniqueIdentifier {
-                    Extensions.shared.noteError("declarativeNetRequest: header rules took too long to match \(url.host ?? "") and weren't applied", for: id)
+                if let context {
+                    Extensions.owner(of: context)?.noteError("declarativeNetRequest: header rules took too long to match \(url.host ?? "") and weren't applied", for: context.uniqueIdentifier)
                 }
                 return
             }
@@ -2009,16 +2066,24 @@ enum ExtensionFetch {
                     }
                     return handler(nil)
                 }
-                guard let next = request.url, let context = self.context, ExtensionFetch.granted(next, to: context) else {
+                guard let next = request.url, let context = self.context, self.permits(next, in: context),
+                      !self.xhr || ExtensionFetch.allowsEmbeddedXHR(next, from: response.url) else {
                     ExtensionFetch.note(["redirectRefused": request.url?.absoluteString ?? ""])
                     self.stopped = true
                     self.fail()
                     return handler(nil)
                 }
                 var hop = ExtensionFetch.hop(request, from: response.url)
+                // CFNetwork removes Authorization even on a same-origin
+                // redirect. Restore only what we sent to that same origin.
+                if self.xhr && ExtensionFetch.sameOrigin(response.url, next) {
+                    hop.setValue(self.xhrAuthorization, forHTTPHeaderField: "Authorization")
+                }
                 await self.applyHeaderRules(to: &hop)
                 await self.sign(&hop)
                 guard !self.ended else { return handler(nil) }
+                guard self.permits(next, in: context) else { self.fail(); return handler(nil) }
+                if self.xhr { self.xhrAuthorization = hop.value(forHTTPHeaderField: "Authorization") }
                 self.tellSent(hop)
                 self.redirected = true
                 handler(hop)
@@ -2118,7 +2183,7 @@ enum ExtensionFetch {
             ended = true
             streamBuffer.stop()
             if let task {
-                ExtensionFetch.router.unregister(task)
+                (xhr ? ExtensionFetch.xhrRouter : ExtensionFetch.router).unregister(task)
                 task.cancel()
             }
             task = nil

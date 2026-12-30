@@ -24,13 +24,13 @@ struct AgentBar: View {
     var body: some View {
         Group {
             // Which window it asked in is the session's to say, once it has
-            // said hello: watched there, not here.
-            if let session = agents.session {
+            // said hello: watched there, not here. One question at a time.
+            ForEach(agents.sessions) { session in
                 AgentSessionBar(session: session, browser: browser)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(Motion.settle, value: agents.session?.id)
+        .animation(Motion.settle, value: agents.sessions.map(\.id))
     }
 }
 
@@ -48,16 +48,25 @@ private struct AgentSessionBar: View {
 /// Connected, in the chrome: a card at the foot of the column, drawn as
 /// "Update ready" is (`.row`), a mark there when the column is icons only
 /// (`.icon`), or a pill at the far end of the strip, as the update's
-/// (`.door`). Each with Stop.
+/// (`.door`). One for each agent allowed in the window, each with the Stop
+/// for that agent alone.
 struct AgentStatus: View {
     enum Style { case row, icon, door }
     @ObservedObject var browser: Browser
     let style: Style
+    /// Between one agent's and the next's.
+    var spacing: CGFloat = 2
     @ObservedObject private var agents = AgentControl.shared
 
     var body: some View {
-        if let session = agents.session, session.browser === browser {
-            AgentStatusFace(session: session, style: style, prefs: browser.prefs)
+        let shown = agents.shown(in: browser)
+        if !shown.isEmpty {
+            let faces = ForEach(shown) { AgentStatusFace(session: $0, style: style, prefs: browser.prefs) }
+            if style == .door {
+                HStack(spacing: spacing) { faces }
+            } else {
+                VStack(spacing: spacing) { faces }
+            }
         }
     }
 
@@ -78,13 +87,13 @@ private struct AgentStatusFace: View {
         if session.consent.state == .allowed {
             switch style {
             case .icon:
-                Button { AgentControl.shared.stopSession() } label: {
+                Button { AgentControl.shared.stopSession(session) } label: {
                     Image(systemName: "stop.circle")
                         .font(.system(size: 13))
                         .foregroundStyle(Palette.muted)
                         .frame(width: 28, height: 28)
                         .contentShape(Rectangle())
-                        .background(ClickSpot { AgentControl.shared.stopButton = $0 })
+                        .background(ClickSpot { [session] in session.stopButton = $0 })
                 }
                 .buttonStyle(.plain)
                 .shortcutHelp(language.format("agent.click_to_stop", fallback: "%1$@. Click to stop it.", AgentWords.short(session)), "file.stopAgent")
@@ -101,8 +110,8 @@ private struct AgentStatusFace: View {
     }
 
     private var stop: some View {
-        CardButton(title: language.text("ui.stop", fallback: "Stop"), act: { AgentControl.shared.stopSession() }) {
-            ClickSpot { AgentControl.shared.stopButton = $0 }
+        CardButton(title: language.text("ui.stop", fallback: "Stop"), act: { [session] in AgentControl.shared.stopSession(session) }) {
+            ClickSpot { [session] in session.stopButton = $0 }
         }
         .shortcutHelp(language.text("ui.disconnect_it_its_tabs_stay_where_they_are", fallback: "Disconnect it. Its tabs stay where they are."), "file.stopAgent")
     }
@@ -153,10 +162,10 @@ private struct AgentStatusFace: View {
 
     private var words: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(session.client)
+            Text(session.displayName)
+                .truncationMode(.middle)
                 .font(.system(size: prefs.sideTitle))
                 .lineLimit(1)
-                .truncationMode(.tail)
                 .foregroundStyle(hovering ? Palette.ink.opacity(0.7) : Palette.muted)
             if session.auto { always }
         }
@@ -166,7 +175,8 @@ private struct AgentStatusFace: View {
     private var pill: some View {
         HStack(spacing: 4) {
             mark.font(.system(size: 10, weight: .medium))
-            Text(session.client)
+            Text(session.displayName)
+                .truncationMode(.middle)
                 .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
                 .foregroundStyle(hovering ? Palette.ink : Palette.ink.opacity(0.75))
@@ -186,6 +196,33 @@ private struct AgentStatusFace: View {
         .onHover { hovering = $0 }
         .help(language.format("agent.banner_help", fallback: "%1$@. Stop disconnects it; its tabs stay.", AgentWords.short(session)))
         .animation(Motion.quick, value: hovering)
+    }
+}
+
+/// Subscribe only on agent tabs. After Stop the original hollow mark
+/// remains, but the tab no longer belongs to a connected session.
+struct AgentTabName: View {
+    let tab: Tab
+    let colour: Color
+    @ObservedObject private var agents = AgentControl.shared
+
+    var body: some View {
+        if let session = agents.owner(of: tab) {
+            let name = session.displayName
+            Text(name)
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(colour)
+                .frame(maxWidth: 76)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 2)
+                .padding(.horizontal, 5)
+                .background(colour.opacity(0.09), in: Capsule())
+                // The name is its own word; the program is macOS's.
+                .help("\(name)\n\(session.program)")
+                .accessibilityLabel("Agent \(name)")
+        }
     }
 }
 
@@ -221,16 +258,18 @@ struct AgentMark: View {
     }
 }
 
-/// File › Stop Agent: there while one is connected.
+/// File › Stop Agent: there while one is connected, and stopping every
+/// one when there are several; each card's or pill's Stop is for its own.
 struct StopAgentMenuItem: View {
     @ObservedObject private var agents = AgentControl.shared
 
     var body: some View {
-        Button(agents.shownIn == nil ? "Stop Agent" : "Stop \(agents.session?.client ?? "Agent")") {
+        let allowed = agents.allowed
+        Button(allowed.count > 1 ? "Stop All Agents" : "Stop \(allowed.first?.client ?? "Agent")") {
             AgentControl.shared.stopSession()
         }
         .shortcut("file.stopAgent")
-        .disabled(agents.shownIn == nil)
+        .disabled(allowed.isEmpty)
     }
 }
 
@@ -239,14 +278,14 @@ enum AgentWords {
     @MainActor
     static func line(_ session: AgentSession) -> String {
         session.busy
-            ? Language.shared.format("agent.is_using", fallback: "%@ is using Search", session.client)
-            : Language.shared.format("agent.idle", fallback: "%@, idle", session.client)
+            ? Language.shared.format("agent.is_using", fallback: "%@ is using Search", session.displayName)
+            : Language.shared.format("agent.idle", fallback: "%@, idle", session.displayName)
     }
 
     /// Said for a few seconds once let in without asking.
     @MainActor
     static func admitted(_ session: AgentSession) -> String {
-        Language.shared.format("agent.let_in", fallback: "%@ let in automatically", session.client)
+        Language.shared.format("agent.let_in", fallback: "%@ let in automatically", session.displayName)
     }
 
     /// In the strip, where there is room for one short line.
@@ -312,14 +351,25 @@ struct AgentQuestion: View {
             }
             HStack(spacing: 12) {
                 Spacer(minLength: 8)
-                Button { AgentControl.shared.answer(allow: false, event: NSApp.currentEvent) } label: {
+                // This one and every agent waiting its turn, and nobody new
+                // for a few seconds: always there, for a client that asks
+                // again each time it is told no.
+                Button { AgentControl.shared.answer(session, allow: false, all: true, event: NSApp.currentEvent) } label: {
+                    Text(Language.shared.text("Don't Allow All", fallback: "Don't Allow All"))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                        .background(ClickSpot { AgentControl.shared.refuseAllButton = $0 })
+                }
+                .help(Language.shared.text("Refuse this agent and every one waiting to ask, and take no new ones for a few seconds.", fallback: "Refuse this agent and every one waiting to ask, and take no new ones for a few seconds."))
+                Button { AgentControl.shared.answer(session, allow: false, event: NSApp.currentEvent) } label: {
                     Text("ui.don_t_allow_6c13f8", bundle: Language.resources)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .contentShape(Rectangle())
                         .background(ClickSpot { AgentControl.shared.refuseButton = $0 })
                 }
-                Button { AgentControl.shared.answer(allow: true, event: NSApp.currentEvent) } label: {
+                Button { AgentControl.shared.answer(session, allow: true, event: NSApp.currentEvent) } label: {
                     Text("ui.allow", bundle: Language.resources)
                         .foregroundStyle(Palette.ground)
                         .padding(.horizontal, 12)

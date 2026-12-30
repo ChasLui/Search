@@ -260,6 +260,89 @@ enum Address {
         return parts.url
     }
 
+    /// Bare youtube.com redirects every GET to www.youtube.com, and after that
+    /// redirect YouTube can render the homepage as signed out (showing the EU
+    /// cookie consent dialog until Reject forwards to www.youtube.com, where
+    /// the session is signed in). Opening www.youtube.com directly avoids the
+    /// redirect for bookmarks, pins, Home tiles, links and typed addresses.
+    /// Only the bare apex host — subdomains (music., m., studio., accounts.)
+    /// are left untouched.
+    static func canonical(_ url: URL) -> URL? {
+        guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              url.host()?.lowercased() == "youtube.com", url.port == nil,
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return nil }
+        parts.scheme = "https"
+        parts.host = "www.youtube.com"
+        return parts.url
+    }
+
+    private static func looksLikeHost(_ host: String) -> Bool {
+        if host == "localhost" { return true }
+
+        if InternationalDomain.available, InternationalDomain.isInternational(host) {
+            guard let name = InternationalDomain.ascii(host) else { return false }
+            let labels = name.split(separator: ".")
+            guard labels.count >= 2, let tld = labels.last else { return false }
+            return tld.hasPrefix("xn--") || (tld.count >= 2 && tld.allSatisfy(\.isLetter))
+        }
+
+        // Four numbers is an address on the local network as often as not.
+        let numbers = host.split(separator: ".", omittingEmptySubsequences: false)
+        if numbers.count == 4, numbers.allSatisfy({ UInt8($0) != nil }) { return true }
+
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        guard labels.allSatisfy({ label in
+            !label.isEmpty
+                && !label.hasPrefix("-")
+                && !label.hasSuffix("-")
+                && label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+        }) else { return false }
+
+        // The last label carries the weight: a dotted thing ending in letters is
+        // a domain, a dotted thing ending in digits is a version number.
+        let tld = labels[labels.count - 1]
+        return tld.count >= 2 && tld.allSatisfy { $0.isLetter }
+    }
+
+    /// What an address line shows. Change only the host's spelling, keeping
+    /// ports, path escapes, and the URL used for navigation and copying intact.
+    static func displayed(_ page: URL, siteOnly: Bool = false) -> String {
+        let full = page.absoluteString
+        if siteOnly, let host = URL(string: full)?.host(), !host.isEmpty {
+            let site = withoutWWW(InternationalDomain.displayed(host) ?? host)
+            let scheme = page.scheme?.lowercased()
+            guard let port = page.port, (scheme != "http" || port != 80),
+                  (scheme != "https" || port != 443) else { return site }
+            let name = site.contains(":") && !site.hasPrefix("[") ? "[\(site)]" : site
+            return "\(name):\(port)"
+        }
+        guard page.scheme?.lowercased() == "https" || page.scheme?.lowercased() == "http",
+              full.range(of: "xn--", options: .caseInsensitive) != nil,
+              let parts = URLComponents(url: page, resolvingAgainstBaseURL: true),
+              parts.user == nil, parts.password == nil,
+              let address = parts.string, address == full, let range = parts.rangeOfHost,
+              let host = InternationalDomain.displayed(String(address[range])) else { return full }
+        let shown = address.replacingCharacters(in: range, with: host)
+        // The text is also editable. Use Unicode only if sending it back
+        // through Foundation keeps the exact URL.
+        return URL(string: shown)?.absoluteString == full ? shown : full
+    }
+
+    static func withoutCredentials(_ page: URL) -> URL? {
+        guard var parts = URLComponents(url: page, resolvingAgainstBaseURL: false),
+              parts.user != nil || parts.password != nil else { return page }
+        parts.user = nil
+        parts.password = nil
+        return parts.url
+    }
+
+    /// A page's address as the field shows it for editing: something that,
+    /// sent as it is, goes back to the same page. The scheme is left off only
+    /// when the field would put that very scheme back, and a bare "/" only
+    /// when nothing follows it — a port, a query, a fragment, plain http to
+    /// somewhere that isn't this Mac or the local network, all stay.
     static func editable(_ page: URL) -> String {
         let full = page.absoluteString
         guard let scheme = page.scheme else { return full }
@@ -314,7 +397,7 @@ enum Address {
                 }
                 scan = fullUTF8.index(after: scan)
             }
-            if cleanASCII && !hasSchemeSep && !headHasAt && shortStart < fullUTF8.endIndex && fullUTF8[shortStart] != 0x5B {
+            if cleanASCII && !full.lowercased().contains("xn--") && !hasSchemeSep && !headHasAt && shortStart < fullUTF8.endIndex && fullUTF8[shortStart] != 0x5B {
                 let shortSlice = full[shortStart...]
                 let shortString = String(shortSlice)
                 if !hasASCIIPrefix(shortString, "about:") && !hasASCIIPrefix(shortString, "data:") {
@@ -333,7 +416,8 @@ enum Address {
             }
         }
 
-        let short = String(full[shortStart...])
+        let shown = displayed(page)
+        let short = String(shown.dropFirst(scheme.count + 3))
         if page.path() == "/", page.query() == nil, page.fragment() == nil, short.hasSuffix("/") {
             let bare = String(short.dropLast())
             if let back = url(from: bare), back.absoluteString == full || back.absoluteString + "/" == full {
@@ -343,7 +427,7 @@ enum Address {
         if let back = url(from: short), back.absoluteString == full || back.absoluteString + "/" == full {
             return short
         }
-        return full
+        return shown
     }
 
     static func copied(_ text: String, selection: NSRange, from page: URL?) -> String? {
@@ -360,7 +444,7 @@ enum Address {
     /// with the parts nobody reads taken off.
     static func pretty(_ url: URL) -> String {
         guard let host = url.host() else { return url.absoluteString }
-        let bare = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        let bare = withoutWWW(InternationalDomain.displayed(host) ?? host)
         let path = url.path()
         return path.isEmpty || path == "/" ? bare : bare + path
     }

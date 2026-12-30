@@ -15,7 +15,8 @@ Checked here, with Settings › Profiles in one window on:
   first one's place — same frame, the column folded as it was — and tucks
   the first out of the Window menu; its sign-ins stay its own;
 - back from the menu: the first window again, its page never reloaded;
-- a swipe past the last space goes on to the next profile, and back;
+- a stroke from the last space makes the next profile's window out of
+  sight; a swipe past it goes on to that profile, and back;
 - the profile badge's choice does the same;
 - a relaunch brings the merged window back as one, the profile you were in
   in front;
@@ -116,12 +117,27 @@ def main():
         t.ok("every profile's spaces, under each profile's name",
              menu[:4] == [("Personal", "", True), ("Personal", "1", False), ("Raycast", "", True), ("Raycast", "2", False)], menu[:6])
         t.ok("⌃ keys count through them all", s["every"] == ["Personal", "Raycast"], s["every"])
+        # Nothing of another profile drawn past the last space (Browser.drawsBeyond).
+        t.ok("past Personal's last space nothing of Raycast's is drawn", not s["beyond"], s["beyond"])
+        # Personal's frame set first: Raycast's window, made out of sight
+        # by the stroke below, is made at it. A hidden probe doesn't set a
+        # window's frame on a switch as the app does (OneWindow.bring).
+        c({"do": "windows", "action": "frame", "n": 1, "frame": [120, 140, 1000, 700]})
+        # A stroke setting off from the last space makes Raycast's window,
+        # out of sight, before any switch (Browser.makeBeyond).
+        space("hold", dx=10)
+        space("release")
+        time.sleep(0.6)
+        off_screen(t, "a stroke from the last space")
+        ws = windows()
+        p, r = by_profile(ws, "Personal"), by_profile(ws, "Raycast")
+        t.ok("a stroke from the last space makes Raycast's window, tucked", r and r["tucked"] and not r["inWindowMenu"], ws)
+        t.ok("Personal's still in front", p and not p["tucked"] and p["space"] == "Personal", p)
 
         print("— a space of another profile")
         open_tab(f"{SITE}/set?v=personal")
         open_tab(f"{SITE}/keep-personal")
         t.ok("Personal's page loaded once", hits.get("/keep-personal") == 1, hits)
-        c({"do": "windows", "action": "frame", "n": 1, "frame": [120, 140, 1000, 700]})
         c({"do": "ui", "folded": True})
         time.sleep(0.4)
         space("go", index=2)  # ⌃2
@@ -157,8 +173,25 @@ def main():
         print("— swipes")
         c({"do": "ui", "folded": False})
         time.sleep(0.3)
+        print("— the colour, once the fingers let go")
+        space("colour", window=2, colour=1)  # Raycast's space: Blue
+        space("colour", window=1, colour=2)  # Personal's: Green
+        time.sleep(0.3)
+        t.ok("at rest, nothing mixed", space("list", window=1)["mix"] == "", space("list", window=1)["mix"])
+        space("hold", window=1, dx=-70)  # far enough to go, in the column or the bar
+        space("release", window=1)
+        time.sleep(1.2)
+        rs = space("list", window=2)
+        t.ok("let go: Raycast's window wears its Blue, nothing left mixed",
+             rs["wash"] == "Blue" and rs["mix"] == "", (rs["wash"], rs["mix"]))
+        space("swipe", window=2, dx=120)
+        time.sleep(1.2)
+        t.ok("nothing of Raycast's drawn past Personal's last space", not space("list", window=1)["beyond"])
         space("swipe", window=1, dx=-120)
         time.sleep(1.2)
+        rs = space("list", window=2)
+        t.ok("Raycast's rows glided into place", abs(rs["swipeAt"]) < 0.01, rs["swipeAt"])
+        t.ok("and nothing of Personal's drawn past Raycast's first", not rs["beyond"], rs["beyond"])
         ws = windows()
         t.ok("past Personal's last space: Raycast's window", by_profile(ws, "Raycast")["front"] and not by_profile(ws, "Raycast")["tucked"]
              and by_profile(ws, "Personal")["tucked"], [(w["profile"], w["tucked"]) for w in ws])

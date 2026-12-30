@@ -514,6 +514,7 @@ final class NetAISyncOptTests: XCTestCase {
         func pinFolders(_ space: UUID) -> [PinFolder] { [] }
         func adopt(pinFolders: [PinFolder], space: UUID) {}
         func bookmarks() -> [Bookmark] { marks }
+        func backUpBookmarks(_ bookmarks: [Bookmark], lost: Int) throws {}
         func adopt(bookmarks: [Bookmark]) { marks = bookmarks; bookmarkAdoptCount += 1 }
         func settings() -> SharedSettings { SharedSettings(engine: "google", custom: "", suggest: "", look: "system") }
         func adopt(settings: SharedSettings) {}
@@ -567,10 +568,10 @@ final class NetAISyncOptTests: XCTestCase {
 
         let stamp = Date().addingTimeInterval(10)
         let batch = parts.enumerated().map { idx, data in
-            ICloudSync.prepareArrival(key: ICloudMerge.bookmarksKey(idx + 1), data: data, at: stamp, fields: nil)
+            (ICloudMerge.bookmarksKey(idx + 1), data, stamp, Data())
         }
         mac.bookmarkAdoptCount = 0
-        sync.arrivedBatch(batch, removed: [])
+        sync.fetched(batch, gone: [])
         XCTAssertEqual(mac.bookmarkAdoptCount, 1)
         XCTAssertEqual(mac.marks, tree)
     }

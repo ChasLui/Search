@@ -154,7 +154,7 @@ enum FilterRules {
         var excludes: [String]?
     }
 
-    static func convert(_ text: String) -> (chunks: [[Rule]], count: Int, skipped: Int) {
+    static func convert(_ text: String) -> (chunks: [[Rule]], count: Int, skipped: Int, responses: FilterResponses) {
         let built = convertCompact([text])
         let chunks = built.chunks.map { chunk in
             var out: [Rule] = []
@@ -162,10 +162,10 @@ enum FilterRules {
             for rule in chunk { out.append(rule.toRule()) }
             return out
         }
-        return (chunks, built.count, built.skipped)
+        return (chunks, built.count, built.skipped, built.responses)
     }
 
-    static func convertToJSONChunks(_ texts: [String]) -> (chunks: [Data], count: Int, skipped: Int) {
+    static func convertToJSONChunks(_ texts: [String]) -> (chunks: [Data], count: Int, skipped: Int, responses: FilterResponses) {
         let built = convertCompact(texts)
         let chunks: [Data] = built.chunks.map { chunk in
             var bytes: [UInt8] = []
@@ -178,16 +178,18 @@ enum FilterRules {
             bytes.append(0x5D)
             return Data(bytes)
         }
-        return (chunks, built.count, built.skipped)
+        return (chunks, built.count, built.skipped, built.responses)
     }
 
-    private static func convertCompact(_ texts: [String]) -> (chunks: [[CompactRule]], count: Int, skipped: Int) {
+    private static func convertCompact(_ texts: [String]) -> (chunks: [[CompactRule]], count: Int, skipped: Int, responses: FilterResponses) {
         var groups = Array(repeating: [CompactRule](), count: Kind.allCases.count)
         var generic: [String] = []
         var count = 0
         var skipped = 0
         var exceptions = 0
         var deferred: [Substring] = []
+        var responses = FilterResponses.Builder()
+        let hasResponses = texts.contains { $0.contains("redirect=") || $0.contains("redirect-rule=") }
 
         for text in texts {
             forEachTrimmedLine(in: text) { line in
@@ -200,11 +202,15 @@ enum FilterRules {
                        let (kind, rules) = network(line), rules.count < chunkLimit - exceptions {
                         groups[kind.rawValue].append(contentsOf: rules)
                         exceptions += rules.count
+                        if hasResponses, kind == .exception, let trigger = rules.first?.toRule()["trigger"] as? Rule {
+                            responses.allow(String(line), trigger: trigger)
+                        }
                     } else {
                         skipped += 1
                     }
                     return
                 }
+                if hasResponses, line.contains("$") { responses.consider(String(line)) }
                 deferred.append(line)
             }
         }
@@ -236,9 +242,14 @@ enum FilterRules {
                 } else {
                     skipped += 1
                 }
-            } else if let (kind, rules) = network(line), rules.count <= limit - count {
+            } else if let (kind, rules) = network(hasResponses ? responses.block(for: String(line))[...] : line),
+                      rules.count <= limit - count {
                 groups[kind.rawValue].append(contentsOf: rules)
                 count += rules.count
+                if hasResponses {
+                    let block = responses.block(for: String(line))
+                    responses.installed(String(line), pattern: networkParts(block[...]).pattern, rules: rules.map { $0.toRule() })
+                }
             } else {
                 skipped += 1
             }
@@ -246,7 +257,7 @@ enum FilterRules {
         if !generic.isEmpty {
             groups[Kind.generic.rawValue].append(cosmetic(generic.joined(separator: ", ")))
         }
-        guard count + exceptions > 0 else { return ([], 0, skipped) }
+        guard count + exceptions > 0 else { return ([], 0, skipped, FilterResponses()) }
 
         let chunkCount = max(1, (count + capacity - 1) / capacity)
         var offsets = Array(repeating: 0, count: groups.count)
@@ -270,7 +281,8 @@ enum FilterRules {
             }
             return chunk
         }
-        return (chunks, count + exceptions, skipped)
+        let (installed, answered) = responses.finish()
+        return (chunks, count + exceptions, skipped - answered, installed)
     }
 
     private static func forEachTrimmedLine(in text: String, _ body: (Substring) -> Void) {
@@ -590,7 +602,21 @@ enum FilterRules {
         })
     }
 
-    private static func patterns(for filter: Substring, exception: Bool = false) -> [String]? {
+    static func networkParts(_ filter: Substring) -> (pattern: Substring, options: [Substring]) {
+        let regexEnd = filter.hasPrefix("/") ? filter.lastIndex(of: "/") : nil
+        let splitFrom = regexEnd.map { filter.index(after: $0) } ?? filter.startIndex
+        let optionStart = filter[splitFrom...].firstIndex(of: "$")
+        let pattern = filter[..<(optionStart ?? filter.endIndex)]
+        let options = optionStart.map { filter[filter.index(after: $0)...].lowercased()
+            .split(separator: ",", omittingEmptySubsequences: false) } ?? []
+        return (pattern, options)
+    }
+
+    static func validDomain(_ host: Substring) -> Bool {
+        normalizedValidDomain(host) != nil
+    }
+
+    static func patterns(for filter: Substring, exception: Bool = false) -> [String]? {
         let utf8 = filter.utf8
         guard !utf8.isEmpty else { return nil }
         for b in utf8 {

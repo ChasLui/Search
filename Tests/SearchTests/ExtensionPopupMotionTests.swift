@@ -38,6 +38,7 @@ final class ExtensionPopupMotionTests: XCTestCase {
         let configuration = WKWebExtensionController.Configuration.nonPersistent()
         configuration.defaultWebsiteDataStore = .nonPersistent()
         let controller = WKWebExtensionController(configuration: configuration)
+        controller.delegate = Extensions.shared
         try controller.load(context)
         defer { try? controller.unload(context) }
 

@@ -74,8 +74,8 @@ struct Greys {
     /// plain one (white 7%) was hardly above the marks' tile (4%) and the
     /// tab you're on looked like the others (idea 1771).
     let markLive: Color
-    /// The live and hovered greys for a row lying on a tile (a Split View
-    /// tab's panes), so the two together land where the plain ones do.
+    /// The live and hovered greys for a row lying on a tile (Split View
+    /// panes across the top), so the two land where the plain ones do.
     let washOnTile: Color
     let hoverOnTile: Color
     /// The quiet ink of a tab's title that isn't live, the same way: on
@@ -86,11 +86,32 @@ struct Greys {
     /// The faintest ink, New tab's, the same way: on Vivid the opaque grey
     /// all but vanished into the colour.
     let faint: Color
+    /// On a space painted Bold: light ink and tiles on the colour, and the
+    /// tab in front a plain card of the page's ground.
+    var bold = false
     /// The hover of something that rests on `tile` (a pinned square): a
     /// step above it, short of `pinLive`. The plain `hover` is no darker
     /// than `tile` on the white (0.035 against 0.035), so a pin under the
     /// pointer didn't change at all.
     var tileHover: Color { wash }
+
+    /// The ordinary sidebar row, on the column's own ground rather than on a
+    /// tile. Split panes also use these when they are drawn in the column.
+    func sidebarRowLive(arc: Bool, dark: Bool) -> Color {
+        arc ? (dark ? Color.white.opacity(0.16) : Color.white.opacity(0.92))
+            : (bold ? Palette.ground : wash)
+    }
+
+    func sidebarRowHover(arc: Bool, dark: Bool) -> Color {
+        arc ? (dark ? Color.white.opacity(0.07) : Color.black.opacity(0.045)) : hover
+    }
+    /// A line between things (a Split View tab's halves, its edge): black
+    /// or white thinly, as Palette.hairline lands on the plain ground, so on
+    /// Liquid Glass or a space's colour it stays a faint line rather than
+    /// the opaque near-white stroke it was there (#2463).
+    var hairline: Color { bold ? Self.boldHairline : Self.plainHairline }
+    private static let plainHairline = shade(0.09, 0.10)
+    private static let boldHairline = shade(0.14, 0.24)
 
     // Black in a light window, white in a dark one, at the strength that
     // lands on the same grey as Palette's over the ground they lie on (the
@@ -101,6 +122,13 @@ struct Greys {
                              tile: shade(0.063, 0.073).opacity(0.55), pinLive: shade(0.10, 0.112), markLive: shade(0.063, 0.112),
                              washOnTile: shade(0.0294, 0.0342), hoverOnTile: shade(0.004, 0.005),
                              muted: shade(0.45, 0.5281), faint: shade(0.17, 0.236))
+    /// A Bold space's: the colour laid on at near full strength, so the
+    /// greys that read on the plain ground are lost in it. Stronger steps of
+    /// the same black (light) or white (dark), and quiet ink further from it.
+    static let bold = Greys(wash: shade(0.10, 0.28), hover: shade(0.06, 0.16),
+                            tile: shade(0.07, 0.2), pinLive: shade(0.16, 0.42), markLive: shade(0.12, 0.32),
+                            washOnTile: shade(0.05, 0.14), hoverOnTile: shade(0.03, 0.08),
+                            muted: shade(0.66, 0.82), faint: shade(0.42, 0.62), bold: true)
     static let frame = Greys(wash: shade(0.0628, 0.0865), hover: shade(0.0419, 0.0595),
                              tile: shade(0.0314, 0.0432), pinLive: shade(0.0995, 0.1243), markLive: shade(0.0628, 0.1243),
                              washOnTile: shade(0.0324, 0.0452), hoverOnTile: shade(0.0108, 0.0169),
@@ -191,6 +219,16 @@ enum Look: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Light for a dark one and dark for a light one; following the Mac,
+    /// the other of what it shows now.
+    func opposite(darkNow: Bool) -> Look {
+        switch self {
+        case .light: return .dark
+        case .dark: return .light
+        case .system: return darkNow ? .light : .dark
+        }
+    }
+
     /// What the app is told to be. Nothing, for "system": the app then
     /// follows the Mac, and changes with it.
     var appearance: NSAppearance? {
@@ -229,10 +267,13 @@ enum Metrics {
         Shared.prefs.compactStrip && !Shared.prefs.sidebar ? 36 : 52
     }
     /// With the tabs down the side the page is a card: this far from the
-    /// window's edges (and from the column, folded away), and its corners
-    /// this round.
+    /// window's edges (and from the column, folded away).
     static let cardGap: CGFloat = 8
-    static let cardRadius: CGFloat = 10
+    /// The window's radius less the gap, so the corners nest (#2214).
+    @MainActor static let cardRadius: CGFloat = {
+        let window = CGFloat(WindowCorners.system)
+        return window > 0 ? max(0, window - cardGap) : 10
+    }()
 
     /// The page's outline on its card: round at all four corners, or at the
     /// bottom two only when the row above the page is inside the card with
@@ -307,6 +348,9 @@ enum Metrics {
     /// 104: narrower than this a tab is its mark alone.
     static let tabTitled: CGFloat = tabFixed + tabTitleRoom
     static let tabMinWidth: CGFloat = 36
+    /// A tab down to its mark, this wide or wider, keeps its cross at its
+    /// right, apart from the mark in its middle (#2493).
+    static func tabCrossBeside(span: CGFloat) -> Bool { span >= 60 }
     static let tabGap: CGFloat = 2
     /// A pinned tab is a square the height of the row, holding one letter.
     static let pinWidth: CGFloat = 30
@@ -334,6 +378,30 @@ enum Metrics {
     /// without the strip coming at the slightest move.
     static let narrowLine: CGFloat = sideMin - 24
     static let sideMax: CGFloat = 440
+}
+
+/// How wide Search's own pages are in a tab of their own (Plate, Settings):
+/// centred as the card is, a little wider on a large window, never past
+/// a margin on a narrow one (#2654).
+enum OwnPageMetrics {
+    static let edgeMargin: CGFloat = 28
+    static let listTabCap: CGFloat = 680
+    static let settingsTabCap: CGFloat = 680
+    static let settingsColumn: CGFloat = 600
+    static let listTabLift: CGFloat = 64
+
+    static func listWidth(card: CGFloat, in total: CGFloat) -> CGFloat {
+        let target = min(listTabCap, card + listTabLift)
+        let room = max(0, total - edgeMargin * 2)
+        guard room > 0 else { return card }
+        return min(target, room)
+    }
+
+    static func settingsWidth(in pane: CGFloat) -> CGFloat {
+        let room = max(0, pane - edgeMargin * 2)
+        guard room > 0 else { return settingsColumn }
+        return min(settingsTabCap, max(settingsColumn, min(room, settingsTabCap)))
+    }
 }
 
 /// The handle on an edge that pulls: the column's, the side panel's and the
@@ -382,6 +450,9 @@ struct CursorGround: NSViewRepresentable {
 }
 
 final class CursorGroundView: NSView {
+    private var lastCursorBounds: NSRect = .zero
+    private var cursorResetTicket = 0
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func resetCursorRects() {
@@ -413,12 +484,24 @@ final class CursorGroundView: NSView {
     // appeared. Without this the arrow only shows after a twitch.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        lastCursorBounds = bounds
         window?.invalidateCursorRects(for: self)
     }
 
     override func layout() {
         super.layout()
-        window?.invalidateCursorRects(for: self)
+        guard bounds != lastCursorBounds else { return }
+        lastCursorBounds = bounds
+        if window?.inLiveResize == true {
+            cursorResetTicket += 1
+            let ticket = cursorResetTicket
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self, ticket == self.cursorResetTicket, let window = self.window else { return }
+                window.invalidateCursorRects(for: self)
+            }
+        } else {
+            window?.invalidateCursorRects(for: self)
+        }
     }
 }
 
@@ -462,7 +545,24 @@ struct ResizeEdgeCursor: NSViewRepresentable {
         func resync(pointer: NSPoint? = nil) {
             guard let window else { return set(false) }
             let spot = convert(pointer ?? window.mouseLocationOutsideOfEventStream, from: nil)
-            set(bounds.contains(spot))
+            let on = bounds.contains(spot)
+            set(on)
+            if !on { letCursorGo() }
+        }
+
+        /// Whether a mouse button is down (a hook for tests).
+        static var buttonsDown: () -> Bool = { NSEvent.pressedMouseButtons != 0 }
+
+        /// Off the edge, the left-right cursor goes back to the arrow. AppKit
+        /// sends the exit, but the column under the pointer is SwiftUI with
+        /// no cursor of its own, so nothing set another: the left-right
+        /// cursor stayed over the tabs until the pointer reached the page.
+        /// The same after a pull let go away from the edge. Not while a
+        /// button is down, as the pull holds the cursor itself; and only
+        /// over our own cursor, so a page's cursor is left alone.
+        func letCursorGo() {
+            guard !Self.buttonsDown(), NSCursor.current == NSCursor.resizeLeftRight else { return }
+            NSCursor.arrow.set()
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -489,7 +589,10 @@ struct ResizeEdgeCursor: NSViewRepresentable {
             set(true)
         }
 
-        override func mouseExited(with event: NSEvent) { set(false) }
+        override func mouseExited(with event: NSEvent) {
+            set(false)
+            letCursorGo()
+        }
 
         /// AppKit sends no exit when the edge moves away from a pointer that
         /// stays still: the folded column sliding back out of the way took
@@ -507,6 +610,7 @@ struct ResizeEdgeCursor: NSViewRepresentable {
         override func viewDidHide() {
             super.viewDidHide()
             set(false)
+            letCursorGo()
         }
 
         private func set(_ on: Bool) {
@@ -611,8 +715,11 @@ enum Motion {
         testLowPower ?? ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
+    /// Glide's spring, for Core Animation to run it too (PaneStage).
+    static let glideSpring = (response: 0.34, damping: 0.82)
+
     static var glide: Animation? {
-        reduced ? nil : light ? .easeOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.82)
+        reduced ? nil : light ? .easeOut(duration: 0.16) : .spring(response: glideSpring.response, dampingFraction: glideSpring.damping)
     }
 
     static var settle: Animation? {
@@ -620,6 +727,16 @@ enum Motion {
     }
 
     static var quick: Animation? {
+        reduced ? nil : .easeOut(duration: 0.14)
+    }
+
+    /// The column's turn between titles and icons only (⌘S). Glide's spring
+    /// took half a second, sixty frames of the window laid out again on the
+    /// main thread: three spaces of 25 tabs missed every other frame at
+    /// 120 Hz, and a press cost 570 ms of it. 0.14 s turns in 345 ms and
+    /// stalls for half as long, in the time Arc slides its sidebar 90% of
+    /// the way.
+    static var turn: Animation? {
         reduced ? nil : .easeOut(duration: 0.14)
     }
 
@@ -679,6 +796,7 @@ enum Motion {
 
     /// That fade's length.
     static let fade: TimeInterval = 0.2
+    static let spaceFade: TimeInterval = 0.15
 }
 
 /// Search's mark — Drice's Subtract.svg, a pill with an S cut out of it,
@@ -875,7 +993,7 @@ struct CardEdge: ViewModifier {
 private struct CardShape: InsettableShape {
     let on: Bool
     var insets = EdgeInsets()
-    var corner: CGFloat = Metrics.cardRadius
+    var corner: CGFloat
     var scale: CGFloat = 0
     var inset: CGFloat = 0
 

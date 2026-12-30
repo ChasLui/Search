@@ -145,9 +145,11 @@ enum EngineSuggest {
     /// One session for every question: nothing kept on disk, no cookies
     /// either way, no credentials, no cache, no referrer (a session's
     /// requests carry none), and a short timeout.
-    static var session: URLSession { ProxyNetwork.kept("suggestions", make: made) }
+    @MainActor static func session(for profile: UUID) -> URLSession {
+        ProxyNetwork.kept("suggestions", for: profile) { made(for: profile) }
+    }
 
-    private static func made() -> URLSession {
+    @MainActor private static func made(for profile: UUID) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
@@ -160,7 +162,7 @@ enum EngineSuggest {
         configuration.httpMaximumConnectionsPerHost = 2
         // What you type goes to the engine the way a page would, or a proxy
         // would be given every word of every address bar question.
-        ProxyNetwork.stamp(configuration)
+        ProxyNetwork.stamp(configuration, for: profile)
         return URLSession(configuration: configuration, delegate: NoRedirects.shared, delegateQueue: nil)
     }
 
@@ -183,7 +185,7 @@ enum EngineSuggest {
         }
     }
 
-    static func fetchAndParse(url: URL, words: String, session: URLSession = EngineSuggest.session) async throws -> [String]? {
+    static func fetchAndParse(url: URL, words: String, session: URLSession) async throws -> [String]? {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: patience)
         request.httpShouldHandleCookies = false
         request.setValue("application/json, text/javascript;q=0.9", forHTTPHeaderField: "Accept")
@@ -333,7 +335,7 @@ final class EngineSuggester {
 
     private let customSession: URLSession?
     private var task: Task<Void, Never>?
-    private var activeURL: URL?
+    private var activeKey: String?
     private var activeAnswer: (@MainActor ([String]) -> Void)?
     private var cache: [String: CacheEntry] = [:]
     private var cacheOrder: [String] = []
@@ -360,6 +362,7 @@ final class EngineSuggester {
     }
 
     func clearCache() {
+        stop()
         cache.removeAll(keepingCapacity: false)
         cacheOrder.removeAll(keepingCapacity: false)
     }
@@ -386,13 +389,13 @@ final class EngineSuggester {
         }
     }
 
-    func ask(_ url: URL, words: String, cacheable: Bool = true, then answer: @escaping @MainActor ([String]) -> Void) {
+    func ask(_ url: URL, words: String, profile: UUID = Profile.personalID, cacheable: Bool = true, then answer: @escaping @MainActor ([String]) -> Void) {
         let currentEndpoint = EngineSuggest.testEndpoint
         if currentEndpoint != lastTestEndpoint {
             lastTestEndpoint = currentEndpoint
             clearCache()
         }
-        let key = url.absoluteString
+        let key = profile.uuidString + url.absoluteString
         let now = Date()
         if cacheable, let hit = cached(for: key, now: now) {
             stop()
@@ -400,21 +403,21 @@ final class EngineSuggester {
             answer(hit)
             return
         }
-        if task != nil, activeURL == url {
+        if task != nil, activeKey == key {
             activeAnswer = answer
             return
         }
         stop()
         round += 1
         let mine = round
-        activeURL = url
+        activeKey = key
         activeAnswer = answer
         let session = customSession
         task = Task { [weak self] in
             defer {
                 if let self, self.round == mine {
                     self.task = nil
-                    self.activeURL = nil
+                    self.activeKey = nil
                     self.activeAnswer = nil
                 }
             }
@@ -425,7 +428,7 @@ final class EngineSuggester {
                 let parsed = try await EngineSuggest.fetchAndParse(
                     url: url,
                     words: words,
-                    session: session ?? EngineSuggest.session
+                    session: session ?? EngineSuggest.session(for: profile)
                 )
                 guard !Task.isCancelled, let parsed, let self, self.round == mine else { return }
                 if cacheable {
@@ -441,7 +444,7 @@ final class EngineSuggester {
     /// Nothing is waiting any more: the field emptied, or went away, or what
     /// is in it isn't to be sent.
     func stop() {
-        activeURL = nil
+        activeKey = nil
         activeAnswer = nil
         guard let task else { return }
         task.cancel()

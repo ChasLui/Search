@@ -71,6 +71,26 @@ final class PinDragTests: XCTestCase {
         XCTAssertEqual(PinDrop.rowSlot(y: 80, heights: rows, gap: 2, ghost: (1, 28)), 2)
     }
 
+    func testLooseInsertionAndSlotAreInverses() {
+        // Of five loose rows, the second carried: a slot above it stands
+        // as it is, a slot past a row down stands past that row — the
+        // end slot (among the other four) stands after the last row.
+        XCTAssertEqual(PinDrop.looseInsertion(slot: 0, carrying: 1), 0)
+        XCTAssertEqual(PinDrop.looseInsertion(slot: 2, carrying: 1), 3, "past one row down: after it, not before it")
+        XCTAssertEqual(PinDrop.looseInsertion(slot: 4, carrying: 1), 5, "the end: after the last row, where it lands")
+        XCTAssertEqual(PinDrop.looseSlot(insertion: 0, carrying: 1), 0)
+        XCTAssertEqual(PinDrop.looseSlot(insertion: 3, carrying: 1), 2)
+        XCTAssertEqual(PinDrop.looseSlot(insertion: 5, carrying: 1), 4)
+        XCTAssertEqual(PinDrop.looseInsertion(slot: 1, carrying: 1), 1, "its own place: the ghost stands there")
+        XCTAssertEqual(PinDrop.looseSlot(insertion: 1, carrying: 1), 1)
+        for carrying in 0..<5 {
+            for slot in 0..<5 where slot != carrying {
+                XCTAssertEqual(PinDrop.looseSlot(insertion: PinDrop.looseInsertion(slot: slot, carrying: carrying),
+                                                  carrying: carrying), slot)
+            }
+        }
+    }
+
     func testGridSlots() {
         let cells = (0..<3).map { CGRect(x: CGFloat($0) * 70, y: 0, width: 66, height: 34) }
         XCTAssertEqual(PinDrop.gridSlot(CGPoint(x: 10, y: 17), cells: cells), 0)
@@ -114,17 +134,63 @@ final class PinDragTests: XCTestCase {
         browser.prefs.splitView = true
         browser.pair(t[2], with: t[1], onLeft: false)
         XCTAssertTrue(browser.pinsByDrag(t[2]))
-        XCTAssertFalse(browser.pinDropped(t[2], listed: false, at: 0), "never into the squares")
-        XCTAssertNil(t[2].pin)
-        XCTAssertTrue(browser.pinDropped(t[2], listed: true, at: 0))
+        XCTAssertTrue(browser.pinDropped(t[2], listed: false, at: 0))
         XCTAssertNotNil(t[1].pin)
         XCTAssertNotNil(t[2].pin)
-        XCTAssertTrue(t[1].listed && t[2].listed, "rows, both")
+        XCTAssertFalse(t[1].listed || t[2].listed, "one square, both")
+        XCTAssertEqual(browser.squarePins.map(\.id), [t[1].id], "drawn as one square")
         XCTAssertEqual(browser.tabs.prefix(2).map(\.id), [t[1].id, t[2].id], "the split lands whole, in its order")
         XCTAssertEqual(browser.pinnedPair(of: t[1])?.tabs, [t[1].id, t[2].id], "the pair stays a pair")
     }
 
     // MARK: - the real gestures
+
+    func testTwoArcFavouritesDragBetweenWideCells() async throws {
+        let browser = makeBrowser(count: 3)
+        let prefs = browser.prefs
+        let previous = (prefs.arcSidebar, prefs.sideWidth, prefs.addressLine, prefs.pinSize)
+        defer { (prefs.arcSidebar, prefs.sideWidth, prefs.addressLine, prefs.pinSize) = previous }
+        prefs.arcSidebar = true
+        prefs.sideWidth = 232
+        prefs.addressLine = false
+        prefs.pinSize = .compact
+        let t = browser.tabs
+        browser.pin(t[0]); browser.pin(t[1])
+        browser.select(t[2])
+        let window = makeWindow(browser)
+        try await settle()
+        // 212pt split into 102pt, an 8pt gap, then 102pt.
+        let row = Metrics.strip + 23.5
+        try await drag(from: point(x: 61, y: row, in: window), through: [
+            point(x: 90, y: row, in: window),
+            point(x: 128, y: row, in: window),
+            point(x: 171, y: row, in: window),
+        ], in: window)
+        XCTAssertEqual(browser.squarePins.map(\.id), [t[1], t[0]].map(\.id))
+    }
+
+    func testArcFavouritesDragFromFirstToFourthCell() async throws {
+        let browser = makeBrowser(count: 5)
+        let prefs = browser.prefs
+        let previous = (prefs.arcSidebar, prefs.sideWidth, prefs.addressLine, prefs.pinSize)
+        defer { (prefs.arcSidebar, prefs.sideWidth, prefs.addressLine, prefs.pinSize) = previous }
+        prefs.arcSidebar = true
+        prefs.sideWidth = 232
+        prefs.addressLine = false
+        prefs.pinSize = .compact
+        let t = browser.tabs
+        for tab in t.prefix(4) { browser.pin(tab) }
+        browser.select(t[4])
+        let window = makeWindow(browser)
+        try await settle()
+        let row = Metrics.strip + 23.5
+        try await drag(from: point(x: 33.5, y: row, in: window), through: [
+            point(x: 88.5, y: row, in: window),
+            point(x: 143.5, y: row, in: window),
+            point(x: 198.5, y: row, in: window),
+        ], in: window)
+        XCTAssertEqual(browser.squarePins.map(\.id), [t[1], t[2], t[3], t[0]].map(\.id))
+    }
 
     func testRowDraggedOntoTheGridBecomesAPinWhereItWasLetGo() async throws {
         let browser = makeBrowser(count: 5)
@@ -230,6 +296,64 @@ final class PinDragTests: XCTestCase {
         XCTAssertEqual(browser.tabs.first?.id, t[1].id)
     }
 
+    /// While creating the first square, only its 47 point row and the
+    /// margin under it should move the untouched rows. The carried row
+    /// must not enlarge the ZStack by its travel above the row's origin.
+    func testFirstArcPinDoesNotStretchLooseRowsWhileHeld() async throws {
+        let browser = makeBrowser(count: 4)
+        let prefs = browser.prefs
+        let previous = (prefs.arcSidebar, prefs.sideWidth, prefs.addressLine, prefs.pinSize,
+                        prefs.newTabPlace, prefs.newTabRowOnTop, prefs.hidesNewTabRow)
+        defer {
+            (prefs.arcSidebar, prefs.sideWidth, prefs.addressLine, prefs.pinSize,
+             prefs.newTabPlace, prefs.newTabRowOnTop, prefs.hidesNewTabRow) = previous
+        }
+        prefs.arcSidebar = true
+        prefs.sideWidth = 232
+        prefs.addressLine = false
+        prefs.pinSize = .compact
+        prefs.newTabPlace = .end
+        prefs.newTabRowOnTop = false
+        prefs.hidesNewTabRow = false
+        let tabs = browser.tabs
+        browser.select(tabs[0])
+        let window = makeWindow(browser)
+        let until = Date().addingTimeInterval(3)
+        let expectedFit: CGFloat = 1
+        while Date() < until,
+              SideBar.liveRows[tabs[0].id] == nil || SideBar.measured["fits"] != expectedFit {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try await settle()
+        let lead = try XCTUnwrap(SideBar.liveRows[tabs[0].id], "the source row is visible").midY
+        let before = try XCTUnwrap(SideBar.measured["drawn"])
+        let rowBefore = SideBar.newTabRow?.midY
+        let fitBefore = try XCTUnwrap(SideBar.measured["fits"])
+        XCTAssertEqual(fitBefore, expectedFit, "the viewport fits all original rows")
+        let start = point(x: 70, y: lead, in: window)
+        let last = try await carry(from: start, through: [
+            point(x: 70, y: lead - prefs.sideRow, in: window),
+            point(x: 70, y: lead - prefs.sideRow - 12, in: window),
+            point(x: 70, y: lead - 6, in: window),
+        ], in: window)
+        // A drop has not happened yet, but the first favourite's place
+        // is open. An unaffected row moves exactly by that block's height.
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(browser.pinnedCount, 0)
+        XCTAssertEqual(try XCTUnwrap(SideBar.measured["drawn"]), before, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(SideBar.newTabRow).midY - XCTUnwrap(rowBefore), 59, accuracy: 2)
+        XCTAssertEqual(SideBar.measured["fits"], fitBefore, "No artificial scroll room")
+        try await send(.leftMouseUp, at: last, in: window)
+        try await settle()
+        XCTAssertEqual(browser.squarePins.map(\.id), [tabs[0].id])
+        XCTAssertEqual(try XCTUnwrap(SideBar.measured["drawn"]), before - prefs.sideRow - 2, accuracy: 2)
+        XCTAssertEqual(try XCTUnwrap(SideBar.newTabRow).midY - XCTUnwrap(rowBefore),
+                       59 - prefs.sideRow - 2, accuracy: 2)
+        browser.unpin(tabs[0])
+        window.contentView = nil
+        window.close()
+    }
+
     func testReorderingStaysWithinEachBlock() async throws {
         let browser = makeBrowser(count: 5)
         let t = browser.tabs
@@ -274,12 +398,19 @@ final class PinDragTests: XCTestCase {
             // The folder, its pin, then the two rows at the top: the second
             // carried onto the last, `over` from its middle.
             let from = try XCTUnwrap(SideBar.drawnPinFrames[t[1].id])
+            let start = point(x: 70, y: Metrics.strip + from.midY, in: window)
+            _ = try await carry(from: start, through: [NSPoint(x: start.x, y: start.y - 8)], in: window)
+            try await settle()
+            // Aim at the row as drawn after lift, once the gaps have opened.
             let onto = try XCTUnwrap(SideBar.drawnPinFrames[t[2].id])
             let end = onto.midY + over
-            var through: [NSPoint] = []
-            var y = from.midY
-            while y < end { y = min(end, y + 6); through.append(point(x: 70, y: Metrics.strip + y, in: window)) }
-            try await drag(from: point(x: 70, y: Metrics.strip + from.midY, in: window), through: through, in: window)
+            var y = from.midY + 8
+            while y < end {
+                y = min(end, y + 6)
+                try await send(.leftMouseDragged, at: point(x: 70, y: Metrics.strip + y, in: window), in: window)
+            }
+            try await send(.leftMouseUp, at: point(x: 70, y: Metrics.strip + end, in: window), in: window)
+            try await settle()
             let order = browser.listedPins.map { pin in t.firstIndex { $0 === pin } ?? -1 }
             XCTAssertEqual(order, expected, "let go \(over) from the last row's middle")
             for tab in browser.tabs where tab.pin != nil { browser.unpin(tab) }
@@ -315,7 +446,9 @@ final class PinDragTests: XCTestCase {
         XCTAssertEqual(browser.squarePins.map(\.id), [t[3], t[0]].map(\.id))
     }
 
-    func testAPairRowGetsNoPlaceInTheGrid() async throws {
+    /// A split carried onto the squares is pinned whole, as Arc's pinned
+    /// splits are: one square showing each page's icon, still a split.
+    func testAPairCarriedOntoTheGridIsPinnedWholeAsOneSquare() async throws {
         let browser = makeBrowser(count: 4)
         let t = browser.tabs
         browser.prefs.splitView = true
@@ -328,10 +461,42 @@ final class PinDragTests: XCTestCase {
             point(x: 70, y: Metrics.strip + 30, in: window),
             point(x: 70, y: Metrics.strip + 17, in: window),
         ], in: window)
-        XCTAssertNil(t[1].pin)
-        XCTAssertNil(t[2].pin)
-        XCTAssertNotNil(browser.split(for: t[1]))
-        XCTAssertEqual(browser.pinnedCount, 1)
+        XCTAssertFalse(browser.prefs.showsPinRows, "with the rows off, as they are unless turned on")
+        XCTAssertNotNil(t[1].pin, "pinned")
+        XCTAssertNotNil(t[2].pin, "the whole split")
+        XCTAssertNotNil(browser.split(for: t[1]), "still a split")
+        XCTAssertEqual(browser.split(for: t[1])?.tabs, [t[1], t[2]].map(\.id))
+        XCTAssertEqual(Set(browser.squarePins.map(\.id)), Set([t[0].id, t[1].id]), "one square for the split")
+        XCTAssertEqual(browser.listedPins.map(\.id), [], "no row")
+        XCTAssertEqual(browser.pinnedCount, 3)
+    }
+
+    /// As in the recording: Settings, YouTube and Google in one split,
+    /// a line of it carried up onto the squares — pinned whole, never a
+    /// page pulled out of it.
+    func testASplitWithSettingsCarriedOntoTheGridIsPinnedWhole() async throws {
+        let browser = makeBrowser(count: 4)
+        let t = browser.tabs
+        browser.prefs.splitView = true
+        browser.pin(t[0])
+        let settings = browser.show(InternalPage(.settings))
+        browser.pair(t[2], with: t[1], onLeft: false)
+        browser.pair(settings, with: t[1], onLeft: true)
+        browser.select(t[3])
+        let window = makeWindow(browser)
+        try await settle()
+        try await drag(from: point(x: 70, y: Metrics.strip + 44 + 14, in: window), through: [
+            point(x: 70, y: Metrics.strip + 30, in: window),
+            point(x: 70, y: Metrics.strip + 17, in: window),
+        ], in: window)
+        XCTAssertNotNil(settings.pin, "Settings pinned with it")
+        XCTAssertNotNil(t[1].pin)
+        XCTAssertNotNil(t[2].pin)
+        XCTAssertEqual(browser.split(for: t[1])?.tabs, [settings, t[1], t[2]].map(\.id), "still one split, none pulled out")
+        XCTAssertEqual(browser.squarePins.count, 2, "one square for the split")
+        browser.unpin(t[1])
+        browser.detachSplit(settings)
+        browser.close(settings)
     }
 
     // MARK: - helpers
@@ -367,6 +532,9 @@ final class PinDragTests: XCTestCase {
                  prefs.usesSpaces, prefs.sharesPins) = previous
             }
         }
+        // These coordinates describe exactly the rows made below, not a
+        // session that an earlier hosted window left in the test world.
+        Session.write(now: true, space: Space.firstID, Session.Shape(tabs: [], active: 0))
         let browser = Browser(record: WindowRecord())
         browsers.append(browser)
         browser.prefs.sidebar = true

@@ -366,7 +366,7 @@ final class LanguageTests: XCTestCase {
             browser.closeAll()
         }
 
-        let tab = browser.open(try XCTUnwrap(URL(string: "about:blank")), foreground: true)
+        let tab = browser.newTab()
         let web = tab.web
         web.loadHTMLString("""
             <!doctype html><style>body { height: 4000px } input { position: absolute; top: 650px }</style>

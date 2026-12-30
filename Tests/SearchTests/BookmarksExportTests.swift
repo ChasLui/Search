@@ -81,6 +81,9 @@ final class BookmarksExportTests: XCTestCase {
 
     func testMergingStillAddsWithoutDoubles() {
         _ = NSApplication.shared
+        let previousTop = Store.settings.object(forKey: "bookmarks.top")
+        Store.settings.removeObject(forKey: "bookmarks.top")
+        defer { Store.settings.set(previousTop, forKey: "bookmarks.top") }
         let list = Bookmarks(file: "bookmarks-export-merge.json")
         defer { list.retire() }
         list.adopt(sample())

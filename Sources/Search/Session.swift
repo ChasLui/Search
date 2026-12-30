@@ -67,12 +67,26 @@ enum Session {
         var sizes: [Double]
         /// The page last focused, by its place in `tabs`.
         var focused: Int?
+        /// Pages stacked as well as side by side (TabSplit.lanes): how many
+        /// each lane holds, and each page's share of its lane. Written only
+        /// for those, so a row of pages is written as it always was, and a
+        /// version that doesn't know them reads one as pages side by side.
+        var lanes: [Int]? = nil
+        var across: [Double]? = nil
     }
 
     /// The first space's is the session there always was; each other space
     /// keeps its own beside it.
     private static func file(_ space: UUID) -> URL {
         Store.file(space == Space.firstID ? "session.json" : "session-\(space.uuidString).json")
+    }
+
+    /// What a readable session file says after a fresh start. Its window's
+    /// copy in windows.json may be older, even when this file is now empty.
+    struct FreshRow {
+        let hasUnpinnedTabs: Bool
+        /// An older mirrored row must not publish these loose tabs back after launch.
+        let discardedTwins: Set<UUID>
     }
 
     /// Settings › General › Start with a fresh window, at launch, before any
@@ -84,20 +98,23 @@ enum Session {
     /// A Split View pair stays only when both its pages do. No tab is marked
     /// as in front, so the window opens on an empty tab beside the pins (see
     /// Browser.restoreSession).
-    static func startFresh(spaces: [UUID]) {
+    static func startFresh(spaces: [UUID], mirroring: Bool) -> [UUID: FreshRow] {
+        var rows: [UUID: FreshRow] = [:]
         for space in spaces {
-            let shape = read(space: space)
+            guard let shape = readIfPresent(space: space) else { continue }
             let left = fresh(shape)
-            guard left.tabs.count != shape.tabs.count || shape.active >= 0 else { continue }
-            write(now: true, space: space, left)
+            let discardedTwins = mirroring
+                ? Set(shape.tabs.compactMap(\.twinID)).subtracting(left.tabs.compactMap(\.twinID)) : []
+            rows[space] = FreshRow(hasUnpinnedTabs: left.tabs.contains { $0.pin == nil }, discardedTwins: discardedTwins)
+            if left.tabs.count != shape.tabs.count || shape.active >= 0 {
+                write(now: true, space: space, left)
+            }
         }
+        return rows
     }
 
     /// A row as a fresh start leaves it (see startFresh).
-    private static let decoder = JSONDecoder()
-    private static let encoder = JSONEncoder()
-
-    static func fresh(_ shape: Shape) -> Shape {
+    static func fresh(_ shape: Shape, discardingTwins: Set<UUID> = []) -> Shape {
         let groups = shape.groups ?? []
         let grouped = Set(groups.map(\.id))
         var places: [Int: Int] = [:]
@@ -108,7 +125,7 @@ enum Session {
         for (index, entry) in shape.tabs.enumerated() {
             let inGroup = entry.groupID.map(grouped.contains) == true
             let kept = entry.pin != nil || entry.name != nil || inGroup
-            guard kept else { continue }
+            guard kept, entry.twinID.map(discardingTwins.contains) != true else { continue }
             places[index] = tabs.count
             tabs.append(entry)
             if inGroup, let gid = entry.groupID { usedGroups.insert(gid) }
@@ -133,11 +150,20 @@ enum Session {
     }
 
     static func read(space: UUID = Space.firstID) -> Shape {
+        readIfPresent(space: space) ?? Shape(tabs: [], active: 0)
+    }
+
+    private static func readIfPresent(space: UUID) -> Shape? {
         let file = file(space)
-        guard let data = try? Data(contentsOf: file) else { return Shape(tabs: [], active: 0) }
-        guard let shape = try? decoder.decode(Shape.self, from: data) else {
-            let kept = Store.recover(file) { (try? decoder.decode(Shape.self, from: $0)) != nil }
-            return kept.flatMap { try? decoder.decode(Shape.self, from: $0) } ?? Shape(tabs: [], active: 0)
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        guard let shape = try? JSONDecoder().decode(Shape.self, from: data) else {
+            // A file that's there but won't decode is not the same as no
+            // file: something wrote it, and overwriting it on the next save
+            // without a trace is how yesterday's tabs actually disappear.
+            // Set aside, and the newest copy kept that reads (Backups)
+            // brought back in its place.
+            let kept = Store.recover(file) { (try? JSONDecoder().decode(Shape.self, from: $0)) != nil }
+            return kept.flatMap { try? JSONDecoder().decode(Shape.self, from: $0) }
         }
         return shape
     }
@@ -145,7 +171,7 @@ enum Session {
     static func encode(_ shape: Shape) -> Data? {
         var out: [UInt8] = []
         out.reserveCapacity(max(64, shape.tabs.count * 128))
-        guard SessionJSON.appendShape(shape, to: &out) else { return try? encoder.encode(shape) }
+        guard SessionJSON.appendShape(shape, to: &out) else { return try? JSONEncoder().encode(shape) }
         return Data(out)
     }
 
@@ -222,7 +248,7 @@ extension Session.Shape {
 }
 
 extension Session.Split {
-    private enum Keys: String, CodingKey { case tabs, axis, sizes, focused, left, right, fraction }
+    private enum Keys: String, CodingKey { case tabs, axis, sizes, focused, left, right, fraction, lanes, across }
 
     /// Leniently: an axis this version doesn't know is drawn side by side,
     /// and the first shape Split View was written in on main — a left, a
@@ -241,6 +267,8 @@ extension Session.Split {
         }
         axis = (try? c.decodeIfPresent(TabSplit.Axis.self, forKey: .axis)) ?? .horizontal
         focused = try? c.decodeIfPresent(Int.self, forKey: .focused)
+        lanes = try? c.decodeIfPresent([Int].self, forKey: .lanes)
+        across = try? c.decodeIfPresent([Double].self, forKey: .across)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -249,6 +277,8 @@ extension Session.Split {
         try c.encode(axis, forKey: .axis)
         try c.encode(sizes, forKey: .sizes)
         if let focused { try c.encode(focused, forKey: .focused) }
+        try c.encodeIfPresent(lanes, forKey: .lanes)
+        try c.encodeIfPresent(across, forKey: .across)
     }
 }
 
@@ -283,6 +313,8 @@ enum SessionJSON {
     private static let keyAxis: [UInt8] = Array(#","axis":"#.utf8)
     private static let keySizes: [UInt8] = Array(#","sizes":"#.utf8)
     private static let keyFocused: [UInt8] = Array(#","focused":"#.utf8)
+    private static let keyLanes: [UInt8] = Array(#","lanes":"#.utf8)
+    private static let keyAcross: [UInt8] = Array(#","across":"#.utf8)
     private static let axisHorizontal: [UInt8] = Array(#""horizontal""#.utf8)
     private static let axisVertical: [UInt8] = Array(#""vertical""#.utf8)
 
@@ -505,6 +537,24 @@ enum SessionJSON {
             if let focused = split.focused {
                 out.append(contentsOf: keyFocused)
                 appendInt(focused, to: &out)
+            }
+            if let lanes = split.lanes {
+                out.append(contentsOf: keyLanes)
+                out.append(0x5B)
+                for (i, lane) in lanes.enumerated() {
+                    if i > 0 { out.append(0x2C) }
+                    appendInt(lane, to: &out)
+                }
+                out.append(0x5D)
+            }
+            if let across = split.across {
+                out.append(contentsOf: keyAcross)
+                out.append(0x5B)
+                for (i, size) in across.enumerated() {
+                    if i > 0 { out.append(0x2C) }
+                    guard appendDouble(size, to: &out) else { return false }
+                }
+                out.append(0x5D)
             }
             out.append(0x7D)
         }

@@ -77,6 +77,10 @@ final class Links: NSObject, NSApplicationDelegate {
     /// Quitting closes every window on the way out; that isn't a window
     /// closed for good, whose tabs would go (see Browsers.closing).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard MainActor.assumeIsolated({ Tab.reviewMarkdownChanges(in: Browsers.all.flatMap(\.tabsWithMarkdownDrafts)) }) else {
+            MainActor.assumeIsolated { Updater.shared.cancelRelaunch() }
+            return .terminateCancel
+        }
         let waiting = MainActor.assumeIsolated { Browser.cancelAllFileImports() }
         guard waiting else {
             terminationPending = false
@@ -133,6 +137,7 @@ final class Links: NSObject, NSApplicationDelegate {
         // No app an extension started stays running once Search has gone,
         // as with Chrome (idea 1549).
         if #available(macOS 15.4, *) { ExtensionNative.stopAll() }
+        MainActor.assumeIsolated { Updater.shared.relaunchAfterQuit() }
     }
 
     /// The nearest thing to a crash reporter a browser with no server can
@@ -172,6 +177,9 @@ final class Links: NSObject, NSApplicationDelegate {
             forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL)
         )
         Links.watchShowing()
+        // Which app was in front before Search, for a small window to leave
+        // the browser's windows behind it (StayBehind).
+        MainActor.assumeIsolated { StayBehind.start() }
         // A test run takes no links from outside (see handle), so it is
         // handed one this way to launch with, taken where the Apple Event
         // would be (Tests/little_window.py).
@@ -421,6 +429,15 @@ final class Links: NSObject, NSApplicationDelegate {
     static func land(_ url: URL) -> Browser {
         let front = Browsers.ensureWindow()
         let browser = front.routed(url) ?? front
+        // Sent to a space, by a rule or as everything else: the tab that has
+        // it there, once the window shows that space (goToOpen looks only in
+        // windows already showing it).
+        if Shared.prefs.linksFindTabs, SpaceRoutes.space(forOutside: url)?.id == browser.spaceID,
+           let tab = browser.openTab(for: url) {
+            tab.goToSection(of: url)
+            browser.bringForward(tab.id)
+            return browser
+        }
         arrive(url, in: browser)
         return browser
     }
@@ -564,9 +581,11 @@ final class Links: NSObject, NSApplicationDelegate {
     @MainActor
     private static func little(_ url: URL, sender: String?, pid: pid_t?) -> Bool {
         let prefs = Shared.prefs
+        let markdown = LocalMarkdown.accepts(url, enabled: prefs.localMarkdown)
         // A site sent to a space opens there, with that space's sign-ins.
         if SpaceRoutes.space(for: url) != nil { return false }
-        if prefs.linksFindTabs, goToOpen(url, includingSmallWindows: prefs.littleLinks) { return true }
+        if prefs.linksFindTabs, goToOpen(url, includingSmallWindows: !markdown && prefs.littleLinks, markdown: markdown) { return true }
+        if markdown { return false }
         if asksSpace(for: url) {
             keepWindowsAway()
             LinkChooserPanel.shared.ask(url, sender: sender, pid: pid)
@@ -594,6 +613,8 @@ final class Links: NSObject, NSApplicationDelegate {
     @MainActor
     static func openLittle(_ url: URL, for asked: Browser? = nil) {
         keepWindowsAway()
+        // The browser's windows stay behind the app it came over (idea 1834).
+        if !Store.testing { StayBehind.smallWindowComing() }
         // The space and sign-ins of the window in front, on screen or not.
         let browser = asked.flatMap { !$0.isPopup ? $0 : nil } ?? Browsers.frontBrowser
         LittleWindow.show(url, for: browser)
@@ -612,20 +633,28 @@ final class Links: NSObject, NSApplicationDelegate {
     }
 
     /// Reuse a small window only when external links are allowed there.
-    /// Then look for the page in each browser window's current space,
-    /// starting with the window in front. False when none has it.
+    /// Then look for the page in each browser window's current space
+    /// (Browser.openTab), starting with the window in front: the tab found
+    /// goes to the link's section. Only the space chosen for links no rule
+    /// names, if one is: the page open in another has other sign-ins. False
+    /// when none has it.
     @MainActor
-    private static func goToOpen(_ url: URL, includingSmallWindows: Bool) -> Bool {
-        if includingSmallWindows, let little = LittleWindow.all.last(where: { Browser.samePage(url, $0.tab.address) }) {
+    static func goToOpen(_ url: URL, includingSmallWindows: Bool, markdown: Bool) -> Bool {
+        let page = Browser.pageKey(url)
+        if includingSmallWindows, let little = LittleWindow.all.last(where: { !$0.tab.shy && !$0.tab.bench && Browser.shows(page: page, in: $0.tab) }) {
+            if !Store.testing { StayBehind.smallWindowComing() }
+            little.tab.goToSection(of: url)
             little.front()
             return true
         }
         let windows = [Browsers.front].compactMap { $0 } + Browsers.all.reversed()
-        for browser in windows where browser.isOpen && !browser.isPopup {
-            guard let tab = browser.tabs.first(where: { Browser.samePage(url, $0.address) }) else { continue }
+        let space = SpaceRoutes.space(forOutside: url)?.id
+        for browser in windows where browser.isOpen && (space == nil || browser.spaceID == space) {
+            guard let tab = browser.openTab(for: url, markdown: markdown) else { continue }
             // Windows a small window's launch kept off screen come back
             // first, all of them, as Open in Search brings them.
             Browsers.bringBack()
+            tab.goToSection(of: url)
             browser.bringForward(tab.id)
             comeForward()
             return true
@@ -710,6 +739,19 @@ final class Links: NSObject, NSApplicationDelegate {
         // A test run opens no other app (Tests/webmail.py).
         if Store.testing { MainActor.assumeIsolated { Mail.seen.append("feedback: system") }; return }
         NSWorkspace.shared.open(url)
+    }
+
+    /// Search's own site, for Help › Search Website and the About window:
+    /// with more people searching for "Search", a web search no longer
+    /// brings it up first.
+    static let website = URL(string: "https://searchbrowser.app")!
+
+    /// The site in a tab of the window in front, as a link from another app.
+    @MainActor
+    static func openWebsite() {
+        AboutWindow.close()
+        land(website)
+        if !Store.testing { comeForward() }
     }
 
     // MARK: - being the browser

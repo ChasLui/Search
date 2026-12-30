@@ -43,7 +43,17 @@ final class SelectionRelay: NSObject, WKScriptMessageHandler {
         if (!e.isTrusted) return;
         var relay = window.webkit && webkit.messageHandlers && webkit.messageHandlers.officeSelection;
         if (!relay) return;
+        var el = document.activeElement;
         var text = read();
+        // On a link, the words selected must be on that link (#2532): a
+        // selection left elsewhere on the page is no part of its menu.
+        var link = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (link && text && !(el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT'))) {
+          var s = document.getSelection();
+          var on = false;
+          try { on = !!(s && s.rangeCount && s.getRangeAt(0).intersectsNode(link)); } catch (x) {}
+          if (!on) text = '';
+        }
         // An address is short; a page selected whole is not one.
         relay.postMessage({ text: text.length > 2048 ? '' : text });
       }, true);
@@ -164,7 +174,19 @@ enum SelectedAddress {
         return url
     }
 
-    /// The address shortened for the menu item, without the scheme or a lone "/".
+    /// Where the item goes in WebKit's menu, from its items' identifiers:
+    /// above Search with, or, on a link, whose menu has no Search with
+    /// (#2532), after Copy Link and Copy Clean Link. Nil in any other menu.
+    static func place(in identifiers: [String]) -> Int? {
+        if let search = identifiers.firstIndex(of: "WKMenuItemIdentifierSearchWeb") { return search }
+        guard let copy = identifiers.firstIndex(of: "WKMenuItemIdentifierCopyLink") else { return nil }
+        var at = copy + 1
+        if at < identifiers.count, identifiers[at] == "SearchCopyCleanLink" { at += 1 }
+        return at
+    }
+
+    /// The item's name: Go to example.com/docs, cut short in the middle of
+    /// a long one as Safari does, and without the scheme or a lone "/".
     static func display(_ url: URL) -> String {
         var shown = url.absoluteString
         if let range = shown.range(of: "://") { shown = String(shown[range.upperBound...]) }

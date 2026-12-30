@@ -84,6 +84,9 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     /// What was typed when the field was put away without going anywhere,
     /// for the next time, as ⌘T keeps its words.
     private var draft = ""
+    /// Typed with a private page in front in Search: it doesn't come back
+    /// with a regular one there (#2771), as ⌘T's doesn't.
+    private var draftIsPrivate = false
     /// The window whose profile answers what is typed, and that Return goes
     /// to: the one in front when the key was pressed.
     private weak var target: Browser?
@@ -249,7 +252,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         guard Shared.prefs.launcher, !up else { return }
         target = Browsers.front.flatMap { $0.isPopup ? nil : $0 } ?? Browsers.primary ?? SceneSlot.shared.browser
         up = true
-        typed = draft
+        typed = draftIsPrivate && target?.active?.shy != true ? "" : draft
         draft = ""
         guess()
         focusRequest += 1
@@ -265,6 +268,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         let before = previous
         previous = nil
         draft = keeping ? typed : ""
+        draftIsPrivate = target?.active?.shy == true
         up = false
         typed = ""
         offers = []
@@ -335,12 +339,18 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    private func take(_ event: NSEvent) -> Bool {
+    func take(_ event: NSEvent) -> Bool {
         if event.keyCode == 53 {
             dismiss()
             return true
         }
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        // Shift-Return, with an engine chosen for it in Settings › Browsing:
+        // the words go there, as in the window's own field. It came to the
+        // text field as a plain Return, and the default engine had them.
+        if event.keyCode == 36 || event.keyCode == 76, flags == .shift {
+            return submitToShiftEngine()
+        }
         guard flags.contains(.command) || flags.contains(.control) else { return false }
         let key = event.shortcutCharacters
         if flags == .command, key == "w" {
@@ -439,11 +449,9 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
     /// The tab that already has `url`, among the same tabs as the rows
     /// (openTabs) but not only the three listed: Return goes there rather
     /// than opening the page a second time.
-    private func openTab(for url: URL, in target: Browser) -> (owner: Browser, id: Tab.ID)? {
+    private func openTab(for url: URL, in target: Browser) -> (owner: Browser, tab: Tab)? {
         for browser in windows(for: target) {
-            if let tab = browser.tabs.first(where: { !$0.shy && !$0.bench && Browser.samePage(url, $0.address) }) {
-                return (browser, tab.id)
-            }
+            if let tab = browser.openTab(for: url) { return (browser, tab) }
         }
         return nil
     }
@@ -496,7 +504,7 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         } else if let chosen {
             url = chosen.url
         } else if let ending {
-            url = Address.url(from: typed + ending)
+            url = History.finishedPlace(typed + ending, among: offers) ?? Address.url(from: typed + ending)
         } else {
             url = target.destination(for: typed)
         }
@@ -518,11 +526,28 @@ final class Launcher: NSObject, ObservableObject, NSWindowDelegate {
         } else if let open = openTab(for: url, in: target) {
             // Already open — typed out, finished by the grey ending, or a row
             // lower than the open pages reach: that tab, not a second one.
-            go(to: open.id, in: open.owner)
+            open.tab.goToSection(of: url)
+            go(to: open.tab.id, in: open.owner)
         } else {
             Links.land(url)
         }
         comeForward()
+    }
+
+    /// Shift-Return, as Browser.submitToShiftEngine: exactly what was
+    /// typed, searched with the engine chosen for it, and taken where
+    /// Return takes an address. False, with none chosen, leaves the key to
+    /// Return.
+    @discardableResult
+    func submitToShiftEngine() -> Bool {
+        let prefs = Shared.prefs
+        guard up, let engine = prefs.shiftEngine else { return false }
+        guard let url = Engine.url(for: typed, template: engine.template(custom: prefs.shiftCustom)) else {
+            refusals += 1
+            return true
+        }
+        submit(address: url)
+        return true
     }
 
     /// A tab already open, in its window, on screen.

@@ -4,12 +4,38 @@ import Foundation
 // swapped still finds what it meant (#762). Only a fallback, ranked below
 // exact matches.
 //
-// Works on bytes because it runs over the whole history on every key, and
-// String's own search was several times slower.
+// Keep exact search and ASCII typos on bytes: this runs over the whole
+// history on every key, and String's own search was several times slower.
 
 enum Fuzzy {
-    static func allowedDistance(for count: Int) -> Int {
-        count < 4 ? 0 : count < 8 ? 1 : 2
+    /// Prepared once per query. One letter can span several UTF-8 bytes,
+    /// and swapping two such letters still costs just one edit.
+    struct Word {
+        let bytes: [UInt8]
+        let letters: [Character]?
+
+        var allowsTypo: Bool { (letters?.count ?? bytes.count) >= 4 }
+
+        init(_ bytes: [UInt8]) {
+            self.bytes = bytes
+            letters = bytes.contains { $0 >= 0x80 } ? Array(String(decoding: bytes, as: UTF8.self)) : nil
+        }
+    }
+
+    /// 1 if every word is in `text` as typed, 0 if one needed a typo
+    /// forgiven, nil if one isn't there. Both are lowercased.
+    static func match(_ typed: [Word], in text: String) -> Int? {
+        var text = text
+        return text.withUTF8 { match(typed, in: $0) }
+    }
+
+    static func match(_ typed: [Word], in text: UnsafeBufferPointer<UInt8>) -> Int? {
+        var slipped = false
+        for word in typed where !contains(text, word.bytes) {
+            guard nearly(word, in: text) else { return nil }
+            slipped = true
+        }
+        return slipped ? 0 : 1
     }
 
     static func match(_ typed: [[UInt8]], in text: String) -> Int? {
@@ -26,10 +52,11 @@ enum Fuzzy {
         return slipped ? 0 : 1
     }
 
-    static func match(_ bytes: UnsafeBufferPointer<UInt8>, ranges: [Range<Int>], in text: UnsafeBufferPointer<UInt8>) -> Int? {
+    static func match(_ bytes: UnsafeBufferPointer<UInt8>, ranges: [Range<Int>],
+                      in text: UnsafeBufferPointer<UInt8>) -> Int? {
         var slipped = false
-        for r in ranges {
-            let word = UnsafeBufferPointer(rebasing: bytes[r])
+        for range in ranges {
+            let word = UnsafeBufferPointer(rebasing: bytes[range])
             if !contains(text, word) {
                 guard nearly(word, in: text) else { return nil }
                 slipped = true
@@ -38,9 +65,13 @@ enum Fuzzy {
         return slipped ? 0 : 1
     }
 
+    static func allowedDistance(for count: Int) -> Int {
+        count < 4 ? 0 : count < 8 ? 1 : 2
+    }
+
     static func nearly(_ typed: [UInt8], in text: String) -> Bool {
         var text = text
-        return text.withUTF8 { nearly(typed, in: $0) }
+        return text.withUTF8 { nearly(Word(typed), in: $0) }
     }
 
     static func abbreviates(_ typed: some StringProtocol, _ word: some StringProtocol) -> Bool {
@@ -164,21 +195,43 @@ enum Fuzzy {
     }
 
     private static func nearlyWordOne(_ typed: UnsafeBufferPointer<UInt8>, _ word: UnsafeBufferPointer<UInt8>) -> Bool {
-        let m = typed.count
-        let n = word.count
-        let limit = min(m, n)
-        var k = 0
-        while k < limit && typed[k] == word[k] { k += 1 }
-        if k == m { return true }
-        if k == limit { return n == m - 1 }
-        let remAfterK = m - k - 1
-        if n >= m && equalRange(typed, k + 1, word, k + 1, remAfterK) { return true }
-        if n >= m - 1 && equalRange(typed, k + 1, word, k, remAfterK) { return true }
-        if n >= m + 1 && equalRange(typed, k, word, k + 1, m - k) { return true }
-        if k + 1 < m && k + 1 < n && typed[k] == word[k + 1] && typed[k + 1] == word[k] && n >= m {
-            return equalRange(typed, k + 2, word, k + 2, m - k - 2)
+        let typedCount = typed.count
+        let wordCount = word.count
+        let limit = min(typedCount, wordCount)
+        var prefix = 0
+        while prefix < limit && typed[prefix] == word[prefix] { prefix += 1 }
+        if prefix == typedCount { return true }
+        if prefix == limit { return wordCount == typedCount - 1 }
+        let remaining = typedCount - prefix - 1
+        if wordCount >= typedCount && equalRange(typed, prefix + 1, word, prefix + 1, remaining) { return true }
+        if wordCount >= typedCount - 1 && equalRange(typed, prefix + 1, word, prefix, remaining) { return true }
+        if wordCount >= typedCount + 1 && equalRange(typed, prefix, word, prefix + 1, typedCount - prefix) { return true }
+        if prefix + 1 < typedCount, prefix + 1 < wordCount,
+           typed[prefix] == word[prefix + 1], typed[prefix + 1] == word[prefix], wordCount >= typedCount {
+            return equalRange(typed, prefix + 2, word, prefix + 2, typedCount - prefix - 2)
         }
         return false
+    }
+
+    private static func nearly(_ word: Word, in text: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard let letters = word.letters else {
+            return nearly(word.bytes, in: text, inWord: inWord)
+        }
+        guard letters.count >= 4 else { return false }
+        var range = text.indices
+        if !letters[0].isASCII, !letters[1].isASCII {
+            guard let first = text.firstIndex(where: { $0 >= 0x80 }),
+                  let last = text.lastIndex(where: { $0 >= 0x80 }) else { return false }
+            let start = text[..<first].lastIndex(of: 0x20) ?? 0
+            let end = text[last...].firstIndex(of: 0x20).map { $0 + 1 } ?? text.count
+            range = start..<end
+        }
+        let source = String(decoding: text[range], as: UTF8.self)
+        guard source.contains(letters[0]) else { return false }
+        let characters = Array(source)
+        return characters.withUnsafeBufferPointer { buffer in
+            nearly(letters, in: buffer) { $0.isLetter || $0.isNumber }
+        }
     }
 
     static func nearly(_ typed: [UInt8], in text: UnsafeBufferPointer<UInt8>) -> Bool {
@@ -188,22 +241,92 @@ enum Fuzzy {
     static func nearly(_ typed: UnsafeBufferPointer<UInt8>, in text: UnsafeBufferPointer<UInt8>) -> Bool {
         let allowed = allowedDistance(for: typed.count)
         guard allowed > 0 else { return false }
-        let m = typed.count
-        let minLen = max(2, m - allowed)
-        let t0 = typed[0]
-        let t1 = typed[1]
+        let minimumLength = max(2, typed.count - allowed)
+        let first = typed[0]
+        let second = typed[1]
         var start = 0
         while start < text.count {
             guard inWord(text[start]) else { start += 1; continue }
             var end = start + 1
             while end < text.count, inWord(text[end]) { end += 1 }
-            let len = end - start
-            if len >= minLen,
-               text[start] == t0 || (text[start] == t1 && text[start + 1] == t0) {
+            let length = end - start
+            if length >= minimumLength,
+               text[start] == first || (text[start] == second && text[start + 1] == first) {
                 let word = UnsafeBufferPointer(rebasing: text[start..<end])
                 if nearlyWord(typed, word, allowed: allowed) { return true }
             }
             start = end
+        }
+        return false
+    }
+
+    private static func nearly(_ typed: [UInt8], in text: UnsafeBufferPointer<UInt8>,
+                               inWord: (UInt8) -> Bool) -> Bool {
+        let allowed = allowedDistance(for: typed.count)
+        guard allowed > 0 else { return false }
+        let minimumLength = max(2, typed.count - allowed)
+        let first = typed[0]
+        let second = typed[1]
+        var start = 0
+        while start < text.count {
+            guard inWord(text[start]) else { start += 1; continue }
+            var end = start + 1
+            while end < text.count, inWord(text[end]) { end += 1 }
+            let length = end - start
+            if length >= minimumLength,
+               text[start] == first || (text[start] == second && text[start + 1] == first) {
+                let word = UnsafeBufferPointer(rebasing: text[start..<end])
+                if nearlyWord(typed, word, allowed: allowed) { return true }
+            }
+            start = end
+        }
+        return false
+    }
+
+    private static func nearly<Letter: Equatable>(_ typed: [Letter], in text: UnsafeBufferPointer<Letter>,
+                                                   inWord: (Letter) -> Bool) -> Bool {
+        let allowed = typed.count < 4 ? 0 : typed.count < 8 ? 1 : 2
+        guard allowed > 0 else { return false }
+        let minimumLength = max(2, typed.count - allowed)
+        let first = typed[0]
+        let second = typed[1]
+        let width = typed.count + allowed + 1
+        var before = [Int](repeating: 0, count: width)
+        var above = before
+        var row = before
+        var start = 0
+        while start < text.count {
+            guard inWord(text[start]) else { start += 1; continue }
+            var end = start
+            while end < text.count, inWord(text[end]) { end += 1 }
+            defer { start = end }
+            let word = UnsafeBufferPointer(rebasing: text[start..<end])
+            guard word.count >= minimumLength,
+                  word[0] == first || (word[0] == second && word[1] == first) else { continue }
+            let columns = min(word.count, width - 1)
+            for column in 0...columns { above[column] = column }
+            var tooFar = false
+            for index in 1...typed.count {
+                row[0] = index
+                var least = index
+                let low = max(1, index - allowed)
+                let high = min(columns, index + allowed)
+                if low > 1 { row[low - 1] = allowed + 1 }
+                if high < columns { row[high + 1] = allowed + 1 }
+                for column in low...high {
+                    var best = min(above[column] + 1, row[column - 1] + 1,
+                                   above[column - 1] + (typed[index - 1] == word[column - 1] ? 0 : 1))
+                    if index > 1, column > 1,
+                       typed[index - 1] == word[column - 2], typed[index - 2] == word[column - 1] {
+                        best = min(best, before[column - 2] + 1)
+                    }
+                    row[column] = best
+                    least = min(least, best)
+                }
+                if least > allowed { tooFar = true; break }
+                (before, above, row) = (above, row, before)
+            }
+            if !tooFar, above[(typed.count - allowed)...columns].contains(where: { $0 <= allowed }) { return true }
         }
         return false
     }

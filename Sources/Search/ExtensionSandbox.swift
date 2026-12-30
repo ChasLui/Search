@@ -18,8 +18,9 @@ final class ExtensionSandbox: NSObject, WKURLSchemeHandler {
     /// left to the page's own policy. No fetching: the extension's view lets
     /// its pages read the sites it was granted, cookies and all, and code a
     /// sandbox page is given must not do that itself. (A frame it navigates
-    /// elsewhere has the reach of any site the extension frames.)
-    nonisolated static let policy = "sandbox allow-scripts allow-forms allow-popups allow-modals; script-src-elem 'self' 'unsafe-inline'; script-src-attr 'unsafe-inline'; connect-src 'none'; child-src 'self'"
+    /// elsewhere has the reach of any site the extension frames.) The scheme
+    /// is named beside 'self' for the reason widened gives.
+    nonisolated static let policy = "sandbox allow-scripts allow-forms allow-popups allow-modals; script-src-elem 'self' \(scheme): 'unsafe-inline'; script-src-attr 'unsafe-inline'; connect-src 'none'; child-src 'self' \(scheme):"
 
     let id: String
     let folder: URL
@@ -46,7 +47,7 @@ final class ExtensionSandbox: NSObject, WKURLSchemeHandler {
               configuration.urlSchemeHandler(forURLScheme: scheme) == nil
         else { return }
         let id = context.uniqueIdentifier
-        configuration.setURLSchemeHandler(ExtensionSandbox(id: id, folder: Extensions.folder(for: id), pages: pages), forURLScheme: scheme)
+        configuration.setURLSchemeHandler(ExtensionSandbox(id: id, folder: (Extensions.owner(of: context) ?? Extensions.shared).package(id), pages: pages), forURLScheme: scheme)
         // WebKit's Manifest V3 mode (2) strips 'unsafe-eval' from script-src
         // in every document of the view, the sandbox page's own policy
         // included (Zotero's asks for it); its Manifest V2 mode (1) keeps it.
@@ -84,6 +85,23 @@ final class ExtensionSandbox: NSObject, WKURLSchemeHandler {
     nonisolated static func sandboxPages(_ manifest: [String: Any]) -> Set<String>? {
         guard let pages = (manifest["sandbox"] as? [String: Any])?["pages"] as? [String] else { return nil }
         return Set(pages.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }.filter { !$0.isEmpty })
+    }
+
+    /// A page's own policy, its 'self' read as Chrome reads it. The sandbox
+    /// pages are the extension's there; here they come from this scheme, and
+    /// 'self' is no match for it from outside, nor from inside once the
+    /// frame's sandbox attribute has made the origin opaque. The scheme
+    /// serves an extension only its own files. A sandbox page's scripts are
+    /// let in by script-src-elem: WebKit's extension modes strip the scheme
+    /// from script-src.
+    nonisolated static func widened(_ page: String, scripts: Bool = false) -> String {
+        page.replacing(#/<meta\b[^>]*\bcontent-security-policy\b[^>]*>/#.ignoresCase()) { tag in
+            var policy = String(tag.output)
+            if scripts, !policy.localizedCaseInsensitiveContains("script-src-elem") {
+                policy.replace(#/script-src(\s[^;"]*'self'[^;"]*)/#.ignoresCase()) { "\($0.output.0); script-src-elem\($0.output.1)" }
+            }
+            return policy.replacing(#/'self'(?! chrome-extension-sandbox:)/#.ignoresCase(), with: "'self' \(scheme):")
+        }
     }
 
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
@@ -157,7 +175,7 @@ final class ExtensionSandbox: NSObject, WKURLSchemeHandler {
         if type == "text/html" {
             guard pages.contains(String(file.path.dropFirst(standardizedFolderPath.count + 1))) else { return nil }
             if let html = String(data: body, encoding: .utf8) {
-                body = Data(html.replacingOccurrences(of: "<script src=\"/\(ExtensionShims.file)\"></script>", with: "").utf8)
+                body = Data(Self.widened(html.replacingOccurrences(of: "<script src=\"/\(ExtensionShims.file)\"></script>", with: ""), scripts: true).utf8)
             }
         }
         let headers = [

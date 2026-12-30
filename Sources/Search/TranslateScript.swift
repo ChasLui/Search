@@ -214,6 +214,11 @@ extension PageTranslator {
             return !!(el && el.closest && el.closest('a'));
           }
 
+          function deferred(element) {
+            return (element.hidden && getComputedStyle(element).display === 'none') ||
+              (element.getAttribute('aria-hidden') === 'true' && element.matches('[role="tabpanel"],[role="menu"],[role="listbox"]'));
+          }
+
           function closed(el) {
             if (!el || el.nodeType !== 1) return false;
             if (el.getAttribute('data-search-tr') === '1') return true;
@@ -430,6 +435,7 @@ extension PageTranslator {
           function element(el) {
             var name = el.localName;
             if (name === 'br') { close(); return NodeFilter.FILTER_SKIP; }
+            if (deferred(el)) { close(); return NodeFilter.FILTER_REJECT; }
             if (closed(el)) {
               if (INLINE[name] && el.getAttribute('data-search-tr') !== '1') fixedPart(el); else close();
               return NodeFilter.FILTER_REJECT;
@@ -475,7 +481,7 @@ extension PageTranslator {
             for (var e = el; e; ) {
               if (e.nodeType === 11) { e = e.host; continue; }
               if (e.nodeType !== 1) { e = e.parentNode; continue; }
-              if (SKIP[e.localName] || closed(e) || isChromeElement(e)) return false;
+              if (SKIP[e.localName] || deferred(e) || closed(e) || isChromeElement(e)) return false;
               e = e.parentNode;
             }
             return true;
@@ -504,6 +510,10 @@ extension PageTranslator {
                 if (k && (k.ours === t.nodeValue || k.sent === t.nodeValue)) continue;
                 changed(t.parentNode);
               } else if (r.type === 'attributes') {
+                if (r.attributeName === 'hidden' || r.attributeName === 'aria-hidden') {
+                  if (open(t)) changed(t);
+                  continue;
+                }
                 var m = attrs.get(t), rec = m && m[r.attributeName];
                 if (rec && (rec.ours === t.getAttribute(r.attributeName) || rec.sent === t.getAttribute(r.attributeName))) continue;
                 changed(t);
@@ -522,7 +532,7 @@ extension PageTranslator {
           function watch(root) {
             if (watched.indexOf(root) >= 0) return;
             watched.push(root);
-            observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS });
+            observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ATTRS.concat(['hidden', 'aria-hidden']) });
           }
 
           function ensureObserver() {
@@ -1048,17 +1058,20 @@ extension PageTranslator {
           }, { passive: true });
 
           // Prevent false Option/Shift/Command keyup triggers after click/scroll/window switch.
-          function clearModifierTap() { modDownOnly = false; }
+          function clearModifierTap() {
+            modDownOnly = false;
+            document.removeEventListener('wheel', clearModifierTap);
+          }
           window.addEventListener('blur', clearModifierTap);
           document.addEventListener('visibilitychange', clearModifierTap);
-          document.addEventListener('wheel', clearModifierTap, { passive: true });
 
           document.addEventListener('keydown', function (e) {
             if (cfg.hoverTrigger !== 'off') {
               if (isModifierKey(e.key, cfg.hoverTrigger) && !e.repeat) {
                 modDownOnly = true;
+                document.addEventListener('wheel', clearModifierTap, { passive: true });
               } else {
-                modDownOnly = false;
+                clearModifierTap();
               }
             }
             if (e.key === 'Escape') {
@@ -1109,13 +1122,13 @@ extension PageTranslator {
 
           document.addEventListener('keyup', function (e) {
             if (cfg.hoverTrigger !== 'off' && modDownOnly && isModifierKey(e.key, cfg.hoverTrigger)) {
-              modDownOnly = false;
+              clearModifierTap();
               var act = document.activeElement;
               if (!isTranslatableInput(act) && lastHoverBlock) {
                 triggerHoverBlock(lastHoverBlock);
               }
             } else {
-              modDownOnly = false;
+              clearModifierTap();
             }
           }, true);
 
@@ -1262,7 +1275,7 @@ extension PageTranslator {
           }, { passive: true });
 
           document.addEventListener('mousedown', function (e) {
-            modDownOnly = false;
+            clearModifierTap();
             if (popupHost && e.target !== popupHost) hidePopup();
             if (selBtnHost && e.target !== selBtnHost) hideSelButton();
           }, true);

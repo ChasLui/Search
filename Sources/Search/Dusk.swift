@@ -78,7 +78,7 @@ final class Dusk: ObservableObject {
     /// hasn't been measured yet (it is then taken for light, which is what
     /// gets it darkened).
     func choose(_ darkened: Bool, for host: String, native: Bool?) {
-        let measured = !(native ?? false)
+        let measured = !Dusk.leftAlone(host) && !(native ?? false)
         if darkened == measured { sites[host] = nil } else { sites[host] = darkened }
         Store.settings.set(sites, forKey: "dusk.sites")
         revision += 1
@@ -97,13 +97,13 @@ final class Dusk: ObservableObject {
     func wanted(_ host: String?) -> Bool {
         guard active, Dusk.frameIsDark, let host else { return false }
         if let chosen = sites[host] { return chosen }
-        return seen[host] == false
+        return !Dusk.leftAlone(host) && seen[host] == false
     }
 
     /// Whether a page on `host` is still to be looked at, from outside it
     /// (see look): on, Search dark, and neither switched nor known light.
     func unsure(_ host: String?) -> Bool {
-        guard active, Dusk.frameIsDark, let host, sites[host] == nil else { return false }
+        guard active, Dusk.frameIsDark, let host, sites[host] == nil, !Dusk.leftAlone(host) else { return false }
         return seen[host] != false
     }
 
@@ -140,7 +140,7 @@ final class Dusk: ObservableObject {
     /// For each new document on `host`, or nil. `light`: what the page up
     /// now was just seen to be, for a private tab, which keeps nothing.
     func script(for host: String?, light: Bool = false) -> String? {
-        guard let host, wanted(host) || light && active && Dusk.frameIsDark && sites[host] != false else { return nil }
+        guard let host, wanted(host) || light && active && Dusk.frameIsDark && sites[host] != false && !Dusk.leftAlone(host) else { return nil }
         return Dusk.page(config(for: host, light: light))
     }
 
@@ -150,6 +150,15 @@ final class Dusk: ObservableObject {
     }
 
     static let letGo = "window.__officeDusk && window.__officeDusk.update({ on: false })"
+
+    /// A page on a site with nothing chosen and not known light (unsure) is
+    /// let go rather than looked at when it is darkened on a site measured
+    /// dark: what darkened it was a choice, now taken back (#2617). A
+    /// private tab keeps its own ⇧⌘D (forced) and a page measured light
+    /// stays darkened.
+    nonisolated static func letsGoUnsure(dusked: Bool, shy: Bool, native: Bool?) -> Bool {
+        dusked && !shy && native == true
+    }
 
     /// A private tab's ⇧⌘D: this page, whatever it measured, kept nowhere.
     func forced(for host: String, _ on: Bool) -> String {
@@ -178,6 +187,15 @@ final class Dusk: ObservableObject {
     /// There a page the colours can't do is left as the site made it.
     nonisolated static func filters(_ host: String) -> Bool {
         host != "docs.google.com"
+    }
+
+    /// Whether `host` is left as its site made it unless ⇧⌘D darkens it:
+    /// Google's editors (Docs, Sheets, Slides). Their sheet and page are a
+    /// canvas the darkening can't reach, so it only ever turned the bars
+    /// around them, while Sheets, darkened, refused to edit a cell ("Try
+    /// reloading", #2196). Nothing goes into them unless asked for.
+    nonisolated static func leftAlone(_ host: String) -> Bool {
+        host == "docs.google.com"
     }
 
     /// Whether a page is dark, from outside it: a picture of what it shows,
@@ -217,7 +235,8 @@ final class Dusk: ObservableObject {
     }
 
     private static func page(_ config: String) -> String {
-        "(\(whole))(\(config));"
+        let engine = ClearPages.on ? whole.replacingOccurrences(of: DuskColours.glassSlot, with: "true") : whole
+        return "(\(engine))(\(config));"
     }
 
     /// The page script with the colour engine in its place (see DuskColours.swift).
@@ -284,10 +303,16 @@ final class Dusk: ObservableObject {
         if (doc.adoptedStyleSheets.indexOf(sheet) < 0) doc.adoptedStyleSheets = doc.adoptedStyleSheets.concat([sheet]);
       };
 
+      // DuskColours leaves an iframe's colour scheme alone to preserve its
+      // transparent canvas. Its media query can therefore say light even
+      // while the top page is darkened. Use the same gate for measuring
+      // and painting, including in nested frames (#2517).
+      var active = function () { return config.on && (framed ? topOn : scheme.matches); };
       var wanted = function () {
-        if (framed) return config.on && scheme.matches && topOn && native === false;
+        if (!active()) return false;
+        if (framed) return native === false;
         var chosen = ours() ? config.choice : null;
-        if (!config.on || !scheme.matches || chosen === false) return false;
+        if (chosen === false) return false;
         return chosen === true || native === false;
       };
 
@@ -679,7 +704,7 @@ final class Dusk: ObservableObject {
           watchedBody = doc.body;
           watchTheme(watchedBody);
         }
-        if (!config.on || !scheme.matches || framed && !topOn) { apply(); return; }
+        if (!active()) { apply(); return; }
         // Once the page shows in its own colours, it isn't measured again.
         // Measuring sets our sheets aside and back, which has the page's whole
         // style worked out four times over, and sites change the classes on
@@ -796,7 +821,8 @@ final class DuskRelay: NSObject, WKScriptMessageHandler {
                     DuskRelay.tell(frame, on, in: web) { gone in if gone { tab.duskFrames.removeAll { $0 === frame } } }
                 }
             }
-            web.underPageBackgroundColor = on ? Dusk.underPage : nil
+            // On the glass the shade under the page stays clear (ClearPages).
+            web.underPageBackgroundColor = ClearPages.on ? .clear : (on ? Dusk.underPage : nil)
         }
     }
 

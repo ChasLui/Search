@@ -60,6 +60,23 @@ enum Player {
     """
 }
 
+/// A tab left playing is out of sight before WebKit answers whether its
+/// video can float. Its row flashed at the foot of the sidebar until the
+/// little window opened. Either pane of a split may float. Count requests
+/// for each tab, as a quick switch back and away can leave two unanswered.
+struct PlayerHolds {
+    private var counts: [Tab.ID: Int] = [:]
+
+    mutating func begin(_ id: Tab.ID) { counts[id, default: 0] += 1 }
+
+    mutating func end(_ id: Tab.ID) {
+        guard let n = counts[id] else { return }
+        counts[id] = n > 1 ? n - 1 : nil
+    }
+
+    func held(_ id: Tab.ID) -> Bool { counts[id] != nil }
+}
+
 extension Browser {
     /// The tabs the player is for: every one making a sound out of sight,
     /// pinned or not, in this space or left playing in another, the newest
@@ -72,7 +89,9 @@ extension Browser {
     /// window and store, and a click goes there. Empty with the switch off,
     /// with the tabs across the top, or with the sidebar as icons only.
     var players: [Tab] {
-        guard prefs.showsPlayer, prefs.sidebar, !prefs.iconColumn else { return [] }
+        // Not with the icons opened over the page either: their column has
+        // no room for a row, and the rows keep the places it leaves them.
+        guard prefs.showsPlayer, prefs.sidebar, !prefs.iconColumn, !prefs.iconsOpened else { return [] }
         let mine = playing(shown: visibleTabIDs)
         guard merges else { return mine }
         // A tucked window has nothing on screen: its tab in front plays out
@@ -87,7 +106,7 @@ extension Browser {
         guard !sounding.isEmpty else { return [] }
         let all = tabs + parkedTabs
         return sounding.reversed().compactMap { id in
-            guard !shown.contains(id), id != floating, id != pictured else { return nil }
+            guard !shown.contains(id), !playerHolds.held(id), id != floating, id != pictured else { return nil }
             guard let tab = all.first(where: { $0.id == id }), !tab.inPictureInPicture else { return nil }
             return tab
         }
@@ -111,7 +130,7 @@ extension Browser {
             switchSpace(to: space)
         }
         guard let tab = tabs.first(where: { $0.id == tab.id }) else { return }
-        select(tab)
+        select(tab, taking: true)
     }
 
     /// A tab's sound started or stopped, or the player paused it or let it
@@ -136,17 +155,20 @@ struct PlayerRow: View {
     @ObservedObject var browser: Browser
     @ObservedObject var prefs: Preferences
     @ObservedObject var tab: Tab
+    var bordered = true
 
     @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 8) {
             Mark(icon: tab.icon, letter: tab.monogram, size: prefs.roomyTabs ? 17 : 15)
-            Text(tab.displayLabel)
+                .playerPart(.icon)
+            Text(tab.label)
                 .font(.system(size: prefs.sideTitle))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(hovering ? Palette.ink.opacity(0.7) : Palette.muted)
+                .playerPart(.title)
             Spacer(minLength: 0)
             if tab.stilled && hovering {
                 // Paused from here and not wanted again: the row goes until
@@ -157,6 +179,7 @@ struct PlayerRow: View {
             PlayerButton(symbol: tab.stilled ? "play.fill" : "pause.fill", help: tab.stilled ? "Play" : "Pause") {
                 if tab.stilled { tab.playAgain() } else { tab.still() }
             }
+            .playerPart(.play)
         }
         .padding(.leading, 10)
         .padding(.trailing, 7)
@@ -166,10 +189,12 @@ struct PlayerRow: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(hovering ? greys.hover : .clear)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Palette.hairline, lineWidth: 1)
-        )
+        .overlay {
+            if bordered {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Palette.hairline, lineWidth: 1)
+            }
+        }
         .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         // The buttons take their own clicks; the rest of the row is the way
         // to the tab.

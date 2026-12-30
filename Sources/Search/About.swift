@@ -62,6 +62,17 @@ struct AboutView: View {
                 .foregroundStyle(Palette.muted)
                 .textSelection(.enabled)
                 .padding(.top, 3)
+            // The site, as a link: a web search for "Search" no longer
+            // finds it first.
+            Button { Links.openWebsite() } label: {
+                Text(verbatim: Links.website.host() ?? "searchbrowser.app")
+                    .font(.system(size: 11))
+                    .underline()
+                    .foregroundStyle(Palette.muted)
+            }
+            .buttonStyle(.plain)
+            .help(Language.shared.text("Open searchbrowser.app in a tab", fallback: "Open searchbrowser.app in a tab"))
+            .padding(.top, 3)
             if WhatsNew.current != nil {
                 Pill("page.release-notes", action: whatsNew)
                     .padding(.top, 12)

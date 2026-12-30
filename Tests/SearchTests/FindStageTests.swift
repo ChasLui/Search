@@ -66,7 +66,7 @@ final class FindStageTests: XCTestCase {
             orchid orchid orchid
             <script>window.pageClicks = 0; window.findFixtureReady = true;</script>
             </body>
-            """, baseURL: URL(string: "https://find-stage.invalid/"))
+            """, baseURL: nil)
         try await waitUntil("the fixture page loads") {
             (try? await web.evaluateJavaScript("window.findFixtureReady")) as? Bool == true
         }
@@ -84,8 +84,16 @@ final class FindStageTests: XCTestCase {
             XCTAssertEqual(browser.findStatus, query.isEmpty ? nil : query == "missing" ? "No matches" : "1 of 3")
             try await assertControlsHit(in: bar, stage: stage)
         }
-        let highlighted = try await web.evaluateJavaScript("CSS.highlights.get('search-find-match')?.size ?? 0")
-        XCTAssertEqual(highlighted as? Int, 3)
+        func highlightCount() async throws -> Int? {
+            let count: Any = try await withCheckedThrowingContinuation { continuation in
+                web.evaluateJavaScript("CSS.highlights.get('search-find-match')?.size ?? 0", in: nil, in: Web.world) {
+                    continuation.resume(with: $0)
+                }
+            }
+            return count as? Int
+        }
+        let highlighted = try await highlightCount()
+        XCTAssertEqual(highlighted, 3)
 
         let point = bar.convert(closePoint(in: bar), to: nil)
         let target = try XCTUnwrap(stage.hitTest(stage.superview!.convert(point, from: nil)))
@@ -101,7 +109,7 @@ final class FindStageTests: XCTestCase {
         }
         try await waitUntil("X closes Find and clears page highlights") {
             guard !browser.finding else { return false }
-            return (try await web.evaluateJavaScript("CSS.highlights.get('search-find-match')?.size ?? 0")) as? Int == 0
+            return try await highlightCount() == 0
         }
         XCTAssertEqual(browser.needle, "")
         XCTAssertNil(browser.findResult)
@@ -127,7 +135,7 @@ final class FindStageTests: XCTestCase {
             <input id="input" value="a this.word b">
             <textarea id="area">a this.word b</textarea>
             <script>window.findFixtureReady = true;</script>
-            """, baseURL: URL(string: "https://find-stage.invalid/"))
+            """, baseURL: nil)
         try await waitUntil("the fixture page loads") {
             (try? await web.evaluateJavaScript("window.findFixtureReady")) as? Bool == true
         }
@@ -189,7 +197,7 @@ final class FindStageTests: XCTestCase {
                 <input id="prior" value="original caret">
                 <textarea id="area">a this.word b</textarea>
                 <script>window.findFixtureReady = true;</script>
-                """, baseURL: URL(string: "https://find-stage.invalid/"))
+                """, baseURL: nil)
             try await waitUntil("the pane fixture loads") {
                 (try? await tab.web.evaluateJavaScript("window.findFixtureReady")) as? Bool == true
             }

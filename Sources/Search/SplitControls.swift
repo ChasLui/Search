@@ -26,7 +26,10 @@ struct SplitPaneControls: View {
                 .opacity(index == count - 1 ? 0.35 : 1)
             // Remove from Split View in the tab's menu; of a pair, the same
             // as Separate Split Tabs.
-            Door(icon: "rectangle.portrait.and.arrow.right", help: language.text("ui.remove_from_split_view", fallback: "Remove from Split View")) { browser.leaveSplit(tab) }
+            Door(icon: "rectangle.portrait.and.arrow.right",
+                 help: language.text("ui.remove_from_split_view", fallback: "Remove from Split View")) {
+                browser.leaveSplit(tab, inRow: true)
+            }
             // As the row's cross: a grouped page is put away rather than closed.
             Door(icon: "xmark", help: language.text("ui.close_tab", fallback: "Close Tab")) { browser.close(tab) }
         }
@@ -35,5 +38,57 @@ struct SplitPaneControls: View {
         .background(Capsule(style: .continuous).fill(.regularMaterial))
         .overlay(Capsule(style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
         .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+    }
+}
+
+/// With Settings › A toolbar on each page in Split View on and the address
+/// above the page, each page of the split on screen has a row of its own,
+/// as in Arc: its back, forward and reload, its address and a button to
+/// close it. The one row above the pages gives way to them (ContentView).
+struct PaneToolbar: View {
+    @ObservedObject var browser: Browser
+    let tab: Tab
+    /// Each page's own corners, for the row's top two.
+    var corner: CGFloat = 0
+    /// Along the window's top, in its title bar.
+    var atTop = false
+
+    /// The room the stage leaves above each page (PaneStage.paneHead).
+    static let height: CGFloat = 40
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if browser.prefs.helmDoors > 0 { Helm(browser: browser, tab: tab) }
+            AddressLine(browser: browser, height: 28, cardAtEnd: true, tab: tab)
+                // Its suggestions hang over the page below.
+                .zIndex(1)
+            Door(icon: "xmark", help: "Close Tab") { browser.close(tab) }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: PaneToolbar.height)
+        // With Show only the site, the page's own colour, over the ground
+        // and the hairline under it.
+        .modifier(PageTint(tab: browser.prefs.tintsAddress ? tab : nil, corner: corner))
+        // As behind the one row (Toolbar): the window holds still under the
+        // pointer on the row's controls. Without it macOS took a press on
+        // their upper part, which lies in the title bar, for the start of a
+        // drag of the window, and the button never heard of it.
+        .background { if atTop { DragStrip(reserved: .greatestFiniteMagnitude, band: 30) } }
+        .background(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
+                UnevenRoundedRectangle(topLeadingRadius: corner, topTrailingRadius: corner, style: .continuous)
+                    .fill(Palette.ground)
+                Rectangle().fill(Palette.hairline).frame(height: 1)
+            }
+        }
+        .environment(\.greys, .white)
+    }
+}
+
+extension Browser {
+    /// Each page of the split on screen has its own toolbar (PaneToolbar),
+    /// in place of the one row above the page.
+    var paneToolbarsShown: Bool {
+        prefs.paneToolbars && prefs.toolbar && activeSplit != nil && pageAhead == nil
     }
 }

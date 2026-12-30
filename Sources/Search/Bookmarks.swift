@@ -315,8 +315,10 @@ final class Bookmarks {
             sites = built
             siteIndex = built.count >= 64 ? SiteIndex.build(built) : nil
         }
+        // The address starting with what was typed first, then the name,
+        // then a word anywhere, then a typo; among equals, the shorter
+        // address.
         guard let allSites = sites, !allSites.isEmpty else { return ([], []) }
-
         let typedWords = words.map { Array($0.utf8) }
         var best: [(site: Site, score: Int)] = []
         best.reserveCapacity(limit)
@@ -379,7 +381,14 @@ final class Bookmarks {
         }
 
         if best.count < limit && typedWords.contains(where: { $0.count >= 4 }) {
-            if let index = siteIndex {
+            if needle.utf8.contains(where: { $0 >= 0x80 }) {
+                let prepared = typedWords.map(Fuzzy.Word.init)
+                if prepared.contains(where: \.allowsTypo) {
+                    for site in allSites where Fuzzy.match(prepared, in: site.findable) == 0 {
+                        offer(site, score: 0)
+                    }
+                }
+            } else if let index = siteIndex {
                 var candidateSet: Set<Int> = []
                 for w in typedWords where w.count >= 4 {
                     let allowed = Fuzzy.allowedDistance(for: w.count)
@@ -477,8 +486,20 @@ final class Bookmarks {
     /// The sites of the top-level folder called Home, for a blank tab's grid
     /// (HomeGrid.swift): sixteen at most, four to a row.
     var homeSites: [Bookmark] {
-        let home = roots.first { $0.isFolder && $0.title.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("Home") == .orderedSame }
-        return Array((home?.children ?? []).filter { !$0.isFolder && $0.address != nil }.prefix(16))
+        homeSites(limit: 16) { _ in true }
+    }
+
+    /// Stop as soon as the visible places are filled. In a large Home
+    /// folder even making a URL for every remaining bookmark adds up.
+    func homeSites(limit: Int, accepting accepts: (URL) -> Bool) -> [Bookmark] {
+        guard limit > 0, let children = homeFolder?.children else { return [] }
+        var sites: [Bookmark] = []
+        for child in children {
+            guard let address = child.address, accepts(address) else { continue }
+            sites.append(child)
+            if sites.count == limit { break }
+        }
+        return sites
     }
 
     private func first(where test: (Bookmark) -> Bool) -> Bookmark? {
@@ -532,6 +553,14 @@ final class Bookmarks {
         roots.append(made)
         save()
         return made
+    }
+
+    /// The address given in the manager can be kept before visiting its
+    /// page. If it was kept already, the manager goes to that bookmark.
+    func add(address: String, title: String) -> Bookmark? {
+        guard let url = Address.url(from: address) else { return nil }
+        if ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host()?.isEmpty != false { return nil }
+        return bookmark(for: url) ?? add(url, title: title.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     func contains(_ url: URL) -> Bool {
@@ -921,6 +950,18 @@ final class Bookmarks {
         }
     }
 
+    func askNewBookmark(title: String = "", address: String = "", invalid: Bool = false, made: @escaping (Bookmark) -> Void) {
+        Ask.newBookmark(title: title, address: address, invalid: invalid) { title, address in
+            guard let node = self.add(address: address, title: title) else {
+                DispatchQueue.main.async {
+                    self.askNewBookmark(title: title, address: address, invalid: true, made: made)
+                }
+                return
+            }
+            made(node)
+        }
+    }
+
     /// A folder with bookmarks in it asks first: they all go with it, and
     /// there is no taking it back. Anything else goes at once.
     func askRemove(_ node: Bookmark) {
@@ -1052,6 +1093,7 @@ struct BookmarkOutline: View {
     /// Cancel: the Bookmarks page only, not the list under the bookmark
     /// button.
     var editable = false
+    var commandClickInNewTab = false
     let open: (URL) -> Void
     let openInNewTab: (URL) -> Void
 
@@ -1173,7 +1215,7 @@ struct BookmarkOutline: View {
         .id(node.id)
         .overlay {
             if let url = node.url.flatMap(URL.init(string:)) {
-                MiddleClick { openInNewTab(url) }
+                MiddleClick(command: commandClickInNewTab) { openInNewTab(url) }
             }
         }
         .onDrag {
@@ -1422,16 +1464,19 @@ struct BookmarkOutline: View {
             // Leaving a field keeps what it holds; leaving both closes the
             // row. Return goes on to the address, then closes; Escape is
             // Cancel.
-            .onChange(of: editing, initial: true) { _, now in
+            .onChange(of: editing, initial: true) { was, now in
                 if now {
                     startTitle = node.title
                     startURL = node.url
                     name = node.title
                     address = node.url ?? ""
                     DispatchQueue.main.async { field = .name }
-                } else {
+                } else if was {
                     // Closed some other way, another row's Edit say: what
-                    // was typed is still kept.
+                    // was typed is still kept. Only a row that was open:
+                    // the first call, as a row shows, has nothing typed,
+                    // and keeping its empty name emptied every bookmark
+                    // the list showed (#2175).
                     keepName()
                     keepAddress()
                     field = nil
@@ -1829,7 +1874,7 @@ struct BookmarksDropdown: View {
                     .padding(14)
             } else {
                 ScrollView {
-                    BookmarkOutline(bookmarks: bookmarks, expanded: $expanded, browser: browser) { url in
+                    BookmarkOutline(bookmarks: bookmarks, expanded: $expanded, browser: browser, commandClickInNewTab: true) { url in
                         browser.pickBookmark(url)
                     } openInNewTab: { url in
                         browser.pickBookmark(url, inNewTab: true)
@@ -1978,8 +2023,9 @@ struct BookmarksPanel: View {
                 Pill("ui.bring_in") { browser.lead(to: InternalPage(.importing)) }
                 Pill("ui.file") { browser.importFile() }
                 Spacer()
-                Pill("ui.new_folder") { bookmarks.askNewFolder(in: nil) }
-                CountText(key: "count.bookmarks", count: bookmarks.count)
+                Pill("ui.new_bookmark") { bookmarks.askNewBookmark { show($0) } }
+                Pill("New Folder…") { bookmarks.askNewFolder(in: nil) }
+                Text(bookmarks.count == 1 ? "1 bookmark" : "\(bookmarks.count) bookmarks")
                     .font(.system(size: 12))
                     .foregroundStyle(Palette.muted)
             }

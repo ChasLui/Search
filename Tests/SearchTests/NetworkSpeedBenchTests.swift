@@ -1233,7 +1233,7 @@ final class NetworkSpeedBenchTests: XCTestCase {
         let helloWire = try encodeLine(["do": "hello", "client": "net-bench"])
         async let helloReplyTask = Self.unixRoundTrip(fd: fd, wire: helloWire, queue: ioQueue)
         try await waitUntil(timeoutSeconds: 5) {
-            control.session?.consent.state == .asking
+            control.asking != nil
         }
         control.answerForTest(allow: true, seesTabs: true)
         let helloData = try await helloReplyTask

@@ -44,6 +44,12 @@ if !skipDevTools {
             exclude: ["package.json"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(
+            name: "DevToolsFullUnitTests",
+            dependencies: ["DevToolsFull"],
+            path: "Tests/DevToolsFullUnitTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 }
 targets += [

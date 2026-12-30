@@ -1,3 +1,4 @@
+import JavaScriptCore
 import XCTest
 @testable import Search
 
@@ -18,6 +19,12 @@ final class ExtensionShimGenerationTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("unreadable.js"), withIntermediateDirectories: true)
 
         let generated = ExtensionShims.shim(for: folder)
+        let context = try XCTUnwrap(JSContext())
+        for source in [generated, ExtensionShims.contentShim(generated)] {
+            context.setObject(source, forKeyedSubscript: "source" as NSString)
+            let compiled = context.evaluateScript("typeof new Function(source) === 'function'")
+            XCTAssertTrue(compiled?.toBool() == true, context.exception?.toString() ?? "Invalid extension script")
+        }
         XCTAssertTrue(generated.contains("const mentioned = new Set([\"runtime.onStartup\",\"tabs.onUpdated\"]);"))
         XCTAssertFalse(generated.contains("tabs.onIgnored"))
         XCTAssertFalse(generated.contains("searchShim.onIgnored"))

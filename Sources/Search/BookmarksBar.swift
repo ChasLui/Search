@@ -6,8 +6,10 @@ extension Browser {
         guard prefs.bookmarksBar else { return false }
         // Folded away, the bar goes with the tabs, except on a new tab when
         // it is asked for on new tabs only: there it is the way to the
-        // bookmarks with the column out of sight (#1625).
-        if folded {
+        // bookmarks with the column out of sight (#1625). With the address in
+        // its row above the page, that row stays when the column folds, and
+        // the bar stays under it, as in other browsers (reported by email).
+        if folded, !prefs.toolbar {
             return prefs.sidebar && prefs.bookmarksNewTabOnly && active?.isBlank == true
         }
         return !prefs.bookmarksNewTabOnly || (active?.isBlank ?? true)
@@ -23,7 +25,7 @@ extension Browser {
 // Off unless asked for — Settings › Tabs, or Bookmarks › Show Bookmarks Bar
 // — since the page gives up a strip of its height to it. It goes with the
 // tabs when they fold away (⌘S), except on a new tab with Show the
-// bookmarks bar only on new tabs. A video filling the screen takes the bar away.
+// bookmarks bar only on new tabs, or under the address's row above the page. A video filling the screen takes the bar away.
 //
 // Icons only (idea 980), also off unless asked for: every bookmark as its
 // icon alone, its name on hover, as Edge's "Show icons only" and Vivaldi's
@@ -137,20 +139,26 @@ struct BookmarksBar: View {
                 ZStack {
                     // On glass the window's ground, colour and all, shows
                     // through (Glass.swift).
-                    if browser.homeBehindChrome {
-                        Palette.ground.opacity(HomeBackground.chromeTint)
+                    if browser.homeCanShow {
+                        HomeBlend(mix: browser.washMix, atRest: browser.homeBehindChrome) {
+                            ground == .frame ? Palette.frame : Palette.ground
+                        } home: {
+                            Palette.ground.opacity(HomeBackground.chromeTint)
+                        }
                     } else if !browser.glassy {
                         ground == .frame ? Palette.frame : Palette.ground
                     }
                     // The tabs' wash carried on under them, or the colour
                     // stopped at the bar's edge.
-                    if !browser.glassy && !browser.homeBehindChrome { SpaceWash(look: browser.wash) }
+                    if !browser.glassy { SpaceWash(look: browser.chromeWash, mix: browser.washMix) }
                 }
             }
         }
         .overlay(alignment: .bottom) {
             if ground == .own { Rectangle().fill(Palette.hairline).frame(height: 1) }
         }
+        // On a Bold space, its greys, unless the bar has a ground of its own.
+        .transformEnvironment(\.greys) { if browser.boldGround && ground != .own { $0 = .bold } }
     }
 
     /// The » at the bar's end, when some don't fit: a menu of those.
@@ -181,6 +189,8 @@ struct BookmarksBar: View {
         var iconsOnly = false
         let act: () -> Void
         @State private var hovering = false
+        /// Drawn again when an icon arrives (Favicons.arrivals).
+        @ObservedObject private var arrivals = Favicons.shared.arrivals
 
         /// Its icon alone: renamed to nothing, or every bookmark with icons
         /// only. A folder keeps its name.
@@ -264,6 +274,9 @@ struct BookmarkActions: View {
             Button { browser.openInSplit(url) } label: { Text("ui.open_in_split_view", bundle: Language.resources) }
         }
         Button { browser.openShy(url) } label: { Text("ui.open_in_private_tab", bundle: Language.resources) }
+        if let browsers = OtherBrowsers(url, from: browser.tabInFront, enabled: browser.prefs.offersOtherBrowsers) {
+            browsers.menu
+        }
         Divider()
         Button { bookmarks.askRename(node) } label: { Text("ui.rename", bundle: Language.resources) }
         Button { bookmarks.askAddress(node) } label: { Text("ui.edit_address", bundle: Language.resources) }
@@ -290,6 +303,10 @@ struct BookmarkActions: View {
         Divider()
         Button { bookmarks.askRename(node) } label: { Text("ui.rename", bundle: Language.resources) }
         Button { bookmarks.askNewFolder(in: node.id) } label: { Text("ui.new_folder_inside", bundle: Language.resources) }
+        // Its links as a space's pinned rows (SpaceFolders.swift).
+        if browser.convertsFolders {
+            Button(Language.shared.text("Convert to Space…", fallback: "Convert to Space…")) { browser.askSpaceFromFolder(node) }
+        }
         Divider()
         moveMenu(node)
         Button(role: .destructive) { bookmarks.askRemove(node) } label: { Text("Remove", bundle: Language.resources) }
@@ -330,6 +347,10 @@ struct SideBookmarks: View {
     @ObservedObject var prefs: Preferences
     let bookmarks: Bookmarks
     var compact = false
+    /// With the column of icons opened over the page (Preferences.iconsOpened):
+    /// each mark's name in the room beside it. The marks keep their lines and
+    /// their heights, so opening the names moves nothing down the column.
+    var names = false
     /// The width the column has for it, inside its margins: how many tiles
     /// go across with icons only.
     var room: CGFloat = 0
@@ -410,7 +431,7 @@ struct SideBookmarks: View {
         let open = SideBookmarks.open(bookmarks, compact: compact)
         let lines = SideBookmarks.lines(bookmarks.roots, tiles: tiles, room: room, row: prefs.sideRow, open: open)
         VStack(spacing: 0) {
-            VStack(alignment: compact ? .center : .leading, spacing: SideBookmarks.gap) {
+            VStack(alignment: compact && !names ? .center : .leading, spacing: SideBookmarks.gap) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                     Group {
                         if tiles, let first = line.nodes.first, !first.isFolder {
@@ -423,7 +444,7 @@ struct SideBookmarks: View {
                         } else {
                             ForEach(line.nodes) { node in
                                 Row(browser: browser, prefs: prefs, bookmarks: bookmarks, node: node, compact: compact,
-                                    tree: open != nil, isOpen: open?.contains(node.id) == true)
+                                    tree: open != nil, isOpen: open?.contains(node.id) == true, named: names)
                             }
                         }
                     }
@@ -455,14 +476,30 @@ struct SideBookmarks: View {
         /// A folder folds open in place: not with the column icons only.
         var tree = false
         var isOpen = false
+        /// Its name beside its mark (the icons opened over the page).
+        var named = false
         @State private var hovering = false
+        /// Drawn again when an icon arrives (Favicons.arrivals).
+        @ObservedObject private var arrivals = Favicons.shared.arrivals
 
         private var url: URL? { node.url.flatMap(URL.init(string:)) }
         private var title: String { node.unnamed ? (node.host ?? node.title) : node.title }
 
         var body: some View {
             Group {
-                if compact {
+                if compact, named {
+                    HStack(spacing: 8) {
+                        mark.frame(width: Metrics.iconTile, height: Metrics.iconTile)
+                        Text(title)
+                            .font(.system(size: prefs.sideTitle))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.trailing, 10)
+                    .frame(height: Metrics.iconTile)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else if compact {
                     mark.frame(width: Metrics.iconTile, height: Metrics.iconTile)
                 } else if tile {
                     mark.frame(width: prefs.sideRow, height: prefs.sideRow)
@@ -475,7 +512,7 @@ struct SideBookmarks: View {
                             // in a Finder list.
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 8, weight: .semibold))
-                                .foregroundStyle(Palette.muted)
+                                .foregroundStyle(greys.bold ? greys.muted : Palette.muted)
                                 .rotationEffect(.degrees(isOpen ? 90 : 0))
                                 .opacity(node.isFolder ? 1 : 0)
                                 .frame(width: 8)
@@ -493,7 +530,7 @@ struct SideBookmarks: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .foregroundStyle(prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.75))
+            .foregroundStyle(greys.bold ? (hovering ? Palette.ink : greys.muted) : prefs.highContrastText || hovering ? Palette.ink : Palette.ink.opacity(0.75))
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(hovering ? greys.hover : .clear))
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .onTapGesture {
@@ -502,7 +539,7 @@ struct SideBookmarks: View {
                 } else if node.isFolder {
                     BookmarkMenu.shared.popUp(node)
                 } else if let url {
-                    browser.openBookmark(url)
+                    browser.openSideBookmark(url)
                 }
             }
             .overlay {
@@ -514,7 +551,7 @@ struct SideBookmarks: View {
             }
             .onHover { hovering = $0 }
             .contextMenu { BookmarkActions(browser: browser, bookmarks: bookmarks, node: node) }
-            .help(compact ? title : tile ? BookmarksBar.Item.tip(node, iconsOnly: true) : (node.url ?? node.title))
+            .help(compact && !named ? title : tile ? BookmarksBar.Item.tip(node, iconsOnly: true) : (node.url ?? node.title))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title)
             .accessibilityAddTraits(node.isFolder ? .isButton : .isLink)

@@ -81,6 +81,47 @@ final class DownloadsOpeningTests: XCTestCase {
         XCTAssertFalse(browser.hoarding)
     }
 
+    func testTheDownloadsPanelShortcutCanBeAssignedAndToggled() throws {
+        let saved = Store.settings.object(forKey: "shortcuts")
+        Store.settings.removeObject(forKey: "shortcuts")
+        defer { Store.settings.set(saved, forKey: "shortcuts") }
+
+        let id = "history.toggleDownloadsPanel"
+        let store = ShortcutStore()
+        XCTAssertNil(store.key(for: id))
+        let show = try XCTUnwrap(Command.named("history.downloads"))
+        XCTAssertEqual(store.key(for: show.id), KeyCombo("j", shift: true))
+
+        let key = KeyCombo("j")
+        store.assign(key, to: id)
+        let toggle = try XCTUnwrap(ShortcutStore().customCommand(on: key))
+        XCTAssertEqual(toggle.id, id)
+
+        let browser = Browser(record: WindowRecord())
+        let opening = browser.prefs.downloadsOpening
+        defer { browser.prefs.downloadsOpening = opening }
+        browser.prefs.downloadsOpening = .tab
+        XCTAssertFalse(AddressCommand.menu(id).available(in: browser))
+        toggle.run(browser)
+        XCTAssertEqual(browser.sidePanel, .downloads)
+        XCTAssertTrue(browser.sidePanelShown)
+        XCTAssertFalse(browser.hoarding)
+        toggle.run(browser)
+        XCTAssertNil(browser.sidePanel)
+        XCTAssertFalse(browser.sidePanelShown)
+
+        browser.prefs.downloadsOpening = .panel
+        show.run(browser)
+        show.run(browser)
+        XCTAssertEqual(browser.sidePanel, .downloads)
+        XCTAssertTrue(browser.sidePanelShown)
+
+        let popup = Browser(record: WindowRecord(), websitePopup: true)
+        toggle.run(popup)
+        XCTAssertNil(popup.sidePanel)
+        XCTAssertFalse(popup.hoarding)
+    }
+
     /// The floating card, and its window with its margin, never lie over the
     /// downloads button: tabs across the top, the column on either side,
     /// with names or icons only, in a roomy window and a squeezed one.
@@ -145,6 +186,36 @@ final class DownloadsOpeningTests: XCTestCase {
         XCTAssertEqual(spot.window.minX, button.maxX, "up to the button, not over it")
         XCTAssertEqual(spot.card.minY, button.minY, "level with the button's bottom")
         XCTAssertEqual(spot.card.height, 200)
+    }
+
+    /// Beside a button high in the window, as the doors are in the column of
+    /// icons under the lights, the card hangs from the button's top and grows
+    /// from its top corner; beside one low in the window, as before.
+    func testTheFloatingCardHangsFromAButtonHighUp() {
+        let frame = NSRect(x: 0, y: 0, width: 1180, height: 780)
+        let room = frame.insetBy(dx: Metrics.cardGap, dy: Metrics.cardGap)
+        let high = NSRect(x: 9, y: 700, width: 26, height: 26)
+        let low = NSRect(x: 9, y: 40, width: 26, height: 26)
+        XCTAssertTrue(DownloadsFloat.hangs(button: high, in: frame))
+        XCTAssertFalse(DownloadsFloat.hangs(button: low, in: frame))
+        for edge in [Edge.trailing, .leading] {
+            let button = edge == .trailing ? high : high.offsetBy(dx: frame.width - 44, dy: 0)
+            let spot = DownloadsFloat.layout(edge: edge, button: button, room: room, width: 380,
+                                             windowHeight: frame.height, content: 200, hanging: true)
+            XCTAssertEqual(spot.card.maxY, button.maxY, "level with the button's top: \(edge)")
+            XCTAssertEqual(spot.card.height, 200)
+            XCTAssertFalse(spot.window.intersects(button), "its window over the button: \(edge)")
+        }
+        XCTAssertEqual(DownloadsFloat.corner(.trailing, hanging: true), .topLeading)
+        XCTAssertEqual(DownloadsFloat.corner(.leading, hanging: true), .topTrailing)
+        XCTAssertEqual(DownloadsFloat.corner(.trailing), .bottomLeading, "low in the window, as before")
+        XCTAssertEqual(DownloadsFloat.corner(.bottom, hanging: true), .topTrailing, "a row's button: unchanged")
+        // Near the window's top, a tall card stays inside it, still level
+        // with the button's top.
+        let tall = DownloadsFloat.layout(edge: .trailing, button: high, room: room, width: 380,
+                                         windowHeight: frame.height, content: 900, hanging: true)
+        XCTAssertGreaterThanOrEqual(tall.card.minY, room.minY)
+        XCTAssertEqual(tall.card.maxY, high.maxY)
     }
 
     /// The card's own height is what it holds: more downloads, a taller card.

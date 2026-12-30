@@ -203,12 +203,11 @@ struct GroupHeading: View, Equatable {
                 .font(.system(size: 12.5, weight: .medium))
                 .frame(width: 160)
                 .padding(10)
-                .focused($focused)
+                .keepsNameKeys($focused, while: { editing }, end: commit)
                 .onSubmit(commit)
                 .onExitCommand { browser.editingGroupID = nil }
                 .onAppear {
                     draft = group.name
-                    DispatchQueue.main.async { focused = true }
                 }
         }
     }
@@ -220,7 +219,7 @@ struct GroupHeading: View, Equatable {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5, weight: .medium))
                     .frame(width: horizontal ? max(60, Self.width(for: group.name) - 20) : nil)
-                    .focused($focused)
+                    .keepsNameKeys($focused, while: { editing }, end: commit)
                     .onSubmit(commit)
                     .onExitCommand { browser.editingGroupID = nil }
             } else {
@@ -264,13 +263,11 @@ struct GroupHeading: View, Equatable {
         .onChange(of: editing) { _, now in
             if now {
                 draft = group.name
-                DispatchQueue.main.async { focused = true }
             }
         }
         .onAppear {
             if editing {
                 draft = group.name
-                DispatchQueue.main.async { focused = true }
             }
         }
     }
@@ -283,8 +280,19 @@ struct GroupHeading: View, Equatable {
 
 /// What both headings answer to: their place for a drop, a tab or a
 /// group let go on them, being picked up, and their menu.
-private struct GroupHeadingShared: ViewModifier {
-    let browser: Browser
+struct GroupHeadingShared: ViewModifier {
+    private static let mark = "search-group:"
+
+    /// What a group's heading puts on the pasteboard as it is dragged.
+    static func carrying(_ id: UUID) -> String { mark + id.uuidString }
+
+    /// The group a dragged heading carries, if `text` is one.
+    static func carried(_ text: String) -> UUID? {
+        guard text.hasPrefix(mark) else { return nil }
+        return UUID(uuidString: String(text.dropFirst(mark.count)))
+    }
+
+    @ObservedObject var browser: Browser
     let group: TabGroup
     let dragSpace: String?
     @Binding var dropping: Bool
@@ -308,8 +316,7 @@ private struct GroupHeadingShared: ViewModifier {
                 _ = provider.loadObject(ofClass: String.self) { value, _ in
                     guard let value else { return }
                     DispatchQueue.main.async {
-                        if value.hasPrefix("search-group:"),
-                           let id = UUID(uuidString: String(value.dropFirst("search-group:".count))),
+                        if let id = Self.carried(value),
                            let index = browser.tabGroups.firstIndex(where: { $0.id == group.id }) {
                             browser.moveTabGroup(id, to: index)
                         }
@@ -317,7 +324,7 @@ private struct GroupHeadingShared: ViewModifier {
                 }
                 return true
             }
-            .onDrag { NSItemProvider(object: "search-group:\(group.id.uuidString)" as NSString) }
+            .onDrag { NSItemProvider(object: Self.carrying(group.id) as NSString) }
             .contextMenu {
                 // First, as Chrome has it: a tab at the group's end, in front.
                 Button { browser.newTab(inGroup: group.id) } label: { Text("ui.new_tab_in_group", bundle: Language.resources) }

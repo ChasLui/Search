@@ -157,6 +157,17 @@ final class LocalDownloadServer {
             return
         }
 
+        // A server that gives up on a line nobody reads: the first time, it
+        // sends what the line takes and hangs up a second later.
+        if request.path == "/impatient.bin" && attempt == 1 {
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                + "Content-Disposition: attachment; filename=\"fixture.bin\"\r\n"
+                + "Content-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+            _ = sendAll(client, Data(headers.utf8)) && sendAll(client, payload.prefix(1024 * 1024))
+            Thread.sleep(forTimeInterval: 1)
+            return
+        }
+
         let start = Self.rangeStart(request.range)
         let lower = min(max(0, start), payload.count)
         let status = start > 0 ? "206 Partial Content" : "200 OK"
@@ -176,7 +187,7 @@ final class LocalDownloadServer {
         guard sendAll(client, Data(headers.utf8)) else { return }
 
         let length = shouldTruncate ? min(128 * 1024, remaining) : remaining
-        let chunkSize = 16 * 1024
+        let chunkSize = 64 * 1024
         var offset = lower
         let end = lower + length
         while offset < end {
@@ -191,7 +202,7 @@ final class LocalDownloadServer {
                 cancelTransferGate.wait()
             }
             // Leave enough time for the test to pause after real bytes arrive.
-            Thread.sleep(forTimeInterval: 0.008)
+            Thread.sleep(forTimeInterval: 0.032)
         }
         if !shouldTruncate {
             requestsLock.lock()

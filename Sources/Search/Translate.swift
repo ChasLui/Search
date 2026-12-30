@@ -54,6 +54,14 @@ final class PageTranslator {
     }
     static var enabled: Bool { available || Shared.prefs.translateEngine != .apple }
 
+    static func supportedCodes() async -> [String] {
+        guard #available(macOS 15, *) else { return [] }
+        let supported = await LanguageAvailability().supportedLanguages
+        return Set(supported.map(code)).sorted {
+            name($0).localizedStandardCompare(name($1)) == .orderedAscending
+        }
+    }
+
     /// Test runs only: a stand-in that marks each string instead of
     /// translating it, to test the page side without a language downloaded.
     static var fake: Bool { Store.testing && ProcessInfo.processInfo.environment["SEARCH_TRANSLATE_FAKE"] != nil }
@@ -991,8 +999,14 @@ final class PageTranslator {
             #if compiler(>=6.3)
             if #available(macOS 26.4, *) {
                 let quick = await LanguageAvailability(preferredStrategy: .lowLatency).status(from: from, to: target)
-                fast = quick != .unsupported
-                status = fast ? quick : await LanguageAvailability(preferredStrategy: .highFidelity).status(from: from, to: target)
+                if quick == .installed {
+                    fast = true
+                    status = quick
+                } else {
+                    let high = await LanguageAvailability(preferredStrategy: .highFidelity).status(from: from, to: target)
+                    fast = quick != .unsupported && high != .installed
+                    status = fast ? quick : high
+                }
             } else {
                 status = await LanguageAvailability().status(from: from, to: target)
             }
@@ -1151,8 +1165,14 @@ final class PageTranslator {
                 #if compiler(>=6.3)
                 if #available(macOS 26.4, *) {
                     let quick = await LanguageAvailability(preferredStrategy: .lowLatency).status(from: detected, to: targetLang)
-                    fast = quick != .unsupported
-                    status = fast ? quick : await LanguageAvailability(preferredStrategy: .highFidelity).status(from: detected, to: targetLang)
+                    if quick == .installed {
+                        fast = true
+                        status = quick
+                    } else {
+                        let high = await LanguageAvailability(preferredStrategy: .highFidelity).status(from: detected, to: targetLang)
+                        fast = quick != .unsupported && high != .installed
+                        status = fast ? quick : high
+                    }
                 } else {
                     status = await LanguageAvailability().status(from: detected, to: targetLang)
                 }
@@ -1589,8 +1609,8 @@ extension Tab {
     /// Whether the page's language is one translated as it opens: always
     /// (Settings), or in this private tab only.
     func alwaysTranslates(_ code: String) -> Bool {
-        shy ? translateLanguages.contains(code) || Shared.prefs.translateAlways.contains(code)
-            : Shared.prefs.translateAlways.contains(code)
+        if shy && translateLanguages.contains(code) { return true }
+        return Shared.prefs.automaticTranslation && Shared.prefs.translateAlways.contains(code)
     }
 
     /// Always Translate <language>, on or off. A private tab keeps it to
@@ -1599,7 +1619,12 @@ extension Tab {
         if shy {
             if on { translateLanguages.insert(code) } else { translateLanguages.remove(code) }
         } else {
-            if on { Shared.prefs.translateAlways.insert(code) } else { Shared.prefs.translateAlways.remove(code) }
+            if on {
+                Shared.prefs.translateAlways.insert(code)
+                Shared.prefs.automaticTranslation = true
+            } else {
+                Shared.prefs.translateAlways.remove(code)
+            }
         }
     }
 
@@ -1671,8 +1696,8 @@ extension Tab {
         let host = TranslateSiteRule.host(from: url)
         if let host, neverTranslatesSite(host) { return }
         let siteAlways = host.map(alwaysTranslatesSite) ?? false
-        let wanted = shy ? Shared.prefs.translateAlways.union(translateLanguages) : Shared.prefs.translateAlways
-        guard siteAlways || !wanted.isEmpty else { return }
+        guard siteAlways || (Shared.prefs.automaticTranslation && !Shared.prefs.translateAlways.isEmpty)
+                || (shy && !translateLanguages.isEmpty) else { return }
         web.callAsyncJavaScript(
             """
             return [document.documentElement.lang || '', (function () {
@@ -1702,11 +1727,11 @@ extension Tab {
             in: nil, in: Web.world
         ) { [weak self] result in
             MainActor.assumeIsolated {
-                guard let self, self.translator == nil, self.built === web,
+                guard let self, self.translator == nil, self.built === web, self.pageAddress == url,
                       let pair = (try? result.get()) as? [String], pair.count == 2,
                       let language = PageTranslator.detect(pair[1], hint: pair[0]),
                       !PageTranslator.same(language, PageTranslator.preferredTarget),
-                      siteAlways || wanted.contains(PageTranslator.code(language))
+                      siteAlways || self.alwaysTranslates(PageTranslator.code(language))
                 else { return }
                 PageTranslator.start(self, from: language)
             }

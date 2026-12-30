@@ -13,7 +13,7 @@ final class ExtensionExternalCacheTests: XCTestCase {
     private func waitForContext(_ id: String, patterns: [String]?, in extensions: Extensions, limit: TimeInterval = 5) async throws -> Bool {
         let end = Date().addingTimeInterval(limit)
         while Date() < end {
-            if extensions.contexts[id] != nil, ExtensionExternal.listings[id] == patterns { return true }
+            if extensions.contexts[id] != nil, ExtensionExternal.listings(for: extensions)[id] == patterns { return true }
             try await Task.sleep(for: .milliseconds(20))
         }
         return false
@@ -45,27 +45,27 @@ final class ExtensionExternalCacheTests: XCTestCase {
 
         defer { extensions.remove(id) }
 
-        let before = ExtensionExternal.script
+        let before = ExtensionExternal.script(for: extensions)
         try await install(firstPattern)
-        XCTAssertEqual(ExtensionExternal.listings[id], [firstPattern])
-        let firstScript = try XCTUnwrap(ExtensionExternal.script)
-        XCTAssertEqual(ExtensionExternal.script, firstScript)
+        XCTAssertEqual(ExtensionExternal.listings(for: extensions)[id], [firstPattern])
+        let firstScript = try XCTUnwrap(ExtensionExternal.script(for: extensions))
+        XCTAssertEqual(ExtensionExternal.script(for: extensions), firstScript)
 
         extensions.remove(id)
         XCTAssertNil(extensions.contexts[id])
-        XCTAssertNil(ExtensionExternal.listings[id])
-        XCTAssertEqual(ExtensionExternal.script, before)
+        XCTAssertNil(ExtensionExternal.listings(for: extensions)[id])
+        XCTAssertEqual(ExtensionExternal.script(for: extensions), before)
 
         try await install(secondPattern)
-        XCTAssertEqual(ExtensionExternal.listings[id], [secondPattern])
-        let secondScript = try XCTUnwrap(ExtensionExternal.script)
+        XCTAssertEqual(ExtensionExternal.listings(for: extensions)[id], [secondPattern])
+        let secondScript = try XCTUnwrap(ExtensionExternal.script(for: extensions))
         XCTAssertNotEqual(secondScript, firstScript)
-        XCTAssertEqual(ExtensionExternal.script, secondScript)
+        XCTAssertEqual(ExtensionExternal.script(for: extensions), secondScript)
 
         extensions.remove(id)
         try await install("*://*/*")
-        XCTAssertNil(ExtensionExternal.listings[id])
-        XCTAssertEqual(ExtensionExternal.script, before)
-        XCTAssertEqual(ExtensionExternal.script, before, "the cached nil result should remain stable")
+        XCTAssertNil(ExtensionExternal.listings(for: extensions)[id])
+        XCTAssertEqual(ExtensionExternal.script(for: extensions), before)
+        XCTAssertEqual(ExtensionExternal.script(for: extensions), before, "the cached nil result should remain stable")
     }
 }

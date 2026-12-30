@@ -20,7 +20,9 @@ struct PaneStageView: NSViewRepresentable {
     let tabs: [Tab]
     let split: TabSplit?
     let focused: Tab.ID?
-    let commit: (UUID, [Double]) -> Void
+    /// A divider let go: each lane's share, and with pages stacked each
+    /// page's share of its lane (TabSplit.across).
+    let commit: (UUID, [Double], [Double]?) -> Void
     let focus: (Tab) -> Void
     let frames: ([Tab.ID: CGRect]) -> Void
     let action: (PaneStage.Action) -> Void
@@ -35,6 +37,8 @@ struct PaneStageView: NSViewRepresentable {
     /// The top two square, under the rows above the page inside the card
     /// (Toolbar).
     var squareTop = false
+    /// Room at the top of each page for its own toolbar (PaneToolbar).
+    var paneHead: CGFloat = 0
     /// The page filling the screen, if one is (see SplitStage.immersed).
     var immersed: Tab.ID? = nil
     /// Leave the stage and its card ground clear so a full-window Home
@@ -46,6 +50,7 @@ struct PaneStageView: NSViewRepresentable {
     func updateNSView(_ stage: PaneStage, context: Context) {
         stage.corner = corner
         stage.squareTop = squareTop
+        stage.paneHead = paneHead
         stage.transparent = transparent
         stage.immersedID = immersed
         stage.onCommit = commit
@@ -75,6 +80,11 @@ final class PaneStage: NSView {
     /// The cards' top corners square, the rows above the page inside the
     /// card (Toolbar's CardHead) rounding the card's own above them; the
     /// page's edge along its top is the line between the rows and the page.
+    /// Room at the top of each page for its own toolbar, which SplitStage
+    /// draws there (PaneToolbar): the page starts under it, square-topped.
+    var paneHead: CGFloat = 0 {
+        didSet { if paneHead != oldValue { needsLayout = true } }
+    }
     var squareTop = false {
         didSet {
             guard squareTop != oldValue else { return }
@@ -131,7 +141,9 @@ final class PaneStage: NSView {
             let seen = slot.frame.intersection(card)
             let short = seen.isNull ? .zero
                 : CGSize(width: slot.frame.width - seen.width, height: slot.frame.height - seen.height)
-            slot.clip(short: short, corner: corner, squareTop: squareTop)
+            // Only the pages along the top sit under the rows inside the
+            // card; one stacked below another has its own round corners.
+            slot.clip(short: short, corner: corner, squareTop: paneHead > 0 || (squareTop && slot.frame.minY < 0.5))
             // The edge would be cut on the card's far sides: none while
             // the card is short of the page, on an unused slot holding a PiP
             // view, or while a full-window Home background paints through.
@@ -145,7 +157,7 @@ final class PaneStage: NSView {
         }
         CATransaction.commit()
     }
-    var onCommit: ((UUID, [Double]) -> Void)?
+    var onCommit: ((UUID, [Double], [Double]?) -> Void)?
     var onFocus: ((Tab) -> Void)?
     /// Where each page is, from the top left, each time that changes — never
     /// while the divider is being dragged.
@@ -164,6 +176,10 @@ final class PaneStage: NSView {
     /// Narrower than this, a page is no use: the pair shows the focused page
     /// alone until there is room again, and stays a pair.
     static let narrowest: CGFloat = 250
+    /// And shorter than this, for pages one above the other.
+    static let lowest: CGFloat = 160
+    /// The least room a page has, across and down.
+    static let least = CGSize(width: narrowest, height: lowest)
     /// How close to even the divider has to come to settle there.
     static let snap: CGFloat = 15
     /// And how far past it the pointer goes before it lets go.
@@ -268,10 +284,12 @@ final class PaneStage: NSView {
     private let unbacked = NSHashTable<WKWebView>.weakObjects()
     private var rebacking: DispatchWorkItem?
 
-    /// Each page's share while a divider is held; nil otherwise.
-    private var live: [Double]?
-    /// The divider held: the one after this page.
-    private var liveIndex = 0
+    /// Each lane's share, and each page's share of its lane, while a
+    /// divider is held; nil otherwise.
+    private struct Live { var sizes: [Double]; var across: [Double] }
+    private var live: Live?
+    /// The divider held.
+    private var liveSeam: TabSplit.Seam?
     private var snapped = false
     /// Just let go of: the pair then told of it is no move to show.
     fileprivate var dragged = false
@@ -279,8 +297,8 @@ final class PaneStage: NSView {
     /// is let go.
     fileprivate var generation = 0
     /// The pictures standing in for pages while they move.
-    fileprivate var pictures: [NSImageView] = []
-    fileprivate var motionLog: [(NSImageView, CGRect, CGRect)] = []
+    fileprivate var pictures: [NSView] = []
+    fileprivate var motionLog: [(NSView, CGRect, CGRect)] = []
 
     override var isFlipped: Bool { true }
 
@@ -311,7 +329,8 @@ final class PaneStage: NSView {
         guard let move = motion(to: tabs, split: split), window != nil else {
             // The same pages again — SwiftUI asking once more — leave a move
             // under way alone; different ones cut it short.
-            if tabs.map(\.id) != self.tabs.map(\.id) || split?.sizes != self.split?.sizes {
+            if tabs.map(\.id) != self.tabs.map(\.id) || split?.sizes != self.split?.sizes
+                || split?.lanes != self.split?.lanes || split?.across != self.split?.across {
                 generation += 1
                 clearPictures()
             }
@@ -347,7 +366,9 @@ final class PaneStage: NSView {
         self.tabs = tabs
         self.split = split
         self.focused = focused
-        if live != nil, split == nil || live?.count != tabs.count { live = nil }
+        if let live, split == nil || live.sizes.count != shape.lanes.count || live.across.count != tabs.count {
+            self.live = nil
+        }
         refill()
     }
 
@@ -447,21 +468,28 @@ final class PaneStage: NSView {
 
     // MARK: - where things go
 
-    /// Each page's share, as it is drawn now.
-    private var shares: [Double] {
-        if let live, live.count == tabs.count { return live }
-        if let sizes = split?.sizes, sizes.count == tabs.count { return sizes }
-        return TabSplit.even(tabs.count)
+    /// How the pages on the stage are laid out: their split's lanes, or a
+    /// row of them where the split doesn't match what is shown.
+    fileprivate var shape: TabSplit {
+        let ids = tabs.map(\.id)
+        if let split, split.tabs == ids { return split }
+        return TabSplit(tabs: ids)
     }
 
-    /// Room for `count` pages side by side, none narrower than `narrowest`.
-    private func fits(_ count: Int) -> Bool {
-        bounds.width - CGFloat(max(0, count - 1)) * Self.gutter >= CGFloat(count) * Self.narrowest
+    /// Room for every page of `shape`, none under its least.
+    private func fits(_ shape: TabSplit) -> Bool {
+        shape.fits(in: bounds.size, gutter: Self.gutter, least: Self.least)
     }
 
-    /// Two or more pages side by side, with room enough for all.
+    /// Two or more pages on the stage, with room enough for all.
     private var paired: Bool {
-        tabs.count >= 2 && immersed == nil && fits(tabs.count)
+        tabs.count >= 2 && immersed == nil && fits(shape)
+    }
+
+    /// Where the pages and dividers go now, a divider held included.
+    private var geometry: TabSplit.Geometry {
+        shape.geometry(in: bounds.size, gutter: Self.gutter, least: Self.least,
+                       sizes: live?.sizes, across: live?.across)
     }
 
     /// A page lent to WebKit's full screen window: its slot has the stage.
@@ -471,43 +499,63 @@ final class PaneStage: NSView {
     var immersedID: Tab.ID? = nil {
         didSet { if immersedID != oldValue { needsLayout = true } }
     }
-    fileprivate var immersed: Int? { immersedID.flatMap { id in tabs.firstIndex { $0.id == id } } }
+    fileprivate var immersed: Int? {
+        if let id = immersedID { return tabs.firstIndex { $0.id == id } }
+        // On its way out, the page keeps the stage until WebKit has it back:
+        // WebKit shrinks its window to the placeholder's frame, and with a
+        // pane's half of the window it was seen shrinking over the desktop.
+        return tabs.firstIndex { $0.built?.fullscreenState == .exitingFullscreen }
+    }
+
+    /// The page kept the stage on its way out (see immersed), watched so the
+    /// stage is laid out again once WebKit has given it back.
+    private var leaving: NSKeyValueObservation?
 
     /// Whether the page in this slot is on screen.
     private func shown(_ index: Int) -> Bool {
         if tabs.count < 2 { return true }
         if let immersed { return index == immersed }
-        if fits(tabs.count) || bounds.width == 0 { return true }
+        if fits(shape) || bounds.width == 0 { return true }
         return tabs[index].id == (focused ?? tabs[0].id)
     }
 
     override func layout() {
         super.layout()
+        if immersedID == nil, leaving == nil, let index = immersed, let web = tabs[index].built {
+            leaving = web.observe(\.fullscreenState, options: [.new]) { [weak self] web, _ in
+                MainActor.assumeIsolated {
+                    guard let self, web.fullscreenState == .notInFullscreen else { return }
+                    self.leaving = nil
+                    self.needsLayout = true
+                }
+            }
+        }
         let area = bounds
         var frames: [CGRect] = Array(repeating: .zero, count: tabs.count)
         var grew = false // see backPages
         let lines = dividers
         if paired {
-            let widths = self.widths(room: room)
-            var x: CGFloat = 0
-            for index in tabs.indices {
-                frames[index] = CGRect(x: x, y: 0, width: widths[index], height: area.height)
-                x += widths[index]
-                if index < lines.count {
-                    let line = lines[index]
-                    if index < tabs.count - 1 {
-                        line.frame = CGRect(x: x, y: 0, width: Self.gutter, height: area.height)
-                        line.isHidden = false
-                        x += Self.gutter
-                    } else {
-                        line.isHidden = true
-                    }
-                }
+            let laid = geometry
+            frames = laid.pages
+            for (index, line) in lines.enumerated() {
+                guard index < laid.seams.count else { line.isHidden = true; continue }
+                let seam = laid.seams[index]
+                line.parts = seam.seam
+                line.upright = seam.upright
+                line.frame = seam.frame
+                line.isHidden = false
             }
-            for line in lines.dropFirst(max(0, tabs.count - 1)) { line.isHidden = true }
         } else {
             for index in tabs.indices where shown(index) { frames[index] = area }
             for line in lines { line.isHidden = true }
+        }
+        // Each page under its own toolbar: everything placed over a page
+        // (find, accounts, what SwiftUI draws) follows the page, not the bar.
+        if paneHead > 0 {
+            for index in frames.indices where frames[index].height > paneHead {
+                frames[index].origin.y += paneHead
+                frames[index].size.height -= paneHead
+            }
         }
         for (index, slot) in slots.enumerated() {
             let frame = index < frames.count ? frames[index] : .zero
@@ -528,6 +576,10 @@ final class PaneStage: NSView {
                 let shadow = shadows[index]
                 shadow.frame = frame
                 shadow.isHidden = transparent || corner == 0 || !visible
+                // A page stacked below another rounds its top too.
+                shadow.maskedCorners = paneHead > 0 || (squareTop && frame.minY < 0.5)
+                    ? [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+                    : [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             }
             // No line round the page the keys go to: as a card or edge to
             // edge, it read as a stray frame on one page of two (Drice,
@@ -579,69 +631,115 @@ final class PaneStage: NSView {
         }
     }
 
-    /// The pages' width between the dividers.
-    private var room: CGFloat { bounds.width - CGFloat(max(0, tabs.count - 1)) * Self.gutter }
-
-    /// Neither page narrower than `narrowest` while both are on screen.
-    private func clampLeft(_ left: CGFloat, room: CGFloat) -> CGFloat {
-        min(max(left, Self.narrowest), room - Self.narrowest)
-    }
-
-    /// Each page's width from its share, none narrower than `narrowest`:
-    /// what a page under it is short is taken from the others, in
-    /// proportion to what they have over it. Of two, the first page's
-    /// share clamped, as it always was.
-    private func widths(room: CGFloat) -> [CGFloat] {
-        let shares = self.shares
-        if shares.count == 2 {
-            let left = clampLeft(room * CGFloat(shares[0]), room: room)
-            return [left, room - left]
-        }
-        var widths = shares.map { room * CGFloat($0) }
-        let short = widths.reduce(0) { $0 + max(0, Self.narrowest - $1) }
-        guard short > 0 else { return widths }
-        let spare = widths.reduce(0) { $0 + max(0, $1 - Self.narrowest) }
-        guard spare > 0 else { return Array(repeating: room / CGFloat(widths.count), count: widths.count) }
-        widths = widths.map { $0 < Self.narrowest ? Self.narrowest : $0 - ($0 - Self.narrowest) / spare * short }
-        return widths
-    }
-
     // MARK: - a divider, held
 
-    fileprivate func dividerBegan(_ index: Int) {
-        guard index + 1 < tabs.count else { return }
-        let room = self.room
-        // Of three or four, as drawn, so the pages don't jump when the hand
-        // first moves; of two, as kept, as it always was.
-        live = tabs.count > 2 && room > 0 ? widths(room: room).map { Double($0 / room) } : shares
-        liveIndex = index
-        let pair = live![index] + live![index + 1]
-        snapped = abs(live![index] - pair / 2) < 0.0001
+    /// The shares drawn now, of the lanes along the axis and of the pages in
+    /// each lane, from where the pages are: so the pages don't jump when the
+    /// hand first moves, whatever room the least sizes took from the shares.
+    private func drawnShares() -> Live {
+        let shape = self.shape
+        let laid = geometry
+        let wide = shape.axis == .horizontal
+        let along = (wide ? bounds.width : bounds.height) - CGFloat(max(0, shape.lanes.count - 1)) * Self.gutter
+        var sizes = shape.sizes
+        var across = shape.across
+        guard along > 0, laid.pages.count == tabs.count else { return Live(sizes: sizes, across: across) }
+        for lane in shape.lanes.indices {
+            let range = shape.places(inLane: lane)
+            guard let first = range.first else { continue }
+            sizes[lane] = Double((wide ? laid.pages[first].width : laid.pages[first].height) / along)
+            let cross = (wide ? bounds.height : bounds.width) - CGFloat(max(0, range.count - 1)) * Self.gutter
+            guard cross > 0 else { continue }
+            for place in range {
+                across[place] = Double((wide ? laid.pages[place].height : laid.pages[place].width) / cross)
+            }
+        }
+        return Live(sizes: sizes, across: across)
     }
 
-    fileprivate func dividerMoved(to x: CGFloat) {
-        guard var shares = live, liveIndex + 1 < shares.count else { return }
-        let room = self.room
-        guard room > 0 else { return }
-        let index = liveIndex
-        // The two pages either side of it share their room between them;
-        // the others stay as they are.
-        let start = CGFloat(shares[..<index].reduce(0, +)) * room + CGFloat(index) * Self.gutter
-        let both = CGFloat(shares[index] + shares[index + 1]) * room
-        var left = clampLeft(x - Self.gutter / 2 - start, room: both)
-        let even = both / 2
+    fileprivate func dividerBegan(_ seam: TabSplit.Seam) {
+        guard tabs.count >= 2 else { return }
+        // Of two side by side, as kept, as it always was.
+        live = shape.isRow && tabs.count == 2 ? Live(sizes: shape.sizes, across: shape.across) : drawnShares()
+        liveSeam = seam
+        if let pair = neighbours(seam, in: live!) {
+            snapped = abs(pair.first - (pair.first + pair.second) / 2) < 0.0001
+        }
+    }
+
+    /// The two shares either side of a divider, and where they are kept.
+    private func neighbours(_ seam: TabSplit.Seam, in live: Live) -> (first: Double, second: Double)? {
+        switch seam {
+        case .lanes(let i):
+            guard i + 1 < live.sizes.count else { return nil }
+            return (live.sizes[i], live.sizes[i + 1])
+        case .pages(let lane, let k):
+            let range = shape.places(inLane: lane)
+            let at = range.lowerBound + k
+            guard range.contains(at + 1), at + 1 < live.across.count else { return nil }
+            return (live.across[at], live.across[at + 1])
+        }
+    }
+
+    /// The divider's line, between two lanes or two pages of one: where the
+    /// first of the two starts, how much room the two share, the room all
+    /// the shares are of, and the least either may have, along the way the
+    /// divider moves.
+    private func span(_ seam: TabSplit.Seam, in live: Live) -> (start: CGFloat, both: CGFloat, room: CGFloat, least: CGFloat)? {
+        let shape = self.shape
+        let wide = shape.axis == .horizontal
+        switch seam {
+        case .lanes(let i):
+            guard i + 1 < live.sizes.count else { return nil }
+            let room = (wide ? bounds.width : bounds.height) - CGFloat(max(0, shape.lanes.count - 1)) * Self.gutter
+            let start = CGFloat(live.sizes[..<i].reduce(0, +)) * room + CGFloat(i) * Self.gutter
+            let both = CGFloat(live.sizes[i] + live.sizes[i + 1]) * room
+            return (start, both, room, wide ? Self.narrowest : Self.lowest)
+        case .pages(let lane, let k):
+            let range = shape.places(inLane: lane)
+            let at = range.lowerBound + k
+            guard range.contains(at + 1), at + 1 < live.across.count else { return nil }
+            let room = (wide ? bounds.height : bounds.width) - CGFloat(max(0, range.count - 1)) * Self.gutter
+            let before = live.across[range.lowerBound..<at].reduce(0, +)
+            let start = CGFloat(before) * room + CGFloat(k) * Self.gutter
+            let both = CGFloat(live.across[at] + live.across[at + 1]) * room
+            return (start, both, room, wide ? Self.lowest : Self.narrowest)
+        }
+    }
+
+    /// The two shares either side of a divider, set.
+    private func set(_ seam: TabSplit.Seam, first: Double, second: Double, in live: inout Live) {
+        switch seam {
+        case .lanes(let i):
+            live.sizes[i] = first
+            live.sizes[i + 1] = live.sizes.count == 2 ? 1 - first : second
+        case .pages(let lane, let k):
+            let at = shape.places(inLane: lane).lowerBound + k
+            live.across[at] = first
+            live.across[at + 1] = second
+        }
+    }
+
+    fileprivate func dividerMoved(to point: CGPoint) {
+        guard var shares = live, let seam = liveSeam, let line = span(seam, in: shares), line.room > 0 else { return }
+        let wide = shape.axis == .horizontal
+        // Between lanes, the way the lanes go; between two pages of a lane,
+        // the other way.
+        let lengthwise: Bool
+        if case .lanes = seam { lengthwise = wide } else { lengthwise = !wide }
+        let at = lengthwise ? point.x : point.y
+        var first = min(max(at - Self.gutter / 2 - line.start, line.least), line.both - line.least)
+        let even = line.both / 2
         if snapped {
-            if abs(left - even) > Self.unsnap { snapped = false } else { left = even }
-        } else if abs(left - even) <= Self.snap {
+            if abs(first - even) > Self.unsnap { snapped = false } else { first = even }
+        } else if abs(first - even) <= Self.snap {
             snapped = true
-            left = even
+            first = even
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
-        let first = Double(left / room)
-        let second = Double((both - left) / room)
-        guard first != shares[index] else { return }
-        shares[index] = first
-        shares[index + 1] = tabs.count == 2 ? 1 - first : second
+        let a = Double(first / line.room), b = Double((line.both - first) / line.room)
+        guard neighbours(seam, in: shares)?.first != a else { return }
+        set(seam, first: a, second: b, in: &shares)
         live = shares
         // Laid out now, not on the next pass: the pages are to keep up with
         // the hand.
@@ -652,8 +750,9 @@ final class PaneStage: NSView {
         // stage tells, which waited for the button to come up, so it kept
         // its old width while the divider moved off and left the ground in
         // between. Told now, as the stage lays out, it follows the hand.
-        // Two web pages tell nothing, as before.
-        if held != told, tabs.indices.contains(where: { shown($0) && page(tabs[$0]) == nil }) {
+        // Two web pages tell nothing, as before, unless each has its own
+        // toolbar (paneHead), which follows the hand the same way.
+        if held != told, paneHead > 0 || tabs.indices.contains(where: { shown($0) && page(tabs[$0]) == nil }) {
             told = held
             onFrames?(held)
         }
@@ -662,11 +761,13 @@ final class PaneStage: NSView {
     fileprivate func dividerEnded() {
         guard let shares = live else { return }
         let id = split?.id
+        let stacked = !shape.isFlat
         live = nil
+        liveSeam = nil
         // Already where the hand left it: the split being told is no move.
         dragged = true
         needsLayout = true
-        if let id { onCommit?(id, shares) }
+        if let id { onCommit?(id, shares.sizes, stacked ? shares.across : nil) }
     }
 
     // MARK: - the pages' own colour behind them while they resize
@@ -706,7 +807,7 @@ final class PaneStage: NSView {
     private func unbackPages() {
         rebacking?.cancel()
         rebacking = nil
-        for web in unbacked.allObjects { _ = Self.drawsBackground(web, true) }
+        for web in unbacked.allObjects { _ = Self.drawsBackground(web, !ClearPages.on) }
         unbacked.removeAllObjects()
         for slot in slots { slot.layer?.backgroundColor = nil }
         // The glass may leave the pages out of its blur again (GlassPanes).
@@ -721,35 +822,30 @@ final class PaneStage: NSView {
         return true
     }
 
-    /// Double-clicked, or asked by VoiceOver: the two pages either side of
-    /// divider `index` made even, or the line between them a step either
-    /// way. Of two, the whole stage.
-    fileprivate func setShare(_ fraction: Double, at index: Int = 0) {
-        guard let id = split?.id, index + 1 < tabs.count else { return }
-        var shares = self.shares
-        if shares.count == 2 {
-            onCommit?(id, TabSplit.clamp([fraction, 1 - fraction]))
-            return
+    /// Double-clicked, or asked by VoiceOver: the two lanes or pages either
+    /// side of the divider shared at `fraction`, the share of their room
+    /// the first has (a half, even), or that a step either way.
+    fileprivate func setShare(_ fraction: Double, at seam: TabSplit.Seam) {
+        guard let id = split?.id else { return }
+        var shares = Live(sizes: shape.sizes, across: shape.across)
+        guard let pair = neighbours(seam, in: shares) else { return }
+        let both = pair.first + pair.second
+        let least: Double
+        switch seam {
+        case .lanes: least = TabSplit.least(shares.sizes.count)
+        case .pages(let lane, _): least = TabSplit.least(shape.places(inLane: lane).count)
         }
-        let before = shares[..<index].reduce(0, +)
-        let both = shares[index] + shares[index + 1]
-        let least = TabSplit.least(shares.count)
-        let first = min(max(fraction - before, least), both - least)
-        shares[index] = first
-        shares[index + 1] = both - first
-        onCommit?(id, TabSplit.clamp(shares))
+        let first = min(max(fraction * both, least), both - least)
+        set(seam, first: first, second: both - first, in: &shares)
+        onCommit?(id, TabSplit.clamp(shares.sizes), shape.isFlat ? nil : shares.across)
     }
 
-    /// Where divider `index` stands, as a share of the stage from its left.
-    fileprivate func currentShare(at index: Int = 0) -> Double {
-        shares.prefix(index + 1).reduce(0, +)
-    }
-
-    /// Where the two pages either side of divider `index` would be even.
-    fileprivate func evenShare(at index: Int) -> Double {
-        let shares = self.shares
-        guard index + 1 < shares.count else { return 0.5 }
-        return shares[..<index].reduce(0, +) + (shares[index] + shares[index + 1]) / 2
+    /// Where the divider stands, as the share of the two either side of it
+    /// the first one has.
+    fileprivate func currentShare(at seam: TabSplit.Seam) -> Double {
+        guard let pair = neighbours(seam, in: Live(sizes: shape.sizes, across: shape.across)),
+              pair.first + pair.second > 0 else { return 0.5 }
+        return pair.first / (pair.first + pair.second)
     }
 
     fileprivate var pageCount: Int { tabs.count }
@@ -811,13 +907,14 @@ final class PaneStage: NSView {
     /// and both still reach the screen in the same frame. Only one page
     /// replacing another is handled here. Everything else is left to SwiftUI.
     func show(now tab: Tab, fading: Bool = false) {
-        guard window != nil, tabs.count == 1, split == nil, immersedID == nil, page(tab) != nil else { return }
+        guard window != nil, tabs.count == 1, split == nil, immersedID == nil,
+              page(tab) != nil || (fading && tab.isBlank && tabs.first?.isWeb == true) else { return }
         // Another space's page: the one going fades into it, as the rows
         // slide, rather than giving way to it in a single frame.
         if fading, !Motion.reduced, tabs.first !== tab, let layer {
             let fade = CATransition()
             fade.type = .fade
-            fade.duration = 0.15
+            fade.duration = Motion.spaceFade
             fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
             layer.add(fade, forKey: "space")
         }
@@ -866,6 +963,18 @@ final class PaneDivider: NSView {
     weak var stage: PaneStage?
     /// The page it follows: the first divider is after the first page.
     var index = 0
+    /// What it parts: two lanes, or two pages of one lane (TabSplit.Seam).
+    var parts: TabSplit.Seam = .lanes(0)
+    /// Upright, between pages side by side; lying down, between pages one
+    /// above the other.
+    var upright = true {
+        didSet {
+            guard upright != oldValue else { return }
+            needsLayout = true
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+    private var cursor: NSCursor { upright ? .resizeLeftRight : .resizeUpDown }
     /// The pages are cards (see PaneStage.paint): no hairline then.
     var card = false {
         didSet { if card != oldValue { needsDisplay = true } }
@@ -913,11 +1022,18 @@ final class PaneDivider: NSView {
     }
 
     private func place() {
-        let length = min(bounds.height, lit ? Grip.lit : Grip.rest)
-        pill.frame = CGRect(x: (bounds.width - Grip.width) / 2, y: (bounds.height - length) / 2,
-                            width: Grip.width, height: length)
+        if upright {
+            let length = min(bounds.height, lit ? Grip.lit : Grip.rest)
+            pill.frame = CGRect(x: (bounds.width - Grip.width) / 2, y: (bounds.height - length) / 2,
+                                width: Grip.width, height: length)
+            seam.frame = CGRect(x: (bounds.width - 1) / 2, y: 0, width: 1, height: bounds.height)
+        } else {
+            let length = min(bounds.width, lit ? Grip.lit : Grip.rest)
+            pill.frame = CGRect(x: (bounds.width - length) / 2, y: (bounds.height - Grip.width) / 2,
+                                width: length, height: Grip.width)
+            seam.frame = CGRect(x: 0, y: (bounds.height - 1) / 2, width: bounds.width, height: 1)
+        }
         pill.cornerRadius = Grip.width / 2
-        seam.frame = CGRect(x: (bounds.width - 1) / 2, y: 0, width: 1, height: bounds.height)
     }
 
     private func light(_ on: Bool) {
@@ -937,7 +1053,7 @@ final class PaneDivider: NSView {
     }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .resizeLeftRight)
+        addCursorRect(bounds, cursor: cursor)
     }
 
     override func updateTrackingAreas() {
@@ -963,19 +1079,19 @@ final class PaneDivider: NSView {
     override func mouseDown(with event: NSEvent) {
         guard let stage else { return }
         if event.clickCount == 2 {
-            stage.setShare(stage.evenShare(at: index), at: index)
+            stage.setShare(0.5, at: parts)
             return
         }
         dragging = true
         dwell?.cancel()
         light(true)
-        stage.dividerBegan(index)
+        stage.dividerBegan(parts)
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard dragging, let stage else { return }
-        NSCursor.resizeLeftRight.set()
-        stage.dividerMoved(to: stage.convert(event.locationInWindow, from: nil).x)
+        cursor.set()
+        stage.dividerMoved(to: stage.convert(event.locationInWindow, from: nil))
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -1015,12 +1131,12 @@ final class PaneDivider: NSView {
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .splitter }
     override func accessibilityLabel() -> String? { "Divider between the pages" }
-    override func accessibilityValue() -> Any? { Int(((stage?.currentShare(at: index) ?? 0.5) * 100).rounded()) }
+    override func accessibilityValue() -> Any? { Int(((stage?.currentShare(at: parts) ?? 0.5) * 100).rounded()) }
     override func accessibilityPerformIncrement() -> Bool {
-        stage.map { $0.setShare($0.currentShare(at: index) + 0.05, at: index) } != nil
+        stage.map { $0.setShare($0.currentShare(at: parts) + 0.05, at: parts) } != nil
     }
     override func accessibilityPerformDecrement() -> Bool {
-        stage.map { $0.setShare($0.currentShare(at: index) - 0.05, at: index) } != nil
+        stage.map { $0.setShare($0.currentShare(at: parts) - 0.05, at: parts) } != nil
     }
 }
 
@@ -1042,7 +1158,8 @@ extension PaneStage {
     fileprivate func motion(to next: [Tab], split next2: TabSplit?) -> Move? {
         let old = tabs.map(\.id), new = next.map(\.id)
         defer { dragged = false }
-        guard fits(max(2, old.count, new.count)), immersedID == nil, !old.isEmpty else { return nil }
+        let coming = next2.flatMap { $0.tabs == new ? $0 : nil } ?? TabSplit(tabs: new)
+        guard fits(shape), fits(coming), immersedID == nil, !old.isEmpty else { return nil }
         // One page more, the others as they were: the new one arriving.
         if new.count == old.count + 1, old.allSatisfy(new.contains), let other = new.first(where: { !old.contains($0) }) {
             return .enter(other)
@@ -1053,9 +1170,9 @@ extension PaneStage {
             return .leave(other)
         }
         if old.count >= 2, old == Array(new.reversed()) { return .swap }
-        if old.count >= 2, old == new, !dragged, let was = split, let now = next2, was.id == now.id,
-           was.sizes.count == now.sizes.count, zip(was.sizes, now.sizes).contains(where: { abs($0 - $1) > 0.001 }) {
-            return .resize
+        if old.count >= 2, old == new, !dragged, let was = split, let now = next2, was.id == now.id {
+            let moved = { (a: [Double], b: [Double]) in a.count == b.count && zip(a, b).contains { abs($0 - $1) > 0.001 } }
+            if was.lanes != now.lanes || moved(was.sizes, now.sizes) || moved(was.across, now.across) { return .resize }
         }
         return nil
     }
@@ -1130,81 +1247,185 @@ extension PaneStage {
 
     /// The pictures moved from where the pages were to where they are now,
     /// over pages already laid out at their new size — laid out once, never
-    /// frame by frame — then faded to the live pages. Cropped, never
-    /// squashed: a picture keeps its size and shows what fits.
+    /// frame by frame — and faded to the live pages as they settle. Cropped,
+    /// never squashed: a picture keeps its size and shows what fits.
+    ///
+    /// On ⌘S's spring (Motion.glide), run by Core Animation at 120 Hz.
+    /// Opening and closing are one move played either way: the page on
+    /// screen slides aside to uncover the new one, or over the one going.
     fileprivate func animate(_ move: Move, from before: [Tab.ID: CGRect], pictures: [Tab.ID: NSImage]) {
         let after = placed()
         let reduced = Motion.reduced
-        var moving: [(NSImageView, CGRect?)] = []
-        for (id, image) in pictures {
+        // Over the dividers, so a divider is uncovered with its page.
+        let top = subviews.last { $0 is PaneDivider } ?? divider
+        // The page going lowest, those moving over it.
+        let order = pictures.sorted { a, b in (after[a.key] == nil ? 0 : 1) < (after[b.key] == nil ? 0 : 1) }
+        var moving: [(MovingPicture, CGRect?)] = []
+        for (id, image) in order {
             guard let start = before[id] else { continue }
-            let view = NSImageView(frame: start)
-            view.image = image
-            view.imageScaling = .scaleNone
-            view.imageAlignment = .alignTopLeft
-            view.wantsLayer = true
-            view.layer?.backgroundColor = Palette.NS.ground.cgColor
+            // Past the picture, a page that grows shows its own colour.
+            var fill = Palette.NS.ground.cgColor
+            if let tab = tabs.first(where: { $0.id == id }), let web = page(tab) as? WKWebView {
+                effectiveAppearance.performAsCurrentDrawingAppearance { fill = web.underPageBackgroundColor.cgColor }
+            }
+            let view = MovingPicture(frame: start, image: image)
+            view.layer?.backgroundColor = fill
             // Moving as a card, when the pages are cards.
             view.layer?.cornerRadius = corner
             view.layer?.cornerCurve = .continuous
             // Under the rows inside the card, its top square as the page's is
-            // (an image view isn't flipped: its bottom is the minimum y).
-            if squareTop { view.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner] }
-            view.layer?.masksToBounds = corner > 0
-            addSubview(view, positioned: .below, relativeTo: divider)
+            // (the clip is flipped, as the stage is).
+            if squareTop { view.layer?.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner] }
+            addSubview(view, positioned: .above, relativeTo: top)
             self.pictures.append(view)
             moving.append((view, after[id]))
         }
         motionLog = moving.map { view, end in (view, view.frame, end ?? view.frame) }
-        // The page arriving comes up under the one making room for it.
+        // A page just closed has let go of its view before it could be
+        // pictured. The ground stands in its place until the fade.
+        var cover: NSView?
+        if case .leave(let id) = move, pictures[id] == nil, let place = before[id], !reduced {
+            let ground = NSView(frame: place)
+            ground.wantsLayer = true
+            ground.layer?.backgroundColor = Palette.NS.ground.cgColor
+            ground.layer?.cornerRadius = corner
+            ground.layer?.cornerCurve = .continuous
+            addSubview(ground, positioned: .above, relativeTo: top)
+            if let lowest = moving.first?.0 { addSubview(ground, positioned: .below, relativeTo: lowest) }
+            self.pictures.append(ground)
+            cover = ground
+        }
+        // The arriving page on its own colour until WebKit draws it.
+        var arriving: StageView?
         if case .enter(let id) = move, let index = tabs.firstIndex(where: { $0.id == id }), index < slots.count {
             let slot = slots[index]
-            slot.alphaValue = 0
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = Motion.seconds(reduced ? 0.15 : 0.3)
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                slot.animator().alphaValue = 1
-            }
-        }
-        if case .enter = move {
-            for line in dividers where !line.isHidden {
-                line.alphaValue = 0
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = reduced ? 0 : 0.14
-                    line.animator().alphaValue = 1
+            arriving = slot
+            if let web = page(tabs[index]) as? WKWebView, slot.layer?.backgroundColor == nil {
+                effectiveAppearance.performAsCurrentDrawingAppearance {
+                    slot.layer?.backgroundColor = web.underPageBackgroundColor.cgColor
                 }
             }
         }
-        let fade = { [weak self] in
+        let ticket = generation
+        let done = { [weak self] in
+            for (view, _) in moving { view.removeFromSuperview() }
+            cover?.removeFromSuperview()
+            guard let self else { return }
+            self.pictures.removeAll { view in moving.contains { $0.0 === view } || view === cover }
+            // Unless backPages holds it for a resize.
+            if let slot = arriving, ticket == self.generation, self.rebacking == nil {
+                slot.layer?.backgroundColor = nil
+            }
+        }
+        // Under Reduce Motion nothing travels, it all dissolves.
+        if reduced {
+            let lines: [PaneDivider]
+            if case .enter = move { lines = dividers.filter { !$0.isHidden } } else { lines = [] }
+            arriving?.alphaValue = 0
+            for line in lines { line.alphaValue = 0 }
             NSAnimationContext.runAnimationGroup({ context in
-                context.duration = Motion.seconds(reduced ? 0.15 : 0.12)
+                context.duration = Motion.seconds(0.15)
+                arriving?.animator().alphaValue = 1
+                for line in lines { line.animator().alphaValue = 1 }
                 for (view, _) in moving { view.animator().alphaValue = 0 }
-            }, completionHandler: { [weak self] in
-                MainActor.assumeIsolated {
-                    for (view, _) in moving { view.removeFromSuperview() }
-                    self?.pictures.removeAll { view in moving.contains { $0.0 === view } }
-                }
-            })
+            }, completionHandler: { MainActor.assumeIsolated { done() } })
+            return
         }
-        // Under Reduce Motion nothing travels: the old pictures dissolve
-        // into the new layout. With Reduce animations, not even that.
-        guard !reduced else { return fade() }
-        NSAnimationContext.runAnimationGroup({ context in
-            // Search's glide, as near as a curve comes to its spring:
-            // quick away, settling without a bounce, in about 0.3 s.
-            context.duration = 0.32
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
-            context.allowsImplicitAnimation = true
-            for (view, end) in moving {
-                if let end {
-                    view.animator().frame = end
-                } else {
-                    // Leaving: a little smaller as it fades.
-                    view.animator().frame = view.frame.insetBy(dx: view.frame.width * 0.01, dy: view.frame.height * 0.01)
-                    view.animator().alphaValue = 0
+        arriving?.alphaValue = 1
+        // Motion.glide, or its ease-out when short of power. The pictures
+        // fade to the live pages near the end of it, not after.
+        let light = Motion.light
+        let fadeFrom: CFTimeInterval = light ? 0.1 : 0.2
+        let fadeFor: CFTimeInterval = light ? 0.08 : 0.15
+        func travel(_ path: String, _ from: Any, _ to: Any) -> CAAnimation {
+            let animation: CABasicAnimation
+            if light {
+                animation = CABasicAnimation(keyPath: path)
+                animation.duration = 0.16
+                animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            } else {
+                let spring = CASpringAnimation(keyPath: path)
+                let (response, damping) = Motion.glideSpring
+                spring.mass = 1
+                spring.stiffness = pow(2 * .pi / response, 2)
+                spring.damping = 4 * .pi * damping / response
+                spring.duration = spring.settlingDuration
+                animation = spring
+            }
+            animation.fromValue = from
+            animation.toValue = to
+            animation.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+            return animation
+        }
+        // Done once the pictures have both arrived and faded.
+        var left = 2
+        let finish = { left -= 1; if left == 0 { done() } }
+        let began = CACurrentMediaTime()
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { MainActor.assumeIsolated { finish() } }
+        for (view, end) in moving {
+            // Leaving: stays put, covered by the page taking its room.
+            guard let layer = view.layer, let end else { continue }
+            let bounds = layer.bounds, position = layer.position
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            view.frame = end
+            CATransaction.commit()
+            layer.add(travel("bounds", NSValue(rect: bounds), NSValue(rect: layer.bounds)), forKey: "travelBounds")
+            layer.add(travel("position", NSValue(point: position), NSValue(point: layer.position)), forKey: "travelPosition")
+        }
+        CATransaction.commit()
+        // The fade waits for WebKit to draw the pages at their new size.
+        // Uncovered sooner, a page that grew showed its tiles coming in.
+        drawn {
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { MainActor.assumeIsolated { finish() } }
+            let start = max(CACurrentMediaTime(), began + fadeFrom)
+            func fade(_ layer: CALayer?, from: Double) {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = from
+                fade.toValue = 0
+                fade.beginTime = start
+                fade.duration = fadeFor
+                fade.fillMode = .forwards
+                fade.isRemovedOnCompletion = false
+                fade.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+                layer?.add(fade, forKey: "settle")
+            }
+            // The cover goes as the fade starts, on the same clock.
+            fade(cover?.layer, from: 0)
+            for (view, _) in moving { fade(view.layer, from: 1) }
+            CATransaction.commit()
+        }
+    }
+
+    /// Calls back once WebKit has drawn each page on screen at its size, or
+    /// after a third of a second, whichever comes first.
+    private func drawn(_ then: @escaping () -> Void) {
+        let pages = tabs.indices.compactMap { index -> WKWebView? in
+            guard shown(index), let web = page(tabs[index]) as? WKWebView, web.window === window else { return nil }
+            return web
+        }
+        var waiting = pages.count
+        var called = false
+        let call = {
+            guard !called else { return }
+            called = true
+            then()
+        }
+        guard waiting > 0 else { return call() }
+        // The whole page, drawn tiny: it waits for all of it, copies little.
+        let config = WKSnapshotConfiguration()
+        config.snapshotWidth = 8
+        for web in pages {
+            web.takeSnapshot(with: config) { _, _ in
+                MainActor.assumeIsolated {
+                    waiting -= 1
+                    if waiting == 0 { call() }
                 }
             }
-        }, completionHandler: { MainActor.assumeIsolated { fade() } })
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.33) { call() }
     }
 
     fileprivate func clearPictures() {
@@ -1219,6 +1440,26 @@ extension PaneStage {
         }
     }
 
+    /// Each page on screen, in the stage from its top-left, in the split's
+    /// order: for the bench.
+    var pageFrames: [[Double]] {
+        tabs.indices.compactMap { index in
+            guard index < slots.count, !slots[index].isHidden else { return nil }
+            let r = slots[index].frame
+            return [r.minX, r.minY, r.width, r.height].map { Double($0) }
+        }
+    }
+
+    /// Divider `index` held, carried to `point` in the stage and let go, as
+    /// the hand does it: for the bench.
+    func dragDivider(_ index: Int, to point: CGPoint) {
+        let lines = dividers.filter { !$0.isHidden }
+        guard lines.indices.contains(index) else { return }
+        dividerBegan(lines[index].parts)
+        dividerMoved(to: point)
+        dividerEnded()
+    }
+
     /// The pictures moving now, where each started and where it is going,
     /// and where it is this moment: for the bench.
     var motionNow: [[String: [Double]]] {
@@ -1229,6 +1470,30 @@ extension PaneStage {
             return ["from": box(start), "to": box(end), "now": box(now)]
         }
     }
+}
+
+/// A page's picture while it moves: a clip with the picture pinned to its
+/// top-left. Only the clip moves, nothing in it is redrawn.
+private final class MovingPicture: NSView {
+    init(frame: NSRect, image: NSImage) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        layer?.masksToBounds = true
+        let picture = NSImageView(frame: CGRect(origin: .zero, size: image.size))
+        picture.image = image
+        picture.imageScaling = .scaleNone
+        picture.imageAlignment = .alignTopLeft
+        picture.wantsLayer = true
+        picture.layerContentsRedrawPolicy = .never
+        addSubview(picture)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+    override var autoresizesSubviews: Bool { get { false } set {} }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// The find bar's box over the page's corner is wider and taller than its
@@ -1326,7 +1591,7 @@ struct CardsOverPage: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            if let asked = browser.suggesting, asked.tab == tab {
+            if let asked = browser.suggestionShown, asked.tab == tab {
                 AccountsOver(browser: browser, asked: asked)
             }
             if let pairing = browser.applePairing, pairing.tab == tab {

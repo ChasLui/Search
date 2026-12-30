@@ -32,6 +32,12 @@ struct Toolbar: View {
     /// Inside the card, from the card's top down, centred on the lights'
     /// line as the column's top row is.
     static let inCard: CGFloat = 2 * (Metrics.strip / 2 - Metrics.cardGap)
+    /// Arc's thin row, for Show only the site (or the page's colour) in full screen with the column
+    /// folded away: no window buttons and no column row to line up with.
+    static let thin: CGFloat = 34
+    @MainActor static func rowHeight(_ browser: Browser) -> CGFloat {
+        browser.fullScreen && browser.folded && browser.prefs.tintsAddress ? thin : height
+    }
     /// The address field: a tab's height, as it is in the column.
     private static let field: CGFloat = 28
     /// The site card under the line's right end, where its button is: the
@@ -39,17 +45,32 @@ struct Toolbar: View {
     /// the top is (#1967, #2137).
     static let cardAtEnd = true
 
+    /// The Sidebar button (Preferences.foldButton), here only while the
+    /// column is folded away and so can't show its own.
+    private var foldDoor: Bool { Toolbar.keepsFoldDoor(prefs, folded: browser.folded) }
+    static func keepsFoldDoor(_ prefs: Preferences, folded: Bool) -> Bool { prefs.foldButton && folded }
+    private var right: Bool { prefs.sidePosition == .right }
+
     var body: some View {
         HStack(spacing: 8) {
+            // The column folded away (⌘S) takes its Sidebar button with it:
+            // the row keeps one at its start to bring it back, as Arc's does.
+            if foldDoor && !right { FoldDoor(browser: browser, right: false) }
             if prefs.helmDoors > 0 { Helm(browser: browser) }
             AddressLine(browser: browser, height: Toolbar.field, cardAtEnd: Toolbar.cardAtEnd)
                 // Its suggestions hang over the page below.
                 .zIndex(1)
             ExtensionSlot(browser: browser, edge: .bottom, puzzle: !prefs.hidesExtensionsDoor)
+            if foldDoor && right { FoldDoor(browser: browser, right: true) }
         }
         .padding(.horizontal, air)
-        .frame(height: ground == .card ? Toolbar.inCard : Toolbar.height)
+        .frame(height: ground == .card ? Toolbar.inCard : Toolbar.rowHeight(browser))
         .frame(maxWidth: .infinity)
+        // With Show only the site or The address bar in the page's colour,
+        // the page's own colour under the row, as Arc's: over the row's
+        // ground and its foot's hairline.
+        .modifier(PageTint(tab: prefs.tintsAddress ? browser.active : nil,
+                           corner: ground == .card ? Metrics.cardRadius : 0))
         // Title bar above and below the row's controls, as the column's top
         // row is: a press there moves the window and a double-click does
         // what the title bar's does. The band the controls sit in is theirs.
@@ -61,13 +82,17 @@ struct Toolbar: View {
                 // In the card, the card's own ground (CardEdge); on glass
                 // the window's shows through (Glass.swift).
                 if ground != .card {
-                    if browser.homeBehindChrome {
-                        Palette.ground.opacity(HomeBackground.chromeTint)
+                    if browser.homeCanShow {
+                        HomeBlend(mix: browser.washMix, atRest: browser.homeBehindChrome) {
+                            ground == .frame ? Palette.frame : Palette.ground
+                        } home: {
+                            Palette.ground.opacity(HomeBackground.chromeTint)
+                        }
                     } else if !browser.glassy {
                         ground == .frame ? Palette.frame : Palette.ground
                     }
                     // The space's wash carried on under it, as under the column.
-                    if !browser.glassy && !browser.homeBehindChrome { SpaceWash(look: browser.wash) }
+                    if !browser.glassy { SpaceWash(look: browser.chromeWash, mix: browser.washMix) }
                 }
                 // Under the row, not over it: the suggestions hang across
                 // this line and on down over the page. Beside or inside a
@@ -101,5 +126,71 @@ struct CardHead: View {
                     .mask(alignment: .top) { Rectangle().padding(.bottom, line) }
             }
             .allowsHitTesting(false)
+    }
+}
+
+/// The page's own colour under a row above it (Tab.pageColor), with the
+/// row's ink light or dark to read on it, as Arc's toolbar is. Nothing
+/// without a tab, or for a page with no colour of its own yet.
+struct PageTint: ViewModifier {
+    let tab: Tab?
+    /// The top corners' radius, for a row at the top of a card.
+    var corner: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        if let tab {
+            Tinted(tab: tab, corner: corner) { content }
+                .onChange(of: tab.id, initial: true) { tab.refreshPageColor() }
+        } else { content }
+    }
+
+    private struct Tinted<Row: View>: View {
+        @ObservedObject var tab: Tab
+        let corner: CGFloat
+        @ViewBuilder var row: Row
+        /// The window's own look, under a colour that isn't quite opaque.
+        @Environment(\.colorScheme) private var scheme
+
+        var body: some View {
+            if let color = tab.pageColor {
+                let dark = PageTint.dark(color, over: scheme == .dark ? PageTint.darkGround : 1)
+                row
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                    .background {
+                        UnevenRoundedRectangle(topLeadingRadius: corner, topTrailingRadius: corner, style: .continuous)
+                            .fill(Color(nsColor: color))
+                    }
+                    // A line at the row's foot even when the page's top is
+                    // the same colour, so a bar the page draws at its own top
+                    // never reads as part of Search's row.
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(PageTint.edge(dark: dark)).frame(height: 1).allowsHitTesting(false)
+                    }
+            } else {
+                row
+            }
+        }
+    }
+
+    /// The window's ground in Dark (Palette.NS.ground), as a white level.
+    static let darkGround: CGFloat = 0.11
+
+    /// The line between the tinted row and the page.
+    static func edge(dark: Bool) -> Color {
+        dark ? Color.white.opacity(0.2) : Color.black.opacity(0.14)
+    }
+
+    /// Light ink reads better than dark on it, by WCAG's contrast ratio, with
+    /// a colour that isn't opaque laid over the window's ground (a white level).
+    static func dark(_ color: NSColor, over ground: CGFloat = 1) -> Bool {
+        guard let c = color.usingColorSpace(.sRGB) else { return false }
+        let a = max(0, min(1, c.alphaComponent))
+        func linear(_ v: CGFloat) -> CGFloat {
+            let v = max(0, min(1, v * a + ground * (1 - a)))
+            return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+        }
+        let l = 0.2126 * linear(c.redComponent) + 0.7152 * linear(c.greenComponent) + 0.0722 * linear(c.blueComponent)
+        // White's ratio 1.05 / (l + 0.05) beats black's (l + 0.05) / 0.05.
+        return (l + 0.05) * (l + 0.05) < 1.05 * 0.05
     }
 }

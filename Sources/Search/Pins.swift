@@ -5,6 +5,9 @@ import Foundation
 // its own tab for each pin — its own page, wherever you took it — and only
 // what makes the pin a pin is shared: its letter, its name, the page it was
 // pinned at, its place among the pins. Per space, as the pins always were.
+// With Same tabs in every window › Move the page to the window you're
+// using, a pin's page is one for every window on its space instead, and
+// goes to the window it's picked in (Twins.peers, Twins.takeLivePage).
 //
 // pins.json holds them. The oldest window's session file keeps its pins as
 // it always did, so 1.0.3 finds them there; the first launch of 1.0.4 takes
@@ -38,6 +41,21 @@ struct PinDef: Codable, Equatable {
     /// was until idea 937. Nil for a pin written before, whose title is
     /// taken once more from its pinned page, then kept.
     var titled: Bool? = nil
+    /// The pinned Split View's layout, its pages stacked as well as side by
+    /// side (TabSplit.lanes), on its first pin only and only for those: a
+    /// row of pages is drawn from the pins alone, as it always was. One kept
+    /// in every space has it however its pages lie, its sizes with it, for
+    /// every space to make it from (#2663).
+    var shape: PairShape? = nil
+}
+
+/// A pinned split's layout (see TabSplit): the way its lanes go, how many
+/// pages each holds, and their shares.
+struct PairShape: Codable, Equatable {
+    var axis: TabSplit.Axis
+    var lanes: [Int]
+    var sizes: [Double]
+    var across: [Double]
 }
 
 @MainActor
@@ -87,10 +105,29 @@ enum Pins {
             return
         }
         for space in Spaces.read() {
-            let defs = Session.read(space: space.id).tabs.compactMap { entry -> PinDef? in
+            let shape = Session.read(space: space.id)
+            var pairByIndex: [Int: (id: UUID, shape: PairShape?)] = [:]
+            var taken = Set<Int>()
+            for split in shape.splits {
+                let indices = split.tabs
+                guard indices.count >= 2, indices.count <= TabSplit.most,
+                      Set(indices).count == indices.count,
+                      indices.allSatisfy({ shape.tabs.indices.contains($0) && shape.tabs[$0].pin != nil }),
+                      !indices.contains(where: { taken.contains($0) }) else { continue }
+                let pairID = UUID()
+                let pair = TabSplit(tabs: indices.map { _ in UUID() }, axis: split.axis, sizes: split.sizes,
+                                    lanes: split.lanes, across: split.across)
+                let layout = PairShape(axis: pair.axis, lanes: pair.lanes, sizes: pair.sizes, across: pair.across)
+                for (place, index) in indices.enumerated() {
+                    pairByIndex[index] = (pairID, place == 0 ? layout : nil)
+                }
+                taken.formUnion(indices)
+            }
+            let defs = shape.tabs.enumerated().compactMap { index, entry -> PinDef? in
                 guard let letter = entry.pin else { return nil }
+                let pair = pairByIndex[index]
                 return PinDef(id: entry.pinID ?? UUID(), letter: letter, home: entry.home ?? entry.url,
-                              title: entry.title, name: entry.name)
+                              title: entry.title, name: entry.name, pair: pair?.id, shape: pair?.shape)
             }
             if !defs.isEmpty { bySpace[space.id] = defs }
         }
@@ -101,8 +138,19 @@ enum Pins {
     /// passed to the other windows when they differ from what was there.
     static func set(_ space: UUID, _ defs: [PinDef], from browser: Browser) {
         load()
-        guard (bySpace[space] ?? []) != defs else { return }
+        let old = bySpace[space] ?? []
+        guard old != defs else { return }
         bySpace[space] = defs.isEmpty ? nil : defs
+        // Unpinning, moving to another space, or becoming a square can
+        // remove an anchor without a row drag.
+        let folders = PinFolders.folders(space)
+        if folders.contains(where: { $0.afterPin != nil }) {
+            let removed = Set(old.lazy.filter { $0.listed == true }.map(\.id))
+                .subtracting(defs.lazy.filter { $0.listed == true }.map(\.id))
+            if !removed.isEmpty {
+                PinFolders.set(space, PinTree.leaving(removed, in: old, folders: folders), from: browser)
+            }
+        }
         save()
         NotificationCenter.default.post(name: changed, object: browser, userInfo: ["space": space])
     }

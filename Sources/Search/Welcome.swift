@@ -55,46 +55,92 @@ struct WelcomePanel: View {
 
     private var pages: Int { offersEmail ? 5 : 4 }
 
+    /// What each kind brought, as it comes back: the line under its name
+    /// and a tick, or what went wrong.
+    @State private var got: [Kind: Got] = [:]
+    /// The tips past the first few, folded until asked for.
+    @State private var moreTips = false
+
+    /// How many welcomes have been shown since launch, for a probe: none
+    /// once it has been seen, since the panel, and everything here, is only
+    /// made while it is up (App.swift's panels).
+    nonisolated(unsafe) static var shown = 0
+
     var body: some View {
         ZStack {
             Palette.ground.ignoresSafeArea()
 
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                ZStack {
-                    switch page {
-                    case 0: welcome
-                    case 1: bring
-                    case 2: hold
-                    case 3: links
-                    default: early
-                    }
+                // The mark stays put, the same size on every page, while
+                // the page under it changes.
+                Plate(size: 72)
+                    .padding(.bottom, 24)
+                    .accessibilityHidden(true)
+                // In a short window, a page that doesn't fit scrolls, the
+                // mark and the steps staying where they are.
+                ViewThatFits(in: .vertical) {
+                    shown
+                    ScrollView(.vertical) { shown }
                 }
-                .frame(maxWidth: 520)
                 .id(page)
-                .transition(.asymmetric(
-                    insertion: .offset(x: forward ? 40 : -40).combined(with: .opacity),
-                    removal: .offset(x: forward ? -40 : 40).combined(with: .opacity)
-                ))
-                Spacer(minLength: 0)
+                .transition(Self.turn(forward: forward, reduced: Motion.reduced).transition)
+                Spacer(minLength: 16)
                 foot
             }
             .padding(40)
         }
-        .animation(Motion.glide, value: page)
+        .animation(pageMotion, value: page)
         .transition(.opacity)
         .onAppear {
             guard !began else { return }
             began = true
+            Self.shown += 1
             page = min(startPage, pages - 1)
         }
+    }
+
+    private var shown: some View {
+        ZStack {
+            switch page {
+            case 0: welcome
+            case 1: bring
+            case 2: hold
+            case 3: links
+            default: early
+            }
+        }
+        .frame(maxWidth: 520)
+    }
+
+    /// From one page to the next: a short slide the way you're going, or
+    /// with Reduce Motion a fade in place; nothing with Reduce animations.
+    enum Turn: Equatable {
+        case slide(CGFloat)
+        case fade
+
+        var transition: AnyTransition {
+            switch self {
+            case .fade: return .opacity
+            case .slide(let x):
+                return .asymmetric(insertion: .offset(x: x).combined(with: .opacity),
+                                   removal: .offset(x: -x).combined(with: .opacity))
+            }
+        }
+    }
+
+    static func turn(forward: Bool, reduced: Bool) -> Turn {
+        reduced ? .fade : .slide(forward ? 40 : -40)
+    }
+
+    private var pageMotion: Animation? {
+        Motion.instant ? nil : Motion.reduced ? .easeOut(duration: 0.18) : Motion.glide
     }
 
     // MARK: - the pages
 
     private var welcome: some View {
         VStack(spacing: 22) {
-            Plate(size: 72)
             VStack(spacing: 10) {
                 Text("ui.search", bundle: Language.resources)
                     .font(.system(size: 34, weight: .medium))
@@ -148,8 +194,11 @@ struct WelcomePanel: View {
                     if sources.count > 1 {
                         Segmented(
                             options: sources.map { ($0, $0.name) },
-                            selection: Binding(get: { source ?? sources[0] }, set: { source = $0 })
+                            // Another browser picked: its rows start from their
+                            // switches, not with the last one's counts and ticks.
+                            selection: Binding(get: { source ?? sources[0] }, set: { source = $0; got = [:]; brought = nil })
                         )
+                        .disabled(bringing)
                     } else {
                         Text(Language.shared.format("welcome.from", fallback: "From %1$@", sources[0].name))
                             .font(.system(size: 13))
@@ -160,30 +209,32 @@ struct WelcomePanel: View {
                     Text(Language.shared.format("welcome.can_bring", fallback: "%1$@ can bring: %2$@", (source ?? sources[0]).name, (source ?? sources[0]).localizedCanBringLine.lowercased()))
                         .font(.system(size: 12))
                         .foregroundStyle(Palette.faint)
-                    if importsPasswords {
-                        Choice("welcome.passwords", "welcome.passwords.detail", on: $wantsPasswords)
-                    } else {
+                    if !importsPasswords {
                         Text((source ?? sources[0]).passwordsInPasswordsApp
                              ? Language.shared.format("welcome.passwords.in_passwords_app", fallback: "%1$@ keeps passwords in the Passwords app: export them there, then bring in the file below.", (source ?? sources[0]).name)
                              : Language.shared.format("welcome.passwords.unsupported", fallback: "Passwords from %1$@ aren't supported yet.", (source ?? sources[0]).name))
                             .font(.system(size: 13)).foregroundStyle(Palette.muted)
                     }
-                    Choice("welcome.bookmarks", "welcome.bookmarks.detail", on: $wantsBookmarks)
-                    Choice("welcome.history", "welcome.history.detail", on: $wantsHistory)
+                    // Each kind on its own row: a switch until they're
+                    // brought, then a ring while it comes, and its count and
+                    // a tick once it has.
+                    VStack(alignment: .leading, spacing: 12) {
+                        if importsPasswords {
+                            kind(.passwords, language.text("page.passwords", fallback: "Passwords"), language.text("welcome.passwords.detail", fallback: "macOS will ask once for that browser's keychain key"), on: $wantsPasswords)
+                            Rule(inset: 0)
+                        }
+                        kind(.bookmarks, language.text("welcome.bookmarks", fallback: "Bookmarks"), language.text("welcome.bookmarks.detail", fallback: "Folders and all, behind the bookmark button"), on: $wantsBookmarks)
+                        Rule(inset: 0)
+                        kind(.history, language.text("page.history", fallback: "History"), language.text("welcome.history.detail", fallback: "The last few thousand places, for finishing addresses"), on: $wantsHistory)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                    .background(Palette.wash, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
 
-                HStack(spacing: 12) {
-                    Big(bringing ? "Bringing…" : "Bring them in", filled: true) { bringAll() }
-                        .disabled(bringing || brought != nil || !((importsPasswords && wantsPasswords) || wantsHistory || wantsBookmarks))
-                    if bringing { Ring(size: 10) }
-                    if let brought {
-                        Text(brought.map(\.text).joined(separator: " · "))
-                            .font(.system(size: 13))
-                            .foregroundStyle(Palette.muted)
-                            .transition(.opacity)
-                    }
-                }
-                .animation(Motion.settle, value: brought)
+                Big(bringing ? "Bringing…" : "Bring them in", filled: true) { bringAll() }
+                    .disabled(bringing || brought != nil || !((importsPasswords && wantsPasswords) || wantsHistory || wantsBookmarks))
+                    .opacity(brought != nil ? 0.45 : 1)
             }
 
             if !unreadable.isEmpty {
@@ -197,6 +248,68 @@ struct WelcomePanel: View {
             // it exported, bookmarks, passwords or Safari's own ZIP.
             Pill("ui.from_a_file_another_browser_exported") { browser.importFile() }
         }
+    }
+
+    /// One kind to bring over.
+    enum Kind: CaseIterable { case passwords, bookmarks, history }
+
+    /// What came back for one: its line ("214 passwords"), and whether it
+    /// came at all.
+    struct Got: Equatable {
+        let line: String
+        let ok: Bool
+    }
+
+    /// Where a kind's row stands.
+    enum Row: Equatable {
+        /// Before Bring them in: its switch.
+        case choosing
+        /// Wanted, and still on its way.
+        case waiting
+        case brought(String)
+        case missed(String)
+        /// Switched off when the rest were brought.
+        case leftOut
+    }
+
+    static func row(wanted: Bool, bringing: Bool, finished: Bool, got: Got?) -> Row {
+        if let got { return got.ok ? .brought(got.line) : .missed(got.line) }
+        guard bringing || finished else { return .choosing }
+        return wanted ? .waiting : .leftOut
+    }
+
+    private func kind(_ kind: Kind, _ title: String, _ detail: String, on: Binding<Bool>) -> some View {
+        let row = Self.row(wanted: on.wrappedValue, bringing: bringing, finished: brought != nil, got: got[kind])
+        let line: String
+        switch row {
+        case .brought(let said), .missed(let said): line = said
+        default: line = detail
+        }
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13.5)).foregroundStyle(Palette.ink)
+                Text(line).font(.system(size: 11.5))
+                    .foregroundStyle(row == .choosing ? Palette.faint : Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            switch row {
+            case .choosing:
+                Switch(on: on)
+            case .leftOut:
+                Switch(on: .constant(false)).allowsHitTesting(false)
+            case .waiting:
+                Ring(size: 12).frame(width: 18, height: 18)
+            case .brought:
+                Badge(sign: "checkmark", filled: true)
+                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+            case .missed:
+                Badge(sign: "exclamationmark", filled: false)
+                    .transition(.opacity)
+            }
+        }
+        .opacity(row == .leftOut ? 0.45 : 1)
+        .animation(Motion.settle, value: row)
     }
 
     private var hold: some View {
@@ -260,27 +373,33 @@ struct WelcomePanel: View {
             heading("welcome.links.title", "welcome.links.detail")
             HStack(spacing: 12) {
                 if isDefault {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .medium))
-                        Text("ui.search_is_the_default_browser", bundle: Language.resources)
-                    }
-                    .font(.system(size: 13))
-                    .foregroundStyle(Palette.ink)
+                    Text(Language.shared.text("Search is the default browser", fallback: "Search is the default browser"))
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(Palette.ink)
+                    Spacer(minLength: 8)
+                    Badge(sign: "checkmark", filled: true)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
                 } else {
                     Big("Make Search the default", filled: true) {
                         asked = true
                         Links.becomeDefault { _ in isDefault = Links.isDefault }
                     }
-                    if asked, !isDefault {
-                        Text("ui.macos_asks_in_its_own_dialog", bundle: Language.resources)
+                    if asked {
+                        Text("macOS asks in its own dialog")
                             .font(.system(size: 13))
                             .foregroundStyle(Palette.faint)
                     }
+                    Spacer(minLength: 0)
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(minHeight: 58)
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
             .animation(Motion.settle, value: isDefault)
 
+            // Every tip, the first few in sight and the rest a press away.
+            let tips = Self.tips(translator: PageTranslator.available, ai: AI.shipped)
             VStack(alignment: .leading, spacing: 8) {
                 Text("ui.a_few_things_worth_knowing", bundle: Language.resources)
                     .font(.system(size: 11, weight: .medium))
@@ -288,28 +407,63 @@ struct WelcomePanel: View {
                     .textCase(.uppercase)
                     .tracking(0.6)
                     .padding(.top, 6)
-                Key("⌘T", "welcome.key.new_tab")
-                Key("⌘K", "welcome.key.tabs")
-                Key("⌘,", "welcome.key.settings")
-                Key("⌃1", "welcome.key.spaces")
-                Key("⌥⌘N", "welcome.key.split")
-                Key("⌘O", "welcome.key.links")
-                Key("⌘L", "welcome.key.suggestions")
-                Key("⌘", "welcome.key.numbers")
-                Key("⌘,", "welcome.key.theme")
-                Key("⌘1", "welcome.key.pin")
-                Key("⇧⌘P", "welcome.key.video")
-                Key("⌃-click", "welcome.key.side_panel")
-                Key("⌘Q", "welcome.key.quit")
-                Key("⌘,", "welcome.key.passwords")
-                if PageTranslator.available {
-                    Key("⌃-click", "welcome.key.translate")
+                ForEach(Array((moreTips ? tips : Array(tips.prefix(Self.tipsInSight))).enumerated()), id: \.offset) { _, tip in
+                    Key(tip.keys, tip.what)
+                        .transition(.opacity)
                 }
-                if AI.shipped {
-                    Key("⌘,", "welcome.key.ai")
+                if !moreTips, tips.count > Self.tipsInSight {
+                    Button {
+                        withAnimation(Motion.settle) { moreTips = true }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(language.format("welcome.more", fallback: "%ld more", tips.count - Self.tipsInSight))
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Palette.muted)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
                 }
             }
         }
+    }
+
+    /// One tip: the keys, and what they do.
+    struct Tip: Equatable {
+        let keys: String
+        let what: String
+    }
+
+    /// How many tips show before "more".
+    static let tipsInSight = 6
+
+    /// Every tip, in the order they're shown.
+    static func tips(translator: Bool, ai: Bool) -> [Tip] {
+        var tips = [
+            Tip(keys: "⌘T", what: Language.shared.text("welcome.key.new_tab", fallback: "A new tab. Type a place, or words to search.")),
+            Tip(keys: "⌘K", what: Language.shared.text("welcome.key.tabs", fallback: "Every open tab, by name.")),
+            Tip(keys: "⌘,", what: Language.shared.text("welcome.key.settings", fallback: "Settings, including passwords and updates. ⌘F there finds any setting.")),
+            Tip(keys: "⌃1", what: Language.shared.text("welcome.key.spaces", fallback: "Spaces: separate tabs and sign-ins. Turn them on in Settings › Spaces & Pins, or Set Up Like Arc there.")),
+            Tip(keys: "⌥⌘N", what: Language.shared.text("welcome.key.split", fallback: "Split a page in two, ⌥-click a tab to put it beside the page, or drag a tab onto a page; ⌃⌘← and ⌃⌘→ go from one page to the other, and ⌥⌘N again puts them apart.")),
+            Tip(keys: "⌘O", what: Language.shared.text("welcome.key.links", fallback: "Links from other apps open in a small window; ⌘O keeps one as a tab. Settings › Browsing.")),
+            Tip(keys: "⌘L", what: Language.shared.text("welcome.key.suggestions", fallback: "Suggestions from your search engine as you type — off until you turn them on in Settings › Browsing.")),
+            Tip(keys: "⌘", what: Language.shared.text("welcome.key.numbers", fallback: "Held, it can show each tab's number for ⌘1–9. Settings › Tabs.")),
+            Tip(keys: "⌘,", what: Language.shared.text("welcome.key.theme", fallback: "A painted wall behind the blank tab, if you want one — Settings › Themes. Off until you choose.")),
+            Tip(keys: "⌘1", what: Language.shared.text("welcome.key.pin", fallback: "Pressed again on its pin, back to where you were.")),
+            Tip(keys: "⇧⌘P", what: Language.shared.text("welcome.key.video", fallback: "Float a video in Search's window, or in macOS's picture in picture. Settings › Browsing.")),
+            Tip(keys: "⌃-click", what: Language.shared.text("welcome.key.side_panel", fallback: "Claude or ChatGPT in a side panel beside the page: right-click a tab › Open in Side Panel, or View › Side Panel.")),
+            Tip(keys: "⌘Q", what: Language.shared.text("welcome.key.quit", fallback: "Search can ask before it quits. Settings › General.")),
+            Tip(keys: "⌘,", what: Language.shared.text("welcome.key.passwords", fallback: "Your Apple passwords, under the sign-in field — Settings › Passwords.")),
+        ]
+        if translator {
+            tips.append(Tip(keys: "⌃-click", what: Language.shared.text("welcome.key.translate", fallback: "Translate a page into your language, on this Mac — nothing is sent anywhere. Right-click the page › Translate Page.")))
+        }
+        if ai {
+            tips.append(Tip(keys: "⌘,", what: Language.shared.text("welcome.key.ai", fallback: "AI summaries and questions about a page — off until you turn it on in Settings › AI.")))
+        }
+        return tips
     }
 
     /// Light, and skippable like every page: Start browsing goes on
@@ -325,13 +479,7 @@ struct WelcomePanel: View {
 
     private var foot: some View {
         HStack(spacing: 14) {
-            HStack(spacing: 6) {
-                ForEach(0..<pages, id: \.self) { i in
-                    Circle()
-                        .fill(i == page ? Palette.ink : Palette.faint.opacity(0.6))
-                        .frame(width: 6, height: 6)
-                }
-            }
+            steps
             Spacer()
             if page > 0 {
                 Button { forward = false; page -= 1 } label: { Text("ui.back", bundle: Language.resources) }
@@ -352,6 +500,43 @@ struct WelcomePanel: View {
         }
         .frame(maxWidth: 520)
     }
+
+    /// The steps along the bottom: one done is a small chip with its sign,
+    /// joined to the next; the one you're on, a short bar; one ahead, a dot.
+    private var steps: some View {
+        HStack(spacing: 4) {
+            ForEach(0..<pages, id: \.self) { i in
+                let stop = Self.stop(i, at: page)
+                if i > 0 {
+                    Capsule()
+                        .fill(stop == .ahead ? Color.clear : Palette.ink)
+                        .frame(width: 8, height: 1.5)
+                }
+                switch stop {
+                case .done:
+                    Badge(sign: Self.signs[min(i, Self.signs.count - 1)], filled: true)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                case .here:
+                    Capsule().fill(Palette.ink).frame(width: 16, height: 5)
+                case .ahead:
+                    Circle().fill(Palette.faint.opacity(0.6)).frame(width: 6, height: 6)
+                }
+            }
+        }
+        .frame(height: 18)
+        .animation(Motion.settle, value: page)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Step \(page + 1) of \(pages)")
+    }
+
+    enum Stop: Equatable { case done, here, ahead }
+
+    static func stop(_ i: Int, at page: Int) -> Stop {
+        i < page ? .done : i == page ? .here : .ahead
+    }
+
+    /// Each page's sign, for its chip once it's done.
+    static let signs = ["icloud", "square.and.arrow.down", "sidebar.left", "link", "envelope"]
 
     // MARK: - doing
 
@@ -391,8 +576,14 @@ struct WelcomePanel: View {
         // Settings › Passwords is where another is chosen.
         let profile = source.usual
         bringing = true
+        got = [:]
         var lines: [BringResult] = []
         let group = DispatchGroup()
+        // Each row ticks as its own kind comes back, not all at the end.
+        func said(_ kind: Kind, _ line: BringResult, ok: Bool = true) {
+            lines.append(line)
+            withAnimation(Motion.settle) { got[kind] = Got(line: line.text, ok: ok) }
+        }
         if wantsPasswords && source.importsPasswords {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
@@ -402,25 +593,25 @@ struct WelcomePanel: View {
                     case .success(let found):
                         let kept = browser.keep(found)
                         ImportRecords.note(source.name, passwords: kept)
-                        lines.append(.passwords(kept, undecrypted: found.undecrypted))
+                        said(.passwords, .passwords(kept, undecrypted: found.undecrypted))
                     case .failure(Chromium.Trouble.noPassphrase):
-                        lines.append(.noPassphrase)
+                        said(.passwords, .noPassphrase, ok: false)
                     case .failure(Mozilla.Trouble.primaryPassword):
-                        lines.append(.primaryPassword(source.name))
+                        said(.passwords, .primaryPassword(source.name), ok: false)
                     case .failure:
-                        lines.append(.unreadable)
+                        said(.passwords, .unreadable, ok: false)
                     }
                     group.leave()
                 }
             }
         }
         if wantsBookmarks {
-            lines.append(.bookmarks(browser.takeBookmarks(from: source, profile: profile).added))
+            said(.bookmarks, .bookmarks(browser.takeBookmarks(from: source, profile: profile).added))
         }
         if wantsHistory {
             group.enter()
             browser.takePlaces(from: source, profile: profile) { count in
-                lines.append(.places(count))
+                said(.history, .places(count))
                 group.leave()
             }
         }
@@ -438,7 +629,7 @@ struct WelcomePanel: View {
     }
 
     private func heading(_ title: String, _ line: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(spacing: 8) {
             Text(LocalizedStringKey(title), bundle: Language.resources)
                 .font(.system(size: 26, weight: .medium))
                 .foregroundStyle(Palette.ink)
@@ -446,8 +637,11 @@ struct WelcomePanel: View {
                 .font(.system(size: 14))
                 .foregroundStyle(Palette.muted)
                 .lineSpacing(2)
+                .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 440)
         }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - pieces
@@ -461,6 +655,20 @@ struct WelcomePanel: View {
                 .fill(Palette.ink, style: FillStyle(eoFill: true))
                 .aspectRatio(Logomark.canvas.width / Logomark.canvas.height, contentMode: .fit)
                 .frame(height: size * 0.56)
+        }
+    }
+
+    /// A small round sign: a tick when something is done, a chip in the
+    /// steps along the bottom.
+    private struct Badge: View {
+        let sign: String
+        let filled: Bool
+        var body: some View {
+            Image(systemName: sign)
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(filled ? Palette.ground : Palette.muted)
+                .frame(width: 18, height: 18)
+                .background(filled ? Palette.ink : Palette.wash, in: Circle())
         }
     }
 
@@ -530,54 +738,66 @@ struct WelcomePanel: View {
         var body: some View {
             Button(action: pick) {
                 VStack(alignment: .leading, spacing: 10) {
-                    ZStack(alignment: .topLeading) {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.ground)
+                    // The window, in the frame's grey, with the page a
+                    // card inside it as Search draws one.
+                    Group {
                         if sidebar {
-                            HStack(spacing: 0) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 3) { ForEach(0..<3, id: \.self) { _ in Circle().fill(Palette.faint).frame(width: 5, height: 5) } }
-                                        .padding(.bottom, 4)
+                            HStack(spacing: 6) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    lights.padding(.bottom, 4)
                                     ForEach(0..<4, id: \.self) { i in
-                                        HStack(spacing: 3) {
+                                        HStack(spacing: 4) {
                                             Wear(glyph: glyph, tab: i)
-                                            RoundedRectangle(cornerRadius: 3).fill(i == 0 ? Palette.wash : Palette.hover).frame(height: 8)
+                                            RoundedRectangle(cornerRadius: 3).fill(i == 0 ? Palette.ground : Palette.hover).frame(height: 9)
                                         }
                                     }
+                                    Spacer(minLength: 0)
                                 }
-                                .padding(8)
-                                .frame(width: 62)
-                                Rectangle().fill(Palette.hairline).frame(width: 1)
-                                Spacer()
+                                .frame(width: 80)
+                                page
                             }
                         } else {
-                            HStack(spacing: 3) {
-                                HStack(spacing: 3) { ForEach(0..<3, id: \.self) { _ in Circle().fill(Palette.faint).frame(width: 5, height: 5) } }
-                                    .padding(.trailing, 6)
-                                ForEach(0..<4, id: \.self) { i in
-                                    HStack(spacing: 3) {
-                                        Wear(glyph: glyph, tab: i)
-                                        RoundedRectangle(cornerRadius: 3).fill(i == 0 ? Palette.wash : Palette.hover).frame(width: 24, height: 8)
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack(spacing: 4) {
+                                    lights.padding(.trailing, 6)
+                                    ForEach(0..<4, id: \.self) { i in
+                                        HStack(spacing: 4) {
+                                            Wear(glyph: glyph, tab: i)
+                                            RoundedRectangle(cornerRadius: 3).fill(i == 0 ? Palette.ground : Palette.hover).frame(width: 22, height: 9)
+                                        }
+                                        .padding(.trailing, 3)
                                     }
-                                    .padding(.trailing, 3)
                                 }
+                                page
                             }
-                            .padding(8)
                         }
                     }
-                    .frame(height: 110)
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
-                    Text(LocalizedStringKey(title), bundle: Language.resources)
-                        .font(.system(size: 13, weight: chosen ? .medium : .regular))
-                        .foregroundStyle(chosen ? Palette.ink : Palette.muted)
+                    .padding(8)
+                    .frame(height: 150)
+                    .background(Palette.frame, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
+                    HStack {
+                        Text(LocalizedStringKey(title), bundle: Language.resources)
+                            .font(.system(size: 13, weight: chosen ? .medium : .regular))
+                            .foregroundStyle(chosen ? Palette.ink : Palette.muted)
+                        Spacer()
+                        if chosen {
+                            Badge(sign: "checkmark", filled: true)
+                                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                        } else {
+                            Circle().strokeBorder(Palette.faint, lineWidth: 1.5).frame(width: 18, height: 18)
+                        }
+                    }
+                    .padding(.horizontal, 2)
                 }
                 .padding(10)
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(chosen ? Palette.wash : (hovering ? Palette.hover : .clear))
+                        .fill(chosen ? Palette.ground : (hovering ? Palette.hover : .clear))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(chosen ? Palette.ink.opacity(0.35) : Palette.hairline, lineWidth: 1)
+                        .strokeBorder(chosen ? Palette.ink : Palette.hairline, lineWidth: chosen ? 1.5 : 1)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
@@ -585,6 +805,16 @@ struct WelcomePanel: View {
             .onHover { hovering = $0 }
             .animation(Motion.quick, value: hovering)
             .animation(Motion.settle, value: chosen)
+        }
+
+        private var lights: some View {
+            HStack(spacing: 3) { ForEach(0..<3, id: \.self) { _ in Circle().fill(Palette.faint).frame(width: 5, height: 5) } }
+        }
+
+        private var page: some View {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Palette.ground)
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
         }
     }
 
@@ -602,7 +832,7 @@ struct WelcomePanel: View {
         var body: some View {
             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                 .fill(glyph == .icons ? Color(nsColor: Wear.tints[tab]).opacity(0.7) : Palette.ink.opacity(0.06))
-                .frame(width: 10, height: 10)
+                .frame(width: 11, height: 11)
                 .overlay {
                     if glyph == .letters {
                         Text(Wear.letters[tab])
@@ -619,15 +849,20 @@ struct WelcomePanel: View {
         let what: String
         init(_ keys: String, _ what: String) { self.keys = keys; self.what = what }
         var body: some View {
-            HStack(spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                // A key cap: raised a little off the page.
                 Text(keys)
                     .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(Palette.ink)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(Palette.wash, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .frame(minWidth: 44)
-                Text(LocalizedStringKey(what), bundle: Language.resources).font(.system(size: 13)).foregroundStyle(Palette.muted)
+                    .frame(minWidth: 34)
+                    .background(Palette.ground, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.hairline, lineWidth: 1))
+                    .shadow(color: .black.opacity(0.07), radius: 0, y: 1)
+                    .frame(width: 64, alignment: .leading)
+                Text(what).font(.system(size: 13)).foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
