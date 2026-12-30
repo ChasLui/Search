@@ -233,13 +233,18 @@ final class TabNavigationTests: XCTestCase {
     }
 
     func testLoadingPageCanStillClaimALateSwipe() async throws {
+        try await checkLateSwipe(interval: 10, busy: 1300)
+        try await checkLateSwipe(interval: 40, busy: 2100)
+    }
+
+    private func checkLateSwipe(interval: Int, busy: Int) async throws {
         try await withBusyPage { page, first in
             _ = try await page.evaluateJavaScript("document.documentElement.style.overscrollBehaviorX = 'contain'")
             let held = try await page.evaluateJavaScript("window.__officeSwipeCheck(350, 250, -1)", in: nil, contentWorld: Web.world)
             XCTAssertEqual(held as? Bool, true)
             XCTAssertTrue(page.isLoading)
-            try await self.swipe(page, dx: 12, interval: 10, busy: 1300)
-            try await Task.sleep(for: .milliseconds(1700))
+            try await self.swipe(page, dx: 12, interval: interval, busy: busy)
+            try await Task.sleep(for: .milliseconds(busy + 400))
             XCTAssertEqual(page.backForwardList.backItem?.url, first)
             XCTAssertTrue(page.isLoading)
         }

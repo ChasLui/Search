@@ -79,7 +79,7 @@ enum FolderPeek {
         if browser.editingPinFolder == id || browser.editingGroupID == id { return "being renamed" }
         if listed(id, in: browser).isEmpty { return "no pages" }
         if browser.folded && !browser.peeking { return "column away" }
-        if opening, NSEvent.pressedMouseButtons != 0 { return "a button is down" }
+        if opening, testPointer == nil, NSEvent.pressedMouseButtons != 0 { return "a button is down" }
         guard let window = browser.window, window.isVisible,
               testInFront || (window.isKeyWindow && NSApp.isActive) else {
             return "window not in front"

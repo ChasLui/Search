@@ -135,13 +135,17 @@ final class RowCarryTests: XCTestCase {
         let scroll = try XCTUnwrap(scrollView(in: content), "thirty rows scroll")
         let frame = scroll.convert(scroll.bounds, to: nil)
         let start = point(y: 14, in: window)
-        defer { EdgeScroll.testHand = nil }
-        EdgeScroll.testHand = (window, start)
+        func hold(_ point: NSPoint) {
+            EdgeScroll.testHand = (window, point)
+            TabDrag.testPointer = window.convertToScreen(NSRect(origin: point, size: .zero)).origin
+        }
+        defer { EdgeScroll.testHand = nil; TabDrag.testPointer = nil }
+        hold(start)
         try await send(.leftMouseDown, at: start, in: window)
         var y = start.y
         while y > frame.minY + 6 {
             y = max(frame.minY + 6, y - 8)
-            EdgeScroll.testHand = (window, NSPoint(x: start.x, y: y))
+            hold(NSPoint(x: start.x, y: y))
             try await send(.leftMouseDragged, at: NSPoint(x: start.x, y: y), in: window)
         }
         // Held until the column has gone all the way down.

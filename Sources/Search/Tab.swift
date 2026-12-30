@@ -6173,7 +6173,8 @@ final class PageView: WKWebView, NSTextContent {
         let zoom = pageZoom > 0 ? pageZoom : 1
         let fallback = CGPoint(x: bounds.midX / zoom, y: bounds.midY / zoom)
         let checkPoint = answered && !needsEdgeCheck ? nil : (swipePoint ?? fallback)
-        heard(check: checkPoint, deltaX: back ? -1 : 1, refuseOnTimeout: free == nil) { [weak self] taken in
+        let awaitingPage = isLoading && documentIn && pendingPage == nil && !loadingSwipe && !answered
+        heard(check: checkPoint, deltaX: back ? -1 : 1, refuseOnTimeout: free == nil || awaitingPage) { [weak self] taken in
             guard let self, pulls == gesture else { return }
             // The load can finish while the page answers. Once committed,
             // use ordinary Back. Never stop a replacement or step past a

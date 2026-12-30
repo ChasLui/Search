@@ -106,7 +106,7 @@ def back(id, how):
         sv.cmd({"do": "wheel", "id": id, "dx": 300, "dy": 0, "steps": 10, "ms": 150})
     else:
         sv.cmd({"do": "select", "id": id})
-        sv.cmd({"do": "press", "code": 33, "chars": "[", "mods": ["cmd"]})
+        sv.cmd({"do": "keyeq", "code": 33, "chars": "["})
 
 
 VARIANTS = ["plain", "replace", "timeout", "modal", "loadpush", "navigation"]

@@ -374,6 +374,9 @@ final class PinFolderColumnTests: XCTestCase {
     /// click on one opens it with the folder left folded. Times are made up:
     /// no clock decides the order.
     func testAFoldedFoldersPeek() throws {
+        let pointer = FolderPeek.testPointer
+        FolderPeek.testPointer = .zero
+        defer { FolderPeek.testPointer = pointer }
         let store = Store.settings
         let saved = store.object(forKey: "pins.folderPeek")
         defer { if let saved { store.set(saved, forKey: "pins.folderPeek") } else { store.removeObject(forKey: "pins.folderPeek") } }
