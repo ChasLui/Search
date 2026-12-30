@@ -133,7 +133,9 @@ final class RowCarryTests: XCTestCase {
         try await settle()
         let content = try XCTUnwrap(window.contentView)
         let scroll = try XCTUnwrap(scrollView(in: content), "thirty rows scroll")
-        let frame = scroll.convert(scroll.bounds, to: nil)
+        content.layoutSubtreeIfNeeded()
+        let clip = scroll.contentView
+        let foot = clip.convert(clip.bounds, to: nil).minY + 1
         let start = point(y: 14, in: window)
         func hold(_ point: NSPoint) {
             EdgeScroll.testHand = (window, point)
@@ -143,21 +145,27 @@ final class RowCarryTests: XCTestCase {
         hold(start)
         try await send(.leftMouseDown, at: start, in: window)
         var y = start.y
-        while y > frame.minY + 6 {
-            y = max(frame.minY + 6, y - 8)
+        while y > foot {
+            y = max(foot, y - 8)
             hold(NSPoint(x: start.x, y: y))
             try await send(.leftMouseDragged, at: NSPoint(x: start.x, y: y), in: window)
         }
         // Held until the column has gone all the way down.
-        let end = (scroll.documentView?.frame.height ?? 0) - scroll.contentView.bounds.height
+        let document = try XCTUnwrap(scroll.documentView)
+        let end = document.frame.height - clip.bounds.height
+        XCTAssertGreaterThan(end, 0)
         let deadline = Date().addingTimeInterval(5)
-        while scroll.contentView.bounds.origin.y < end - 1, Date() < deadline {
+        while clip.bounds.minY < end - 1, Date() < deadline {
             try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertGreaterThan(scroll.contentView.bounds.origin.y, end - 1, "scrolled to the end")
+        content.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(clip.bounds.maxY, document.frame.height - 1, "scrolled to the end")
+        XCTAssertNil(TabMerge.shared.shown, "the foot is a reorder target")
         try await send(.leftMouseUp, at: NSPoint(x: start.x, y: y), in: window)
         try await settle()
-        XCTAssertEqual(browser.tabs.last?.id, first, "landed last")
+        let position = browser.tabs.firstIndex { $0.id == first }
+        XCTAssertEqual(position, 29, "landed last")
+        XCTAssertEqual(browser.tabs.last?.id, first)
     }
 
     private func scrollView(in view: NSView) -> NSScrollView? {

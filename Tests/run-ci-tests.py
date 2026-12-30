@@ -48,7 +48,7 @@ dedicated_suites = {
 # the parallel pool drains so CPU contention cannot stretch sub-second/1.5s assertions.
 quiet_suites = {
     "ExtensionProxyTests", "FrameZoomTests", "FullScreenTransitionTests",
-    "PageLimitTests", "PairSeparateTests", "TabPaceTests",
+    "PageLimitTests", "PairSeparateTests", "RowCarryTests", "TabPaceTests",
 }
 
 # Measured relative weights (seconds) for Longest-Processing-Time (LPT)
