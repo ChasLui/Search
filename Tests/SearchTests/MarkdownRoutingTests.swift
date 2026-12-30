@@ -111,26 +111,33 @@ final class MarkdownRoutingTests: XCTestCase {
         let tab = browser.open(start, foreground: true)
         var hosted: WKWebView?
         defer { hosted?.removeFromSuperview() }
-        func waitForPage(_ title: String) async throws {
-            if let view = tab.built, view.window == nil {
-                hosted?.removeFromSuperview()
-                PageRoom.shared.made().contentView?.addSubview(view)
-                hosted = view
-            }
-            let deadline = Date().addingTimeInterval(5)
-            while (tab.built?.title != title || tab.loading || tab.built?.isLoading != false), Date() < deadline {
+        func waitForPage(_ title: String, at url: URL, line: UInt = #line) async throws {
+            let timeout: TimeInterval = ProcessInfo.processInfo.environment["CI"] == "true" ? 15 : 5
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if let view = tab.built {
+                    if view.window == nil {
+                        hosted?.removeFromSuperview()
+                        PageRoom.shared.made().contentView?.addSubview(view)
+                        hosted = view
+                    }
+                    if view.title == title, !tab.loading, !view.isLoading { break }
+                }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            XCTAssertEqual(tab.built?.title, title)
-            XCTAssertEqual(tab.built?.isLoading, false)
+            XCTAssertNotNil(tab.built?.window, line: line)
+            XCTAssertEqual(tab.built?.url?.resolvingSymlinksInPath(), url.resolvingSymlinksInPath(), line: line)
+            XCTAssertEqual(tab.built?.title, title, line: line)
+            XCTAssertEqual(tab.built?.isLoading, false, line: line)
+            XCTAssertFalse(tab.loading, line: line)
         }
         func followLink(_ selector: String = "a") async throws {
             let view = try XCTUnwrap(tab.built)
             _ = try await view.evaluateJavaScript("document.querySelector('\(selector)').click(); 1")
         }
-        try await waitForPage("Start")
+        try await waitForPage("Start", at: start)
         try await followLink()
-        try await waitForPage("Index")
+        try await waitForPage("Index", at: index)
         try await followLink()
         let deadline = Date().addingTimeInterval(5)
         while tab.markdown == nil && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
@@ -162,7 +169,7 @@ final class MarkdownRoutingTests: XCTestCase {
         XCTAssertEqual(tab.markdown?.text, "# Reloaded")
 
         tab.back()
-        try await waitForPage("Index")
+        try await waitForPage("Index", at: index)
         XCTAssertEqual(tab.stepURL(back: false)?.lastPathComponent, "note.md")
         let generation = tab.documentGeneration
         tab.reload()
@@ -171,10 +178,10 @@ final class MarkdownRoutingTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertNotEqual(tab.documentGeneration, generation)
-        try await waitForPage("Index")
+        try await waitForPage("Index", at: index)
         XCTAssertEqual(tab.stepURL(back: false)?.lastPathComponent, "note.md")
         tab.back()
-        try await waitForPage("Start")
+        try await waitForPage("Start", at: start)
         tab.forward()
         XCTAssertEqual(tab.address?.lastPathComponent, "index.html")
         tab.forward()
@@ -183,14 +190,14 @@ final class MarkdownRoutingTests: XCTestCase {
         XCTAssertFalse(tab.canGoForward)
 
         tab.go(to: start)
-        try await waitForPage("Start")
+        try await waitForPage("Start", at: start)
         tab.back()
         try await finishOpening(tab)
         XCTAssertEqual(tab.markdown?.text, "# Reloaded")
         tab.back()
-        try await waitForPage("Index")
+        try await waitForPage("Index", at: index)
         try await followLink("a:last-child")
-        try await waitForPage("Start")
+        try await waitForPage("Start", at: start)
         XCTAssertFalse(tab.canGoForward, "A different navigation replaces the old Forward path")
         tab.go(to: note)
         try await finishOpening(tab)
